@@ -21,6 +21,6 @@ pub use emit::{
     a32_emits, defers, emits, simd_probe, tail_call_probe, writes_exit, Layout, Refused, LEFT,
 };
 pub use exec::HOT;
-pub use host::{set_jit_host, Entry, JitHost};
+pub use host::{has_jit_host, set_jit_host, Entry, JitHost};
 
 pub(in crate::cpu) use cache::Jit;

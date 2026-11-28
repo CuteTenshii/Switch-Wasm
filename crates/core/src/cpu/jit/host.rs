@@ -35,9 +35,15 @@ pub fn set_jit_host(host: JitHost) -> bool {
     HOST.set(host).is_ok()
 }
 
+/// Whether an embedder has called [`set_jit_host`]; without one, every block is interpreted.
+#[inline]
+pub fn has_jit_host() -> bool {
+    HOST.get().is_some()
+}
+
 #[inline]
 pub(super) fn available() -> bool {
-    HOST.get().is_some()
+    has_jit_host()
 }
 
 /// Whether blocks are emitted to jump straight into each other.

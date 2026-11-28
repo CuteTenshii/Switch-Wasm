@@ -256,13 +256,23 @@ fn trace_from_frame(flags: &Flags) -> Option<u64> {
     flags.shared.trace.as_ref().and_then(|spec| spec.from_frame)
 }
 
-/// A machine with the `--no-jit` and `--no-vsync-throttle` flags applied.
 /// The POSIX time a host tool's console starts at: fixed, so runs repeat step for step.
 const UNIX_TIME: i64 = 1_790_000_000;
 
+/// A machine with the `--no-jit` and `--no-vsync-throttle` flags applied.
 pub fn new_cpu() -> Cpu {
+    let jit = !flags().shared.no_jit;
+    if jit && !switch_core::cpu::has_jit_host() {
+        // Emitted blocks are wasm32 over the browser's linear memory; a host build cannot run them.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: no JIT host in a native build; every guest instruction is interpreted"
+            )
+        });
+    }
     let mut cpu = Cpu::new();
-    cpu.set_jit_enabled(!flags().shared.no_jit);
+    cpu.set_jit_enabled(jit);
     cpu.set_vsync_throttle(!flags().shared.no_vsync_throttle);
     cpu.set_unix_time(UNIX_TIME);
     cpu
