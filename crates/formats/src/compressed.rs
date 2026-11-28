@@ -7,7 +7,6 @@
 use crate::bucket;
 use crate::nca::{BktrTable, BKTR_MAGIC};
 use crate::source::ByteSource;
-use crate::Error;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -57,9 +56,9 @@ pub struct CompressedStorage<S> {
 
 impl<S: ByteSource> CompressedStorage<S> {
     /// Read the table out of `inner` (the hash layer's image) and index it.
-    pub fn new(inner: S, table: BktrTable) -> Result<CompressedStorage<S>, Error> {
+    pub fn new(inner: S, table: BktrTable) -> Result<CompressedStorage<S>, String> {
         if table.magic != BKTR_MAGIC {
-            return Err(Error::Nca(format!(
+            return Err(crate::error::nca(format!(
                 "compression table has magic {:#010x}, not BKTR",
                 table.magic
             )));
@@ -67,14 +66,14 @@ impl<S: ByteSource> CompressedStorage<S> {
         let end = table
             .offset
             .checked_add(table.size)
-            .ok_or(Error::Overflow)?;
+            .ok_or_else(crate::error::overflow)?;
         if end > inner.len() {
-            return Err(Error::OutOfRange {
-                what: "compression table".into(),
-                start: table.offset,
+            return Err(crate::error::out_of_range(
+                "compression table".into(),
+                table.offset,
                 end,
-                available: inner.len(),
-            });
+                inner.len(),
+            ));
         }
         let region = crate::source::Window::new(&inner, table.offset, table.size, "compression")?;
         let (entries, len) = bucket::read::<Entry, _>(&region, table.entries, "compression")?;
@@ -89,11 +88,11 @@ impl<S: ByteSource> CompressedStorage<S> {
         Ok(storage)
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> Result<(), String> {
         for (i, entry) in self.entries.iter().enumerate() {
             let next = self.entries.get(i + 1).map_or(self.len, |e| e.virt);
             if next <= entry.virt {
-                return Err(Error::Nca(format!(
+                return Err(crate::error::nca(format!(
                     "compression entry {i} covers nothing: {:#x}..{next:#x}",
                     entry.virt
                 )));
@@ -103,25 +102,28 @@ impl<S: ByteSource> CompressedStorage<S> {
                 KIND_NONE => next - entry.virt,
                 KIND_LZ4 => u64::from(entry.phys_size),
                 other => {
-                    return Err(Error::Nca(format!(
+                    return Err(crate::error::nca(format!(
                         "compression entry {i} has unsupported kind {other}"
                     )))
                 }
             };
-            let end = entry.phys.checked_add(physical).ok_or(Error::Overflow)?;
+            let end = entry
+                .phys
+                .checked_add(physical)
+                .ok_or_else(crate::error::overflow)?;
             if end > self.data_end {
-                return Err(Error::OutOfRange {
-                    what: format!("compression entry {i}"),
-                    start: entry.phys,
+                return Err(crate::error::out_of_range(
+                    format!("compression entry {i}"),
+                    entry.phys,
                     end,
-                    available: self.data_end,
-                });
+                    self.data_end,
+                ));
             }
         }
         Ok(())
     }
 
-    fn block(&self, index: usize, virtual_size: usize) -> Result<Rc<[u8]>, Error> {
+    fn block(&self, index: usize, virtual_size: usize) -> Result<Rc<[u8]>, String> {
         if let Some((_, block)) = self.cache.borrow().iter().find(|(i, _)| *i == index) {
             return Ok(Rc::clone(block));
         }
@@ -130,7 +132,7 @@ impl<S: ByteSource> CompressedStorage<S> {
             .inner
             .read_vec(entry.phys, u64::from(entry.phys_size))?;
         let plain = crate::lz4::decompress_block(&compressed, virtual_size).map_err(|e| {
-            Error::Nca(format!(
+            crate::error::nca(format!(
                 "compressed block at {:#x} ({:#x} bytes): {e}",
                 entry.virt, entry.phys_size
             ))
@@ -150,7 +152,7 @@ impl<S: ByteSource> ByteSource for CompressedStorage<S> {
         self.len
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         if offset >= self.len {
             return Ok(0);
         }
@@ -358,21 +360,21 @@ mod tests {
         wrong.magic = 0;
         assert!(matches!(
             CompressedStorage::new(SliceSource(&image), wrong),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
 
         let mut short = table;
         short.size = Entry::NODE_SIZE - 1;
         assert!(matches!(
             CompressedStorage::new(SliceSource(&image), short),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
 
         let mut past = table;
         past.offset = image.len() as u64;
         assert!(matches!(
             CompressedStorage::new(SliceSource(&image), past),
-            Err(Error::OutOfRange { .. })
+            Err(e) if e.contains("bytes available")
         ));
     }
 
@@ -385,7 +387,7 @@ mod tests {
         image[at + 8..at + 16].copy_from_slice(&table.offset.to_le_bytes());
         assert!(matches!(
             CompressedStorage::new(SliceSource(&image), table),
-            Err(Error::OutOfRange { .. })
+            Err(e) if e.contains("bytes available")
         ));
     }
 
@@ -396,7 +398,7 @@ mod tests {
         image[set + bucket::NODE_HEADER_SIZE as usize + 0x10] = 2;
         assert!(matches!(
             CompressedStorage::new(SliceSource(&image), table),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 }

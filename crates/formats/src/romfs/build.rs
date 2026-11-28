@@ -1,7 +1,6 @@
 //! A flat RomFS image writer, for archives synthesized in memory.
 
 use super::{FILE_ENTRY_SIZE, HEADER_SIZE, INVALID_OFFSET};
-use crate::Error;
 
 /// Where [`build`] places the file data region, as Nintendo's builder does.
 const FILE_DATA_OFFSET: u64 = 0x200;
@@ -11,18 +10,18 @@ const MAX_NAME: usize = 0x300;
 /// Build a RomFS image holding `files` (name, contents) in its root directory,
 /// laid out as Nintendo's builder does, hash tables included: the guest's `fs`
 /// finds entries through those, not by walking the tables.
-pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, Error> {
+pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let mut files: Vec<(&str, &[u8])> = files.to_vec();
     files.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (name, _) in &files {
         if name.is_empty() || name.contains('/') || name.len() > MAX_NAME {
-            return Err(Error::RomFs(format!(
+            return Err(crate::error::rom_fs(format!(
                 "{name:?} is not a valid RomFS entry name"
             )));
         }
     }
     if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return Err(Error::RomFs(format!(
+        return Err(crate::error::rom_fs(format!(
             "{:?} appears twice in the image",
             pair[0].0
         )));
@@ -205,7 +204,7 @@ mod tests {
             vec![("a.bin", &b"1"[..]), ("a.bin", &b"2"[..])],
         ] {
             assert!(
-                matches!(super::build(&files), Err(Error::RomFs(_))),
+                matches!(super::build(&files), Err(e) if e.starts_with("RomFS: ")),
                 "{files:?}"
             );
         }

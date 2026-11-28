@@ -7,7 +7,6 @@
 use crate::bucket;
 use crate::nca::{BktrTable, BKTR_MAGIC};
 use crate::source::{ByteSource, SliceSource};
-use crate::Error;
 
 /// The range was kept, at `phys` in the stored body.
 pub(crate) const STORAGE_DATA: u32 = 0;
@@ -49,9 +48,9 @@ pub struct SparseTable {
 impl SparseTable {
     /// Parse the table. `meta` is already decrypted by the caller, since it uses its
     /// own counter ([`crate::nca::FsHeader::sparse_counter`]).
-    pub fn parse(meta: &[u8], table: BktrTable, body_len: u64) -> Result<SparseTable, Error> {
+    pub fn parse(meta: &[u8], table: BktrTable, body_len: u64) -> Result<SparseTable, String> {
         if table.magic != BKTR_MAGIC {
-            return Err(Error::Nca(format!(
+            return Err(crate::error::nca(format!(
                 "sparse table has magic {:#010x}, not BKTR",
                 table.magic
             )));
@@ -63,24 +62,24 @@ impl SparseTable {
     }
 
     /// Check every entry once, so reads don't have to.
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> Result<(), String> {
         for (i, entry) in self.entries.iter().enumerate() {
             match entry.storage {
                 STORAGE_HOLE => continue,
                 STORAGE_DATA => {}
                 other => {
-                    return Err(Error::Nca(format!(
+                    return Err(crate::error::nca(format!(
                     "sparse entry {i} names storage {other}, which is neither the body nor a hole"
                 )))
                 }
             }
             if entry.phys > self.body_len {
-                return Err(Error::OutOfRange {
-                    what: format!("sparse entry {i}"),
-                    start: entry.phys,
-                    end: entry.phys,
-                    available: self.body_len,
-                });
+                return Err(crate::error::out_of_range(
+                    format!("sparse entry {i}"),
+                    entry.phys,
+                    entry.phys,
+                    self.body_len,
+                ));
             }
         }
         Ok(())
@@ -94,7 +93,7 @@ impl SparseTable {
         len: u64,
         offset: u64,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, String> {
         if offset >= len {
             return Ok(0);
         }
@@ -263,7 +262,7 @@ mod tests {
         wrong.magic = 0;
         assert!(matches!(
             SparseTable::parse(&meta, wrong, table.offset),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
 
         let mut bad = meta.clone();
@@ -271,7 +270,7 @@ mod tests {
         bad[set + bucket::NODE_HEADER_SIZE as usize + 0x10] = 2;
         assert!(matches!(
             SparseTable::parse(&bad, table, table.offset),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
 
         let mut past = meta.clone();
@@ -279,7 +278,7 @@ mod tests {
         past[at + 8..at + 16].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(matches!(
             SparseTable::parse(&past, table, table.offset),
-            Err(Error::OutOfRange { .. })
+            Err(e) if e.contains("bytes available")
         ));
     }
 }

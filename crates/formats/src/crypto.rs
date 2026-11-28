@@ -76,19 +76,19 @@ fn add_round_key(state: &mut [u8; 16], round_key: &[u8]) {
 }
 
 /// The textbook AES steps, used by the reference round and by the guest's AES instructions.
-pub(crate) fn sub_bytes(state: &mut [u8; 16]) {
+pub fn sub_bytes(state: &mut [u8; 16]) {
     for b in state.iter_mut() {
         *b = SBOX[*b as usize];
     }
 }
 
-pub(crate) fn inv_sub_bytes(state: &mut [u8; 16]) {
+pub fn inv_sub_bytes(state: &mut [u8; 16]) {
     for b in state.iter_mut() {
         *b = INV_SBOX[*b as usize];
     }
 }
 
-pub(crate) fn shift_rows(state: &mut [u8; 16]) {
+pub fn shift_rows(state: &mut [u8; 16]) {
     let s = *state;
     // Row 0 unchanged, row 1 left 1, row 2 left 2, row 3 left 3 (column-major).
     state[0] = s[0];
@@ -109,7 +109,7 @@ pub(crate) fn shift_rows(state: &mut [u8; 16]) {
     state[15] = s[11];
 }
 
-pub(crate) fn inv_shift_rows(state: &mut [u8; 16]) {
+pub fn inv_shift_rows(state: &mut [u8; 16]) {
     let s = *state;
     state[0] = s[0];
     state[1] = s[13];
@@ -152,7 +152,7 @@ const TE: [[u32; 256]; 4] = {
     t
 };
 
-pub(crate) fn mix_columns(state: &mut [u8; 16]) {
+pub fn mix_columns(state: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
         let a = state[i];
@@ -166,7 +166,7 @@ pub(crate) fn mix_columns(state: &mut [u8; 16]) {
     }
 }
 
-pub(crate) fn inv_mix_columns(state: &mut [u8; 16]) {
+pub fn inv_mix_columns(state: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
         let a = state[i];

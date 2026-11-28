@@ -51,8 +51,8 @@ thread_local! {
     static READER: RefCell<Option<FileReaderSync>> = const { RefCell::new(None) };
 }
 
-fn io(err: JsValue) -> switch_core::Error {
-    switch_core::Error::Io(format!("OPFS: {err:?}"))
+fn io(err: JsValue) -> String {
+    format!("read failed: OPFS: {err:?}")
 }
 
 /// Read `out.len()` bytes of `blob` from `at`; the caller keeps the range inside it.
@@ -195,7 +195,7 @@ impl ByteSource for OpfsFile {
         }
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, switch_core::Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         match &*self.state.borrow() {
             State::Open { access, .. } => super::read_at(access, offset, out).map_err(io),
             State::Closed {
@@ -227,7 +227,7 @@ impl ByteSource for OpfsFile {
 }
 
 impl HostFile for OpfsFile {
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), switch_core::Error> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), String> {
         match &mut *self.state.borrow_mut() {
             State::Open { access, dirty } => {
                 super::write_at(access, offset, data).map_err(io)?;
@@ -241,7 +241,7 @@ impl HostFile for OpfsFile {
         Ok(())
     }
 
-    fn set_len(&self, new_len: u64) -> Result<(), switch_core::Error> {
+    fn set_len(&self, new_len: u64) -> Result<(), String> {
         match &mut *self.state.borrow_mut() {
             State::Open { access, dirty } => {
                 access.truncate_with_f64(new_len as f64).map_err(io)?;

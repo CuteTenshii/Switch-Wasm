@@ -1226,10 +1226,15 @@ name = "switch-core"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "switch-formats",
  "switch-opus",
  "switch-shader",
  "switch-vp9",
 ]
+
+[[package]]
+name = "switch-formats"
+version = "0.1.0"
 
 [[package]]
 name = "switch-gpu"

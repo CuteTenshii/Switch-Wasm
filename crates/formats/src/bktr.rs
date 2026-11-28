@@ -18,7 +18,6 @@
 use crate::keys::KeySet;
 use crate::nca::{BktrTable, Nca, RomFsImage, SectionSource, BKTR_MAGIC, ENCRYPTION_AES_CTR_EX};
 use crate::source::{ByteSource, Window};
-use crate::Error;
 
 const BUCKET_SIZE: u64 = 0x4000;
 
@@ -57,7 +56,7 @@ pub struct PatchedSection<P: ByteSource, B: ByteSource> {
 
 impl<P: ByteSource, B: ByteSource> PatchedSection<P, B> {
     /// Splits at subsection boundaries so each piece uses its own counter.
-    fn read_patch(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_patch(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         let mut done = 0;
         while done < out.len() {
             let at = offset + done as u64;
@@ -89,7 +88,7 @@ impl<P: ByteSource, B: ByteSource> ByteSource for PatchedSection<P, B> {
         self.len
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         if offset >= self.len {
             return Ok(0);
         }
@@ -135,31 +134,31 @@ pub fn patched_romfs_source<P: ByteSource, B: ByteSource>(
     base: &Nca,
     base_src: B,
     keys: &KeySet,
-) -> Result<RomFsImage<Window<PatchedSection<P, B>>>, Error> {
+) -> Result<RomFsImage<Window<PatchedSection<P, B>>>, String> {
     let patch_index = patch
         .romfs_section_index()
-        .ok_or_else(|| Error::Nca("the update's Program NCA has no RomFS section".into()))?;
+        .ok_or_else(|| crate::error::nca("the update's Program NCA has no RomFS section".into()))?;
     let fs = patch.fs_headers[patch_index]
-        .ok_or_else(|| Error::Nca("no FS header for the update's RomFS section".into()))?;
+        .ok_or_else(|| crate::error::nca("no FS header for the update's RomFS section".into()))?;
     if fs.encryption_type != ENCRYPTION_AES_CTR_EX {
-        return Err(Error::Nca(
+        return Err(crate::error::nca(
             "this container's RomFS is not a patch; it is a title in its own right, \
              and boots without a base game"
                 .into(),
         ));
     }
-    let base_index = base
-        .romfs_section_index()
-        .ok_or_else(|| Error::Nca("the base title's Program NCA has no RomFS section".into()))?;
+    let base_index = base.romfs_section_index().ok_or_else(|| {
+        crate::error::nca("the base title's Program NCA has no RomFS section".into())
+    })?;
     if base.is_update() {
-        return Err(Error::Nca(
+        return Err(crate::error::nca(
             "the base container is itself an update; updates do not stack, \
              both halves have to be the same title's base game and one update"
                 .into(),
         ));
     }
     if patch.program_id != base.program_id {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "this update is for title {:016x}, but the base game is {:016x}",
             patch.program_id, base.program_id
         )));
@@ -175,13 +174,13 @@ pub fn patched_romfs_source<P: ByteSource, B: ByteSource>(
     // newer ones stop at the relocation table, as Pokémon Legends: Z-A 2.0.2 does.
     let relocation_end = fs.relocation.offset.saturating_add(fs.relocation.size);
     if subsection_total > fs.subsection.offset || relocation_end > fs.subsection.offset {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "patch subsection table covers {:#x} bytes and the relocation table ends at {:#x},              but the subsection table starts at {:#x}; wrong keys or a corrupt update",
             subsection_total, relocation_end, fs.subsection.offset
         )));
     }
     if fs.romfs_data_offset >= virtual_size {
-        return Err(Error::Nca(
+        return Err(crate::error::nca(
             "the update's RomFS data offset is past the end of the patched section".into(),
         ));
     }
@@ -205,7 +204,7 @@ pub fn patched_romfs_source<P: ByteSource, B: ByteSource>(
     romfs.read_exact_at(0, &mut header_size)?;
     const ROMFS_HEADER_SIZE: u64 = 0x50;
     if u64::from_le_bytes(header_size) != ROMFS_HEADER_SIZE {
-        return Err(Error::Nca(
+        return Err(crate::error::nca(
             "the patched RomFS doesn't start with a valid RomFS header; \
              wrong keys, or this update does not belong to this base game"
                 .into(),
@@ -219,22 +218,22 @@ fn read_table<S: ByteSource>(
     section: &SectionSource<S>,
     table: BktrTable,
     what: &str,
-) -> Result<(Vec<u8>, u64), Error> {
+) -> Result<(Vec<u8>, u64), String> {
     if table.magic != BKTR_MAGIC {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table: magic is {:#010x}, not BKTR; this is not a patch section",
             table.magic
         )));
     }
     if table.size > MAX_TABLE {
-        return Err(Error::TooLarge {
-            what: format!("{what} table"),
-            len: table.size,
-            max: MAX_TABLE,
-        });
+        return Err(crate::error::too_large(
+            format!("{what} table"),
+            table.size,
+            MAX_TABLE,
+        ));
     }
     if table.size < BUCKET_SIZE * 2 || !table.size.is_multiple_of(BUCKET_SIZE) {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table: {:#x} bytes is not a header page plus whole bucket pages",
             table.size
         )));
@@ -243,7 +242,7 @@ fn read_table<S: ByteSource>(
     let buckets = u64::from(crate::nsp::read_u32(&bytes, 4));
     let total = crate::nsp::read_u64(&bytes, 8);
     if buckets == 0 || (buckets + 1) * BUCKET_SIZE > table.size {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table: {buckets} buckets do not fit in {:#x} bytes",
             table.size
         )));
@@ -256,14 +255,14 @@ fn each_entry(
     entry_size: usize,
     what: &str,
     mut parse: impl FnMut(&[u8]),
-) -> Result<(), Error> {
+) -> Result<(), String> {
     let buckets = crate::nsp::read_u32(bytes, 4) as usize;
     for bucket in 0..buckets {
         let at = (bucket + 1) * BUCKET_SIZE as usize;
         let count = crate::nsp::read_u32(bytes, at + 4) as usize;
         let end = BUCKET_HEADER + count * entry_size;
         if end > BUCKET_SIZE as usize {
-            return Err(Error::Nca(format!(
+            return Err(crate::error::nca(format!(
                 "{what} table: bucket {bucket} claims {count} entries, more than a page holds"
             )));
         }
@@ -279,7 +278,7 @@ fn each_entry(
 fn read_relocations<S: ByteSource>(
     section: &SectionSource<S>,
     table: BktrTable,
-) -> Result<(Vec<Relocation>, u64), Error> {
+) -> Result<(Vec<Relocation>, u64), String> {
     let (bytes, total) = read_table(section, table, "patch relocation")?;
     let mut out = Vec::new();
     each_entry(&bytes, 0x14, "patch relocation", |e| {
@@ -297,7 +296,7 @@ fn read_relocations<S: ByteSource>(
 fn read_subsections<S: ByteSource>(
     section: &SectionSource<S>,
     table: BktrTable,
-) -> Result<(Vec<Subsection>, u64), Error> {
+) -> Result<(Vec<Subsection>, u64), String> {
     let (bytes, total) = read_table(section, table, "patch subsection")?;
     let mut out = Vec::new();
     each_entry(&bytes, 0x10, "patch subsection", |e| {
@@ -310,13 +309,15 @@ fn read_subsections<S: ByteSource>(
     Ok((out, total))
 }
 
-fn check_covers(first: Option<u64>, count: usize, what: &str) -> Result<(), Error> {
+fn check_covers(first: Option<u64>, count: usize, what: &str) -> Result<(), String> {
     match first {
         Some(0) => Ok(()),
-        Some(other) => Err(Error::Nca(format!(
+        Some(other) => Err(crate::error::nca(format!(
             "{what} table starts at {other:#x}, not 0; it does not cover the section"
         ))),
-        None => Err(Error::Nca(format!("{what} table has no entries ({count})"))),
+        None => Err(crate::error::nca(format!(
+            "{what} table has no entries ({count})"
+        ))),
     }
 }
 
@@ -613,7 +614,7 @@ mod tests {
                 crate::source::SliceSource(&p.base_bytes),
                 &patch_keys(),
             ),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 
@@ -629,7 +630,7 @@ mod tests {
                 crate::source::SliceSource(&p.base_bytes),
                 &keys,
             ),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
         let mut other = p.base_nca.clone();
         other.program_id = 0x0100_0000_0000_2000;
@@ -641,7 +642,7 @@ mod tests {
                 crate::source::SliceSource(&p.base_bytes),
                 &keys,
             ),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 
@@ -652,7 +653,7 @@ mod tests {
         bytes[bucket + 4..bucket + 8].copy_from_slice(&10_000u32.to_le_bytes());
         assert!(matches!(
             each_entry(&bytes, 0x14, "test", |_| {}),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 

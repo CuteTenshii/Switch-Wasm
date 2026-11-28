@@ -13,11 +13,11 @@ use crate::{HostSource, Session};
 pub(crate) fn add_applet(s: &mut Session, src: HostSource) -> i32 {
     let installed = Nca::parse_source(&src, Some(&s.keys)).and_then(|nca| {
         if nca.content_type != ContentType::Program {
-            return Err(switch_core::Error::Nca("not a Program NCA".into()));
+            return Err("NCA: not a Program NCA".to_string());
         }
         let exefs_index = nca
             .exefs_section_index()
-            .ok_or_else(|| switch_core::Error::Nca("no ExeFS section".into()))?;
+            .ok_or_else(|| "NCA: no ExeFS section".to_string())?;
         let exefs: Rc<dyn ByteSource> = Rc::new(nca.section_source(src, &s.keys, exefs_index)?);
         let romfs = match nca.romfs_section_index() {
             Some(index) => {

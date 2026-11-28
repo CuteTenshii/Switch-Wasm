@@ -4,7 +4,6 @@
 use crate::keys::KeySet;
 use crate::nsp::{Pfs0, Pfs0File};
 use crate::source::{ByteSource, SliceSource, Window};
-use crate::Error;
 
 pub const NCA_MAGIC: u32 = 0x3341_434e; // "NCA3"
 pub const NCA_HEADER_OFFSET: usize = 0x200;
@@ -227,19 +226,19 @@ pub struct Nca {
 
 impl Nca {
     /// Parse an NCA header from a full NCA buffer (header must be cleartext).
-    pub fn parse(data: &[u8]) -> Result<Nca, Error> {
+    pub fn parse(data: &[u8]) -> Result<Nca, String> {
         Self::parse_with_keys(data, None)
     }
 
     /// Parse an NCA header, XTS-decrypting it with `header_key` when the magic doesn't match.
-    pub fn parse_with_keys(raw: &[u8], keys: Option<&crate::keys::KeySet>) -> Result<Nca, Error> {
+    pub fn parse_with_keys(raw: &[u8], keys: Option<&crate::keys::KeySet>) -> Result<Nca, String> {
         const HEADER_SIZE: usize = 0x400;
         if raw.len() < HEADER_SIZE {
-            return Err(Error::Truncated {
-                what: "NCA header".into(),
-                expected: HEADER_SIZE,
-                got: raw.len(),
-            });
+            return Err(crate::error::truncated(
+                "NCA header".into(),
+                HEADER_SIZE,
+                raw.len(),
+            ));
         }
         let h = NCA_HEADER_OFFSET;
         let magic = crate::nsp::read_u32(raw, h);
@@ -250,17 +249,11 @@ impl Nca {
         } else if let Some(key) = header_key {
             buf = crate::crypto::aes128_xts_decrypt(&key, &raw[..HEADER_SIZE], 0, 0x200);
             if crate::nsp::read_u32(&buf, h) != NCA_MAGIC {
-                return Err(Error::BadMagic {
-                    what: "NCA".into(),
-                    found: magic,
-                });
+                return Err(crate::error::bad_magic("NCA".into(), magic));
             }
             buf.as_slice()
         } else {
-            return Err(Error::BadMagic {
-                what: "NCA".into(),
-                found: magic,
-            });
+            return Err(crate::error::bad_magic("NCA".into(), magic));
         };
 
         let content_type_raw = data[h + 0x05];
@@ -322,7 +315,7 @@ impl Nca {
     pub fn parse_source<S: ByteSource>(
         src: &S,
         keys: Option<&crate::keys::KeySet>,
-    ) -> Result<Nca, Error> {
+    ) -> Result<Nca, String> {
         let want = src.len().min(NCA_FULL_HEADER_SIZE as u64);
         let header = src.read_vec(0, want)?;
         Nca::parse_with_keys(&header, keys)
@@ -345,26 +338,27 @@ impl Nca {
 
     /// The section AES key: the title key (unwrapped with this NCA's `titlekek`) or
     /// key-area slot 2.
-    pub fn section_key(&self, keys: &crate::keys::KeySet) -> Result<[u8; 16], Error> {
+    pub fn section_key(&self, keys: &crate::keys::KeySet) -> Result<[u8; 16], String> {
         if self.has_rights_id() {
             let generation = self.master_key_revision();
             if let Some(key) = keys.title_key(&self.rights_id, generation) {
                 return Ok(key);
             }
             return Err(if keys.wrapped_title_key(&self.rights_id).is_none() {
-                Error::Nca("no title key loaded for this title's rights id".into())
+                crate::error::nca("no title key loaded for this title's rights id".into())
             } else {
-                Error::Nca(format!(
+                crate::error::nca(format!(
                     "missing titlekek_{:02x} in prod.keys, needed to unwrap this title's key",
                     generation
                 ))
             });
         }
-        let kind = crate::keys::KeyAreaKind::from_index(self.key_index)
-            .ok_or_else(|| Error::Nca(format!("unknown key area index {}", self.key_index)))?;
+        let kind = crate::keys::KeyAreaKind::from_index(self.key_index).ok_or_else(|| {
+            crate::error::nca(format!("unknown key area index {}", self.key_index))
+        })?;
         let generation = self.master_key_revision();
         let kek = keys.key_area_key(kind, generation).ok_or_else(|| {
-            Error::Nca(format!(
+            crate::error::nca(format!(
                 "missing key_area_key_{:?}_{:02x} in prod.keys",
                 kind, generation
             ))
@@ -380,18 +374,18 @@ impl Nca {
         nca: S,
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<SectionSource<S>, Error> {
+    ) -> Result<SectionSource<S>, String> {
         let sec = self
             .sections
             .get(index)
-            .ok_or_else(|| Error::Nca(format!("no section {}", index)))?;
+            .ok_or_else(|| crate::error::nca(format!("no section {}", index)))?;
         let fs = self
             .fs_headers
             .get(index)
             .and_then(|o| o.as_ref())
             .copied()
             .ok_or_else(|| {
-                Error::Nca(
+                crate::error::nca(
                     "missing FS header; pass the full NCA (>= 0xC00 bytes) with a loaded header_key"
                         .into(),
                 )
@@ -401,7 +395,7 @@ impl Nca {
             ENCRYPTION_AES_CTR | ENCRYPTION_AES_CTR_EX => Some(self.section_key(keys)?),
             ENCRYPTION_NONE => None,
             other => {
-                return Err(Error::Nca(format!(
+                return Err(crate::error::nca(format!(
                     "unsupported section encryption type {}",
                     other
                 )))
@@ -413,7 +407,7 @@ impl Nca {
                 .sparse
                 .offset
                 .checked_add(fs.sparse.size)
-                .ok_or(Error::Overflow)?;
+                .ok_or_else(crate::error::overflow)?;
             let body = Window::new(
                 nca,
                 fs.sparse_physical_offset,
@@ -442,7 +436,7 @@ impl Nca {
     }
 
     /// Check a `HierarchicalSha256` section against the FS header's master hash.
-    fn verify_section_hash(&self, plain: &[u8], index: usize) -> Result<(), Error> {
+    fn verify_section_hash(&self, plain: &[u8], index: usize) -> Result<(), String> {
         let fs = match self.fs_headers.get(index).and_then(|o| o.as_ref()) {
             Some(fs) if fs.fs_type == HASH_TYPE_SHA256 => fs,
             _ => return Ok(()),
@@ -450,14 +444,14 @@ impl Nca {
         let ht_start = fs.hash_table_offset as usize;
         let ht_end = ht_start
             .checked_add(fs.hash_table_size as usize)
-            .ok_or(Error::Overflow)?;
+            .ok_or_else(crate::error::overflow)?;
         if ht_end > plain.len() {
-            return Err(Error::Nca(
+            return Err(crate::error::nca(
                 "hash table region exceeds decrypted section".into(),
             ));
         }
         if crate::crypto::sha256(&plain[ht_start..ht_end]) != fs.master_hash {
-            return Err(Error::Nca(
+            return Err(crate::error::nca(
                 "decrypted section hash mismatch; wrong keys or a corrupt file".into(),
             ));
         }
@@ -465,7 +459,7 @@ impl Nca {
     }
 
     /// Check the data region against the per-block hash table.
-    fn verify_data_blocks(&self, plain: &[u8], fs: &FsHeader) -> Result<(), Error> {
+    fn verify_data_blocks(&self, plain: &[u8], fs: &FsHeader) -> Result<(), String> {
         let Some((block, blocks)) = hash_coverage(fs) else {
             return Ok(());
         };
@@ -473,16 +467,18 @@ impl Nca {
         let data_start = fs.data_offset as usize;
         let data_end = data_start
             .checked_add(fs.data_size as usize)
-            .ok_or(Error::Overflow)?;
+            .ok_or_else(crate::error::overflow)?;
         let table_start = fs.hash_table_offset as usize;
         if data_end > plain.len() {
-            return Err(Error::Nca("data region exceeds decrypted section".into()));
+            return Err(crate::error::nca(
+                "data region exceeds decrypted section".into(),
+            ));
         }
         let data = &plain[data_start..data_end];
         for (i, chunk) in data.chunks(block as usize).enumerate() {
             let at = table_start + i * 32;
             if crate::crypto::sha256(chunk) != plain[at..at + 32] {
-                return Err(Error::Nca(format!(
+                return Err(crate::error::nca(format!(
                     "block {} of {} does not match its hash; the {:#x} bytes at section offset {:#x} are not what this NCA says they are",
                     i,
                     blocks,
@@ -500,7 +496,7 @@ impl Nca {
         raw: &[u8],
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, String> {
         let section = self.section_source(SliceSource(raw), keys, index)?;
         let plain = section.read_vec(0, section.len())?;
         self.verify_section_hash(&plain, index)?;
@@ -513,7 +509,7 @@ impl Nca {
         nca: S,
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, String> {
         self.pfs0_from_section(self.section_source(nca, keys, index)?, index)
     }
 
@@ -523,21 +519,23 @@ impl Nca {
         &self,
         section: S,
         index: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, String> {
         let fs = self
             .fs_headers
             .get(index)
             .and_then(|o| o.as_ref())
             .copied()
-            .ok_or_else(|| Error::Nca(format!("no FS header for section {}", index)))?;
+            .ok_or_else(|| crate::error::nca(format!("no FS header for section {}", index)))?;
         let mut plain = section.read_vec(0, section.len())?;
         self.verify_section_hash(&plain, index)?;
         let start = crate::source::alloc_len(fs.data_offset, "PFS0 region offset")?;
         let end = start
             .checked_add(crate::source::alloc_len(fs.data_size, "PFS0 region")?)
-            .ok_or(Error::Overflow)?;
+            .ok_or_else(crate::error::overflow)?;
         if end > plain.len() {
-            return Err(Error::Nca("PFS0 region exceeds decrypted section".into()));
+            return Err(crate::error::nca(
+                "PFS0 region exceeds decrypted section".into(),
+            ));
         }
         // Hashes cover the stored (compressed) bytes, so verify before decompressing.
         if fs.compression.magic == BKTR_MAGIC {
@@ -557,7 +555,7 @@ impl Nca {
         raw: &[u8],
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, String> {
         self.read_pfs0_section(SliceSource(raw), keys, index)
     }
 
@@ -593,15 +591,15 @@ impl Nca {
         nca: S,
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<RomFsImage<Window<SectionSource<S>>>, Error> {
+    ) -> Result<RomFsImage<Window<SectionSource<S>>>, String> {
         let fs = self
             .fs_headers
             .get(index)
             .and_then(|o| o.as_ref())
             .copied()
-            .ok_or_else(|| Error::Nca(format!("no FS header for section {}", index)))?;
+            .ok_or_else(|| crate::error::nca(format!("no FS header for section {}", index)))?;
         if fs.encryption_type == ENCRYPTION_AES_CTR_EX {
-            return Err(Error::Nca(
+            return Err(crate::error::nca(
                 "this section is an update's patch RomFS; it holds only what the update changed, \
                  and has to be read over the base title's RomFS (see `bktr::patched_romfs_source`)"
                     .into(),
@@ -610,7 +608,7 @@ impl Nca {
         // Sparse sections are reassembled in `section_source`.
         let section = self.section_source(nca, keys, index)?;
         if fs.romfs_data_offset >= section.len() {
-            return Err(Error::Nca(
+            return Err(crate::error::nca(
                 "RomFS data offset exceeds the decrypted section".into(),
             ));
         }
@@ -627,7 +625,7 @@ impl Nca {
         romfs.read_exact_at(0, &mut header_size)?;
         const ROMFS_HEADER_SIZE: u64 = 0x50;
         if u64::from_le_bytes(header_size) != ROMFS_HEADER_SIZE {
-            return Err(Error::Nca(
+            return Err(crate::error::nca(
                 "decrypted RomFS section doesn't start with a valid RomFS header; wrong keys or a corrupt file".into(),
             ));
         }
@@ -640,7 +638,7 @@ impl Nca {
         raw: &[u8],
         keys: &crate::keys::KeySet,
         index: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, String> {
         let romfs = self.romfs_source(SliceSource(raw), keys, index)?;
         romfs.read_vec(0, romfs.len())
     }
@@ -695,12 +693,12 @@ impl<S: ByteSource> SectionSource<S> {
         offset: u64,
         out: &mut [u8],
         ctr_val: u32,
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, String> {
         self.read_decrypting(offset, out, Some(ctr_val))
     }
 
     /// The section's encrypted bytes, reassembled first when sparse.
-    fn read_raw(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_raw(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         match &self.sparse {
             None => self.body.read_at(offset, out),
             Some(table) => table.read_raw(&self.body, self.len, offset, out),
@@ -712,7 +710,7 @@ impl<S: ByteSource> SectionSource<S> {
         offset: u64,
         out: &mut [u8],
         ctr_val: Option<u32>,
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, String> {
         if offset >= self.len() {
             return Ok(0);
         }
@@ -749,7 +747,7 @@ impl<S: ByteSource> ByteSource for SectionSource<S> {
         self.len
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         self.read_decrypting(offset, out, None)
     }
 }
@@ -759,9 +757,9 @@ fn read_sparse_table<S: ByteSource>(
     body: &S,
     fs: &FsHeader,
     key: Option<[u8; 16]>,
-) -> Result<crate::sparse::SparseTable, Error> {
+) -> Result<crate::sparse::SparseTable, String> {
     if !fs.sparse.offset.is_multiple_of(16) {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "sparse table starts at {:#x}, which is not a counter block boundary",
             fs.sparse.offset
         )));
@@ -771,7 +769,7 @@ fn read_sparse_table<S: ByteSource>(
         let at = fs
             .sparse_physical_offset
             .checked_add(fs.sparse.offset)
-            .ok_or(Error::Overflow)?;
+            .ok_or_else(crate::error::overflow)?;
         crate::crypto::aes128_ctr_xor_in_place(&key, &fs.sparse_counter(at), &mut meta);
     }
     crate::sparse::SparseTable::parse(&meta, fs.sparse, fs.sparse.offset)
@@ -788,7 +786,7 @@ pub enum RomFsImage<S: ByteSource> {
 
 impl<S: ByteSource> RomFsImage<S> {
     /// Put the compression layer over `stored` when `compression` declares one.
-    pub fn open(stored: S, compression: BktrTable) -> Result<RomFsImage<S>, Error> {
+    pub fn open(stored: S, compression: BktrTable) -> Result<RomFsImage<S>, String> {
         if compression.magic == BKTR_MAGIC {
             Ok(RomFsImage::Compressed(
                 crate::compressed::CompressedStorage::new(stored, compression)?,
@@ -807,7 +805,7 @@ impl<S: ByteSource> ByteSource for RomFsImage<S> {
         }
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         match self {
             RomFsImage::Plain(s) => s.read_at(offset, out),
             RomFsImage::Compressed(s) => s.read_at(offset, out),
@@ -1048,14 +1046,14 @@ mod tests {
     fn rejects_bad_magic() {
         let mut data = make_nca();
         data[NCA_HEADER_OFFSET] = b'X';
-        assert!(matches!(Nca::parse(&data), Err(Error::BadMagic { .. })));
+        assert!(matches!(Nca::parse(&data), Err(e) if e.contains(": bad magic ")));
     }
 
     #[test]
     fn rejects_short_buffer() {
         assert!(matches!(
             Nca::parse(&[0u8; 0x300]),
-            Err(Error::Truncated { .. })
+            Err(e) if e.contains(": expected at least ")
         ));
     }
 
@@ -1150,7 +1148,7 @@ mod decrypt_tests {
         // Without keys it must fail with bad magic.
         assert!(matches!(
             Nca::parse_with_keys(&encrypted, None),
-            Err(Error::BadMagic { .. })
+            Err(e) if e.contains(": bad magic ")
         ));
     }
 
@@ -1335,7 +1333,7 @@ mod decrypt_tests {
         wrong_keys.key_area_key_system[0] = Some([0u8; 16]);
         assert!(matches!(
             nca.decrypt_pfs0_section(&raw, &wrong_keys, 0),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 
@@ -1347,10 +1345,7 @@ mod decrypt_tests {
         raw[data_start + 9] ^= 0x01;
 
         let err = nca.decrypt_pfs0_section(&raw, &keys, 0).unwrap_err();
-        let Error::Nca(msg) = &err else {
-            panic!("wrong error: {err}");
-        };
-        assert!(msg.contains("block 0"), "{msg}");
+        assert!(err.starts_with("NCA: ") && err.contains("block 0"), "{err}");
     }
 
     /// A compressed RomFS section reads as its decompressed image.
@@ -1392,7 +1387,7 @@ mod decrypt_tests {
         wrong_keys.key_area_key_system[0] = Some([0u8; 16]);
         assert!(matches!(
             nca.romfs_source(SliceSource(&raw), &wrong_keys, 0),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 
@@ -1413,7 +1408,7 @@ mod decrypt_tests {
         let err = nca
             .romfs_source(SliceSource(&raw), &keys, 0)
             .expect_err("an empty sparse table describes no section");
-        assert!(format!("{err}").contains("sparse"), "{err}");
+        assert!(err.contains("sparse"), "{err}");
     }
 
     /// Compressed ExeFS hashes cover the compressed bytes.
@@ -1440,7 +1435,7 @@ mod decrypt_tests {
         corrupt[data_start + 9] ^= 0x01;
         assert!(matches!(
             nca.decrypt_pfs0_section(&corrupt, &keys, 0),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 
@@ -1743,7 +1738,7 @@ mod decrypt_tests {
         wrong_keys.key_area_key_system[0] = Some([0u8; 16]);
         assert!(matches!(
             nca.decrypt_romfs_section(&raw, &wrong_keys, 0),
-            Err(Error::Nca(_))
+            Err(e) if e.starts_with("NCA: ")
         ));
     }
 

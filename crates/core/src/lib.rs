@@ -57,13 +57,9 @@ impl std::hash::Hasher for IdHasher {
 /// A [`std::collections::HashMap`] keyed by an integer this emulator minted.
 pub type IdMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
-pub mod bktr;
-pub mod bucket;
 pub mod chunk_cache;
-pub mod compressed;
 pub mod control;
 pub mod cpu;
-pub mod crypto;
 pub mod disasm;
 pub mod display;
 pub mod dump;
@@ -72,25 +68,19 @@ pub mod error;
 pub mod gpu;
 pub mod json;
 pub mod kernel;
-pub mod keys;
-pub mod lz4;
 pub mod mem;
-pub mod nca;
 pub mod npdm;
 pub mod nro;
 pub mod nso;
-pub mod nsp;
-pub mod romfs;
 pub mod services;
 pub mod source;
-pub mod sparse;
-pub mod ticket;
 pub mod trace;
 pub mod uuid;
-pub mod vfs;
-pub mod xci;
 
 pub use error::{Error, Result};
+pub use switch_formats::{
+    bktr, bucket, compressed, crypto, keys, lz4, nca, nsp, romfs, sparse, ticket, vfs, xci,
+};
 
 /// A fixed RGBA framebuffer in guest memory, presented when nothing has drawn
 /// through the GPU. Not a console facility; for programs with no graphics stack.

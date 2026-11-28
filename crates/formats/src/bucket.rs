@@ -10,7 +10,6 @@
 //! ```
 
 use crate::source::ByteSource;
-use crate::Error;
 
 /// `u32 index, u32 count, u64 end offset`, at the head of every node.
 pub(crate) const NODE_HEADER_SIZE: u64 = 0x10;
@@ -63,45 +62,46 @@ pub(crate) fn read<E: Entry, S: ByteSource>(
     src: &S,
     entries: u32,
     what: &str,
-) -> Result<(Vec<E>, u64), Error> {
+) -> Result<(Vec<E>, u64), String> {
     if entries == 0 {
-        return Err(Error::Nca(format!("{what} table has no entries")));
+        return Err(crate::error::nca(format!("{what} table has no entries")));
     }
     let node_bytes = node_storage_size::<E>(entries);
     let entry_bytes = entry_storage_size::<E>(entries);
     if node_bytes.saturating_add(entry_bytes) > src.len() {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table is {:#x} bytes, too small for {entries} entries",
             src.len()
         )));
     }
     if entry_bytes > MAX_TABLE {
-        return Err(Error::TooLarge {
-            what: format!("{what} table"),
-            len: entry_bytes,
-            max: MAX_TABLE,
-        });
+        return Err(crate::error::too_large(
+            format!("{what} table"),
+            entry_bytes,
+            MAX_TABLE,
+        ));
     }
     let raw = src.read_vec(node_bytes, entry_bytes)?;
 
     let mut out = Vec::new();
-    out.try_reserve_exact(entries as usize)
-        .map_err(|_| Error::TooLarge {
-            what: format!("{what} entries"),
-            len: u64::from(entries) * E::SIZE,
-            max: MAX_TABLE,
-        })?;
+    out.try_reserve_exact(entries as usize).map_err(|_| {
+        crate::error::too_large(
+            format!("{what} entries"),
+            u64::from(entries) * E::SIZE,
+            MAX_TABLE,
+        )
+    })?;
     for set in 0..entry_set_count::<E>(entries) {
         let node = (set * E::NODE_SIZE) as usize;
         let index = crate::nsp::read_u32(&raw, node);
         let count = u64::from(crate::nsp::read_u32(&raw, node + 4));
         if u64::from(index) != set {
-            return Err(Error::Nca(format!(
+            return Err(crate::error::nca(format!(
                 "{what} entry set {set} is labelled {index}"
             )));
         }
         if count == 0 || count > entries_per_node::<E>() {
-            return Err(Error::Nca(format!(
+            return Err(crate::error::nca(format!(
                 "{what} entry set {set} holds {count} entries"
             )));
         }
@@ -112,7 +112,7 @@ pub(crate) fn read<E: Entry, S: ByteSource>(
                 .last()
                 .is_some_and(|last: &E| last.virt() >= entry.virt())
             {
-                return Err(Error::Nca(format!(
+                return Err(crate::error::nca(format!(
                     "{what} entries are not in ascending order"
                 )));
             }
@@ -120,13 +120,13 @@ pub(crate) fn read<E: Entry, S: ByteSource>(
         }
     }
     if out.len() != entries as usize {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table declares {entries} entries and holds {}",
             out.len()
         )));
     }
     if out[0].virt() != 0 {
-        return Err(Error::Nca(format!(
+        return Err(crate::error::nca(format!(
             "{what} table starts at {:#x}, not 0",
             out[0].virt()
         )));
@@ -135,7 +135,7 @@ pub(crate) fn read<E: Entry, S: ByteSource>(
     let last = ((entry_set_count::<E>(entries) - 1) * E::NODE_SIZE) as usize;
     let end = crate::nsp::read_u64(&raw, last + 8);
     if end == 0 {
-        return Err(Error::Nca(format!("{what} table ends at offset 0")));
+        return Err(crate::error::nca(format!("{what} table ends at offset 0")));
     }
     Ok((out, end))
 }

@@ -17,7 +17,6 @@
 //! ([`crate::xci`]) use the same table under the magic "HFS0" with 64-byte entries.
 
 use crate::source::{ByteSource, SliceSource};
-use crate::Error;
 
 pub const PFS0_MAGIC: u32 = 0x3053_4650; // "PFS0"
 /// Each entry: u64 offset, u64 size, u32 name_offset, u32 padding.
@@ -73,12 +72,12 @@ pub struct Pfs0 {
 }
 
 impl Pfs0 {
-    pub fn parse(data: &[u8]) -> Result<Pfs0, Error> {
+    pub fn parse(data: &[u8]) -> Result<Pfs0, String> {
         Pfs0::read_from(&SliceSource(data))
     }
 
     /// Reads only the header.
-    pub fn read_from<S: ByteSource>(src: &S) -> Result<Pfs0, Error> {
+    pub fn read_from<S: ByteSource>(src: &S) -> Result<Pfs0, String> {
         Pfs0::read_partition_at(src, 0, PartitionKind::Pfs0)
     }
 
@@ -87,23 +86,23 @@ impl Pfs0 {
         src: &S,
         at: u64,
         kind: PartitionKind,
-    ) -> Result<Pfs0, Error> {
+    ) -> Result<Pfs0, String> {
         const HEADER_SIZE: usize = 0x10;
         let entry_size = kind.entry_size();
         let mut head = [0u8; HEADER_SIZE];
         let got = src.read_at(at, &mut head)?;
         if got < HEADER_SIZE {
-            return Err(Error::Truncated {
-                what: format!("{} header", kind.name()),
-                expected: HEADER_SIZE,
+            return Err(crate::error::truncated(
+                format!("{} header", kind.name()),
+                HEADER_SIZE,
                 got,
-            });
+            ));
         }
         if read_u32(&head, 0) != kind.magic() {
-            return Err(Error::BadMagic {
-                what: kind.name().into(),
-                found: read_u32(&head, 0),
-            });
+            return Err(crate::error::bad_magic(
+                kind.name().into(),
+                read_u32(&head, 0),
+            ));
         }
 
         let file_count = read_u32(&head, 0x04) as u64;
@@ -113,13 +112,15 @@ impl Pfs0 {
         let strings_start = HEADER_SIZE as u64 + file_count * entry_size as u64;
         let header_len = strings_start + string_table_size;
         // Entry offsets are counted from the payload area.
-        let payload_base = at.checked_add(header_len).ok_or(Error::Overflow)?;
+        let payload_base = at
+            .checked_add(header_len)
+            .ok_or_else(crate::error::overflow)?;
         if payload_base > src.len() {
-            return Err(Error::Truncated {
-                what: format!("{} string table", kind.name()),
-                expected: usize::try_from(payload_base).unwrap_or(usize::MAX),
-                got: usize::try_from(src.len()).unwrap_or(usize::MAX),
-            });
+            return Err(crate::error::truncated(
+                format!("{} string table", kind.name()),
+                usize::try_from(payload_base).unwrap_or(usize::MAX),
+                usize::try_from(src.len()).unwrap_or(usize::MAX),
+            ));
         }
         // Only the header region; the rest can be gigabytes.
         let header = src.read_vec(at, header_len)?;
@@ -134,10 +135,7 @@ impl Pfs0 {
             let name_off = read_u32(&header, entry + 16) as usize;
             // `header` ends with the string table, so out-of-range names fail here.
             let name = read_cstr(&header, strings_start.saturating_add(name_off))
-                .ok_or(Error::BadStringTable {
-                    index: i,
-                    offset: name_off,
-                })?
+                .ok_or_else(|| crate::error::bad_string_table(i, name_off))?
                 .to_string();
             files.push(Pfs0File { offset, size, name });
         }
@@ -156,15 +154,18 @@ impl Pfs0 {
             f.offset = f.offset.saturating_add(base);
         }
         for (i, f) in files.iter().enumerate() {
-            let end = f.offset.checked_add(f.size).ok_or(Error::Overflow)?;
+            let end = f
+                .offset
+                .checked_add(f.size)
+                .ok_or_else(crate::error::overflow)?;
             if end > src.len() {
-                return Err(Error::FileOutOfBounds {
-                    index: i,
-                    name: f.name.clone(),
-                    offset: f.offset,
-                    size: f.size,
-                    image_size: src.len(),
-                });
+                return Err(crate::error::file_out_of_bounds(
+                    i,
+                    f.name.clone(),
+                    f.offset,
+                    f.size,
+                    src.len(),
+                ));
             }
         }
 
@@ -179,11 +180,11 @@ impl Pfs0 {
         &self,
         src: S,
         index: usize,
-    ) -> Result<crate::source::Window<S>, Error> {
+    ) -> Result<crate::source::Window<S>, String> {
         let f = self
             .files
             .get(index)
-            .ok_or_else(|| Error::Nca(format!("no file at index {} in this PFS0", index)))?;
+            .ok_or_else(|| crate::error::nca(format!("no file at index {} in this PFS0", index)))?;
         crate::source::Window::new(src, f.offset, f.size, &f.name)
     }
 
@@ -213,11 +214,11 @@ fn extents_fit(files: &[Pfs0File], base: u64, image_size: u64) -> bool {
     })
 }
 
-pub(crate) fn read_u32(data: &[u8], at: usize) -> u32 {
+pub fn read_u32(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
 }
 
-pub(crate) fn read_u64(data: &[u8], at: usize) -> u64 {
+pub fn read_u64(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
         data[at],
         data[at + 1],
@@ -337,14 +338,14 @@ mod tests {
     fn rejects_bad_magic() {
         let mut data = build_pfs0(&[]);
         data[0] = b'X';
-        assert!(matches!(Pfs0::parse(&data), Err(Error::BadMagic { .. })));
+        assert!(matches!(Pfs0::parse(&data), Err(e) if e.contains(": bad magic ")));
     }
 
     #[test]
     fn rejects_truncated_string_table() {
         let mut data = build_pfs0(&[("main.nca", &[1])]);
         data.truncate(30);
-        assert!(matches!(Pfs0::parse(&data), Err(Error::Truncated { .. })));
+        assert!(matches!(Pfs0::parse(&data), Err(e) if e.contains(": expected at least ")));
     }
 
     #[test]
@@ -354,7 +355,7 @@ mod tests {
         data[0x18..0x20].copy_from_slice(&0xFFFFu64.to_le_bytes());
         assert!(matches!(
             Pfs0::parse(&data),
-            Err(Error::FileOutOfBounds { .. })
+            Err(e) if e.contains("exceeds image size")
         ));
     }
 
@@ -438,7 +439,7 @@ mod tests {
         // Read as a PFS0 it is not one, and it says so under its own name.
         assert!(matches!(
             Pfs0::read_partition_at(&SliceSource(&image), AT as u64, PartitionKind::Pfs0),
-            Err(Error::BadMagic { .. })
+            Err(e) if e.contains(": bad magic ")
         ));
     }
 
@@ -458,7 +459,7 @@ mod tests {
 
         assert!(matches!(
             Pfs0::read_partition_at(&SliceSource(&image), AT, PartitionKind::Hfs0),
-            Err(Error::FileOutOfBounds { .. })
+            Err(e) if e.contains("exceeds image size")
         ));
     }
 
@@ -473,7 +474,7 @@ mod tests {
         fn len(&self) -> u64 {
             self.len
         }
-        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
             SliceSource(&self.header).read_at(offset, out)
         }
     }
@@ -513,7 +514,7 @@ mod tests {
         let (src, _) = huge_container(len - 0x1000, 0x1001, len);
         assert!(matches!(
             Pfs0::read_from(&src),
-            Err(Error::FileOutOfBounds { .. })
+            Err(e) if e.contains("exceeds image size")
         ));
     }
 }

@@ -2,7 +2,6 @@
 
 use super::{walk, HEADER_SIZE};
 use crate::source::ByteSource;
-use crate::Error;
 
 /// The largest metadata table [`RomFsIndex::read`] accepts before calling the
 /// header corrupt.
@@ -19,17 +18,19 @@ pub struct RomFsIndex {
 
 impl RomFsIndex {
     /// Read the header and the two metadata tables out of `src`.
-    pub fn read(src: &dyn ByteSource) -> Result<RomFsIndex, Error> {
+    pub fn read(src: &dyn ByteSource) -> Result<RomFsIndex, String> {
         let mut header = [0u8; HEADER_SIZE as usize];
         src.read_exact_at(0, &mut header)?;
         if crate::nsp::read_u64(&header, 0) != HEADER_SIZE {
-            return Err(Error::RomFs("not a RomFS image".into()));
+            return Err(crate::error::rom_fs("not a RomFS image".into()));
         }
-        let table = |offset_at: usize, what: &str| -> Result<Vec<u8>, Error> {
+        let table = |offset_at: usize, what: &str| -> Result<Vec<u8>, String> {
             let offset = crate::nsp::read_u64(&header, offset_at);
             let size = crate::nsp::read_u64(&header, offset_at + 8);
             if size > MAX_TABLE {
-                return Err(Error::RomFs(format!("{what} claims {size:#x} bytes")));
+                return Err(crate::error::rom_fs(format!(
+                    "{what} claims {size:#x} bytes"
+                )));
             }
             src.read_vec(offset, size)
         };

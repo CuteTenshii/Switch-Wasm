@@ -1,0 +1,13 @@
+[package]
+name = "switch-formats"
+version = "0.1.0"
+edition = "2021"
+description = "Nintendo Switch container formats: PFS0/NSP, XCI, NCA, RomFS, tickets and keys"
+license = "AGPL-3.0-or-later"
+
+[features]
+# The `testing` fixture modules, for other crates' tests.
+testing = []
+
+[lints]
+workspace = true

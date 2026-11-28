@@ -4,9 +4,8 @@
 //! Header fields read: 0x100 magic "HEAD", 0x110 package id, 0x118 last data
 //! page, 0x130/0x138 root partition header offset/size.
 
-use crate::nsp::{PartitionKind, Pfs0, Pfs0File};
+use crate::nsp::{PartitionKind, Pfs0, Pfs0File, PFS0_MAGIC};
 use crate::source::ByteSource;
-use crate::Error;
 
 pub const XCI_MAGIC: u32 = 0x4441_4548;
 pub const MAGIC_OFFSET: u64 = 0x100;
@@ -37,7 +36,7 @@ pub struct Xci {
 
 impl Xci {
     /// Reads only the headers.
-    pub fn read_from<S: ByteSource>(src: &S) -> Result<Xci, Error> {
+    pub fn read_from<S: ByteSource>(src: &S) -> Result<Xci, String> {
         let head = read_header(src)?;
         let package_id = read_u64(&head, 0x110);
         let valid_data_end = read_u32(&head, 0x118) as u64;
@@ -45,7 +44,7 @@ impl Xci {
         let mut partitions = Vec::new();
         for entry in Pfs0::read_partition_at(src, root_offset, PartitionKind::Hfs0)?.files {
             let files = Pfs0::read_partition_at(src, entry.offset, PartitionKind::Hfs0)
-                .map_err(|e| Error::Xci(format!("the {} partition: {e}", entry.name)))?;
+                .map_err(|e| crate::error::xci(format!("the {} partition: {e}", entry.name)))?;
             partitions.push(Partition {
                 name: entry.name,
                 offset: entry.offset,
@@ -93,29 +92,31 @@ impl Xci {
 }
 
 /// The file table of a PFS0 (`.nsp`) or of a cartridge image's partitions.
-pub fn read_container<S: ByteSource>(src: &S) -> Result<Pfs0, Error> {
+pub fn read_container<S: ByteSource>(src: &S) -> Result<Pfs0, String> {
     // Only a container that is not a PFS0 falls back to the cartridge reader.
     match Pfs0::read_from(src) {
-        Err(Error::BadMagic { .. }) if Xci::is_xci(src) => Ok(Xci::read_from(src)?.content()),
+        Err(_) if !has_pfs0_magic(src) && Xci::is_xci(src) => Ok(Xci::read_from(src)?.content()),
         other => other,
     }
 }
 
-fn read_header<S: ByteSource>(src: &S) -> Result<Vec<u8>, Error> {
+fn has_pfs0_magic<S: ByteSource>(src: &S) -> bool {
+    let mut magic = [0u8; 4];
+    matches!(src.read_at(0, &mut magic), Ok(4)) && u32::from_le_bytes(magic) == PFS0_MAGIC
+}
+
+fn read_header<S: ByteSource>(src: &S) -> Result<Vec<u8>, String> {
     let head = src.read_vec(0, HEADER_SIZE.min(src.len()))?;
     if head.len() < HEADER_SIZE as usize {
-        return Err(Error::Truncated {
-            what: "XCI header".into(),
-            expected: HEADER_SIZE as usize,
-            got: head.len(),
-        });
+        return Err(crate::error::truncated(
+            "XCI header".into(),
+            HEADER_SIZE as usize,
+            head.len(),
+        ));
     }
     let magic = read_u32(&head, MAGIC_OFFSET as usize);
     if magic != XCI_MAGIC {
-        return Err(Error::BadMagic {
-            what: "XCI".into(),
-            found: magic,
-        });
+        return Err(crate::error::bad_magic("XCI".into(), magic));
     }
     Ok(head)
 }
@@ -266,14 +267,14 @@ mod tests {
         let junk = vec![0u8; 0x400];
         assert!(matches!(
             read_container(&SliceSource(&junk)),
-            Err(Error::BadMagic { what, .. }) if what == "PFS0"
+            Err(e) if e.starts_with("PFS0: bad magic")
         ));
         // Truncated, with the magic intact.
         let mut cut = retail_shaped();
         cut.truncate(0x180);
         assert!(matches!(
             Xci::read_from(&SliceSource(&cut)),
-            Err(Error::Truncated { .. })
+            Err(e) if e.contains(": expected at least ")
         ));
     }
 
@@ -286,9 +287,6 @@ mod tests {
         let entry = root + 0x10;
         image[entry..entry + 8].copy_from_slice(&0x100u64.to_le_bytes());
         let e = Xci::read_from(&SliceSource(&image)).unwrap_err();
-        assert!(
-            matches!(&e, Error::Xci(msg) if msg.contains("secure")),
-            "{e}"
-        );
+        assert!(e.starts_with("XCI: ") && e.contains("secure"), "{e}");
     }
 }

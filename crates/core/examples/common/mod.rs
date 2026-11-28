@@ -885,7 +885,7 @@ fn install_firmware_program(cpu: &mut Cpu, keys: &KeySet, path: &Path, nca: swit
         return;
     };
     let Ok(exefs) = FileSource::open(path)
-        .map_err(|e| switch_core::Error::Io(e.to_string()))
+        .map_err(|e| e.to_string())
         .and_then(|file| nca.section_source(file, keys, exefs_index))
     else {
         return;
@@ -1641,7 +1641,7 @@ impl Title {
                 .and_then(|window| {
                     let section = nca
                         .romfs_section_index()
-                        .ok_or_else(|| switch_core::Error::Nca("no RomFS in this Manual".into()))?;
+                        .ok_or_else(|| "NCA: no RomFS in this Manual".to_string())?;
                     nca.romfs_source(window, &self.keys, section)
                 });
         match romfs {
@@ -1652,7 +1652,7 @@ impl Title {
 
     /// The RomFS source [`Title::mount_romfs`] uses; `None` if the NCA has no
     /// RomFS section.
-    pub fn romfs_source(&self) -> Option<Result<Box<dyn ByteSource>, switch_core::Error>> {
+    pub fn romfs_source(&self) -> Option<Result<Box<dyn ByteSource>, String>> {
         let window = program_window(&self.path, self.program.0, self.program.1);
         match &self.base {
             Some((base_path, base_program, base_nca)) => Some(

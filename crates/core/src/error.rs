@@ -12,25 +12,6 @@ pub enum Error {
     },
     /// A magic value did not match the expected format magic.
     BadMagic { what: String, found: u32 },
-    /// A PFS0 string-table entry pointed outside the table.
-    BadStringTable { index: usize, offset: usize },
-    /// A PFS0 file entry claimed an extent beyond the image.
-    FileOutOfBounds {
-        index: usize,
-        name: String,
-        offset: u64,
-        size: u64,
-        image_size: u64,
-    },
-    /// Like `Truncated`, but with `u64` offsets for containers past 4 GiB.
-    OutOfRange {
-        what: String,
-        start: u64,
-        end: u64,
-        available: u64,
-    },
-    /// An allocation larger than this target allows (`isize::MAX` on wasm32).
-    TooLarge { what: String, len: u64, max: u64 },
     /// The host's copy of a container file could not be read.
     Io(String),
     /// Arithmetic overflow while computing an address or extent.
@@ -45,15 +26,13 @@ pub enum Error {
     Nso(String),
     /// A RomFS image couldn't be walked.
     RomFs(String),
-    /// An ES ticket couldn't be parsed or its title key decrypted.
-    Ticket(String),
-    /// A cartridge image's partitions could not be walked.
-    Xci(String),
     /// A CPU fault (bad memory access, invalid state, unreachable).
     Cpu(String),
     /// A GPU fault: an unmapped address, a malformed command stream, or an
     /// unimplemented class or format.
     Gpu(String),
+    /// A container failed to parse or read; the message [`switch_formats`] gave.
+    Format(String),
     /// A GPU method that needs guest memory the backend has not finished putting back; the
     /// channel parks the submission to run on from that method later.
     GpuSyncPending,
@@ -74,52 +53,16 @@ impl fmt::Display for Error {
             Error::BadMagic { what, found } => {
                 write!(f, "{}: bad magic 0x{:08x}", what, found)
             }
-            Error::BadStringTable { index, offset } => write!(
-                f,
-                "PFS0 string table: entry {} name offset {} out of range",
-                index, offset
-            ),
-            Error::FileOutOfBounds {
-                index,
-                name,
-                offset,
-                size,
-                image_size,
-            } => write!(
-                f,
-                "PFS0 file {} ('{}'): range [{:#x}, {:#x}) exceeds image size {}",
-                index,
-                name,
-                offset,
-                offset + size,
-                image_size
-            ),
-            Error::OutOfRange {
-                what,
-                start,
-                end,
-                available,
-            } => write!(
-                f,
-                "{}: range [{:#x}, {:#x}) exceeds the {} bytes available",
-                what, start, end, available
-            ),
-            Error::TooLarge { what, len, max } => write!(
-                f,
-                "{} is {} bytes, larger than the {} bytes this build can hold in memory at once",
-                what, len, max
-            ),
             Error::Io(msg) => write!(f, "read failed: {}", msg),
             Error::Overflow => write!(f, "arithmetic overflow"),
             Error::Elf(msg) => write!(f, "ELF: {}", msg),
             Error::Nro(msg) => write!(f, "NRO: {}", msg),
             Error::Nca(msg) => write!(f, "NCA: {}", msg),
-            Error::Xci(msg) => write!(f, "XCI: {}", msg),
             Error::Nso(msg) => write!(f, "NSO: {}", msg),
             Error::RomFs(msg) => write!(f, "RomFS: {}", msg),
-            Error::Ticket(msg) => write!(f, "ticket: {}", msg),
             Error::Cpu(msg) => write!(f, "CPU: {}", msg),
             Error::Gpu(msg) => write!(f, "GPU: {}", msg),
+            Error::Format(msg) => f.write_str(msg),
             Error::GpuSyncPending => write!(f, "GPU: waiting for the backend's readbacks"),
         }
     }
@@ -128,6 +71,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A [`switch_formats`] failure, so `?` carries it into core code.
+impl From<String> for Error {
+    fn from(msg: String) -> Error {
+        Error::Format(msg)
+    }
+}
 
 /// A guest-memory failure under a shader, carried through it whole.
 impl From<Error> for switch_shader::Error {

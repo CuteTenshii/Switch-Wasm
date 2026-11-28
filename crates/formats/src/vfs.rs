@@ -14,9 +14,9 @@ pub const ENTRY_TYPE_FILE: u8 = 1;
 /// Errors come back to the guest as a failed request.
 pub trait HostFile: ByteSource {
     /// Write all of `data` at `offset`, growing the file and zero-filling any gap.
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), crate::Error>;
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), String>;
     /// Truncate or zero-extend to `len`.
-    fn set_len(&self, len: u64) -> Result<(), crate::Error>;
+    fn set_len(&self, len: u64) -> Result<(), String>;
 }
 
 /// One entry as `fsDirRead` reports it.
@@ -606,7 +606,7 @@ mod tests {
             self.data.borrow().len() as u64
         }
 
-        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, crate::Error> {
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
             let data = self.data.borrow();
             let start = (offset as usize).min(data.len());
             let n = out.len().min(data.len() - start);
@@ -616,9 +616,9 @@ mod tests {
     }
 
     impl HostFile for MemHost {
-        fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), crate::Error> {
+        fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), String> {
             if self.broken {
-                return Err(crate::Error::Io("refused".into()));
+                return Err(crate::error::io("refused".into()));
             }
             let mut contents = self.data.borrow_mut();
             let end = offset as usize + data.len();
@@ -629,9 +629,9 @@ mod tests {
             Ok(())
         }
 
-        fn set_len(&self, len: u64) -> Result<(), crate::Error> {
+        fn set_len(&self, len: u64) -> Result<(), String> {
             if self.broken {
-                return Err(crate::Error::Io("refused".into()));
+                return Err(crate::error::io("refused".into()));
             }
             self.data.borrow_mut().resize(len as usize, 0);
             Ok(())

@@ -161,17 +161,17 @@ impl ByteSource for HostSource {
         self.len
     }
 
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, switch_core::Error> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
         if offset >= self.len {
             return Ok(0);
         }
         let want = ((out.len() as u64).min(self.len - offset)) as usize;
         let done = host_read(self.file, offset, &mut out[..want]);
         if done != want {
-            return Err(switch_core::Error::Io(format!(
-                "host read of {} bytes at {:#x} returned {}",
+            return Err(format!(
+                "read failed: host read of {} bytes at {:#x} returned {}",
                 want, offset, done
-            )));
+            ));
         }
         Ok(done)
     }
@@ -283,7 +283,7 @@ struct Update {
 
 impl Update {
     /// A fresh window over the update's Program NCA.
-    fn program_window(&self) -> Result<Window<HostSource>, switch_core::Error> {
+    fn program_window(&self) -> Result<Window<HostSource>, String> {
         Window::new(
             self.src,
             self.program.0,
@@ -303,7 +303,7 @@ struct Dlc {
 }
 
 impl Dlc {
-    fn window(&self) -> Result<Window<HostSource>, switch_core::Error> {
+    fn window(&self) -> Result<Window<HostSource>, String> {
         Window::new(self.src, self.nca.0, self.nca.1, "add-on content nca")
     }
 }

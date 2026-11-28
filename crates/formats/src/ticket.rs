@@ -4,7 +4,6 @@
 
 use crate::keys::KeySet;
 use crate::source::ByteSource;
-use crate::Error;
 
 const BODY_OFFSET_TITLEKEY_BLOCK: usize = 0x40;
 const BODY_OFFSET_TITLEKEY_TYPE: usize = 0x141;
@@ -34,24 +33,25 @@ fn body_offset(sig_type: u32) -> Option<usize> {
 }
 
 impl Ticket {
-    pub fn parse(data: &[u8]) -> Result<Ticket, Error> {
+    pub fn parse(data: &[u8]) -> Result<Ticket, String> {
         if data.len() < 4 {
-            return Err(Error::Truncated {
-                what: "ticket signature type".into(),
-                expected: 4,
-                got: data.len(),
-            });
+            return Err(crate::error::truncated(
+                "ticket signature type".into(),
+                4,
+                data.len(),
+            ));
         }
         let sig_type = crate::nsp::read_u32(data, 0);
-        let body = body_offset(sig_type)
-            .ok_or_else(|| Error::Ticket(format!("unknown signature type {:#x}", sig_type)))?;
+        let body = body_offset(sig_type).ok_or_else(|| {
+            crate::error::ticket(format!("unknown signature type {:#x}", sig_type))
+        })?;
         let need = body + BODY_MIN_SIZE;
         if data.len() < need {
-            return Err(Error::Truncated {
-                what: "ticket body".into(),
-                expected: need,
-                got: data.len(),
-            });
+            return Err(crate::error::truncated(
+                "ticket body".into(),
+                need,
+                data.len(),
+            ));
         }
 
         let mut wrapped_title_key = [0u8; 16];
@@ -74,9 +74,9 @@ impl Ticket {
     }
 
     /// The still-wrapped title key, Common crypto only.
-    pub fn title_key_block(&self) -> Result<[u8; 16], Error> {
+    pub fn title_key_block(&self) -> Result<[u8; 16], String> {
         if self.titlekey_type != 0 {
-            return Err(Error::Ticket(
+            return Err(crate::error::ticket(
                 "personalized ticket: its title key is RSA-wrapped with a console's ETicket key, which this emulator doesn't have".into(),
             ));
         }
@@ -89,15 +89,15 @@ pub fn find_wrapped_title_key<S: ByteSource>(
     rights_id: &[u8; 16],
     files: &[crate::nsp::Pfs0File],
     src: &S,
-) -> Result<[u8; 16], Error> {
+) -> Result<[u8; 16], String> {
     let want_name = format!("{}.tik", hex_lower(rights_id));
     let f = files
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case(&want_name))
-        .ok_or_else(|| Error::Ticket(format!("no {} in this NSP", want_name)))?;
+        .ok_or_else(|| crate::error::ticket(format!("no {} in this NSP", want_name)))?;
     let end = f.offset.saturating_add(f.size);
     if end > src.len() {
-        return Err(Error::Ticket("ticket entry exceeds the NSP".into()));
+        return Err(crate::error::ticket("ticket entry exceeds the NSP".into()));
     }
     // The largest signature type ends the body at 0x3b0; ignore anything past it.
     const MAX_TICKET: u64 = 0x1000;
@@ -112,7 +112,7 @@ pub fn load_bundled_title_key<S: ByteSource>(
     nca: &crate::nca::Nca,
     files: &[crate::nsp::Pfs0File],
     src: &S,
-) -> Result<bool, Error> {
+) -> Result<bool, String> {
     if !nca.has_rights_id() {
         return Ok(false);
     }
@@ -182,23 +182,23 @@ mod tests {
     fn rejects_personalized_crypto() {
         let data = build_ticket([0u8; 16], 1, 0, [0u8; 16]);
         let tik = Ticket::parse(&data).unwrap();
-        assert!(matches!(tik.title_key_block(), Err(Error::Ticket(_))));
+        assert!(matches!(tik.title_key_block(), Err(e) if e.starts_with("ticket: ")));
     }
 
     #[test]
     fn rejects_unknown_signature_type() {
         let mut data = vec![0u8; 0x300];
         data[0..4].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
-        assert!(matches!(Ticket::parse(&data), Err(Error::Ticket(_))));
+        assert!(matches!(Ticket::parse(&data), Err(e) if e.starts_with("ticket: ")));
     }
 
     #[test]
     fn rejects_truncated_ticket() {
-        assert!(matches!(Ticket::parse(&[0u8; 8]), Err(Error::Ticket(_))));
+        assert!(matches!(Ticket::parse(&[0u8; 8]), Err(e) if e.starts_with("ticket: ")));
         // A valid signature type but a body too short to hold rights_id.
         let mut data = vec![0u8; 0x140 + 0x10];
         data[0..4].copy_from_slice(&0x010004u32.to_le_bytes());
-        assert!(matches!(Ticket::parse(&data), Err(Error::Truncated { .. })));
+        assert!(matches!(Ticket::parse(&data), Err(e) if e.contains(": expected at least ")));
     }
 
     fn nsp_with_ticket(

@@ -9,8 +9,6 @@ mod index;
 pub use build::build;
 pub use index::RomFsIndex;
 
-use crate::Error;
-
 /// The header's declared size; RomFS has no magic, so this is the format check.
 pub const HEADER_SIZE: u64 = 0x50;
 
@@ -42,17 +40,17 @@ pub struct RomFs<'a> {
 
 impl<'a> RomFs<'a> {
     /// Walk the metadata tables and collect every file in the image.
-    pub fn parse(image: &'a [u8]) -> Result<RomFs<'a>, Error> {
+    pub fn parse(image: &'a [u8]) -> Result<RomFs<'a>, String> {
         if (image.len() as u64) < HEADER_SIZE {
-            return Err(Error::Truncated {
-                what: "RomFS header".into(),
-                expected: HEADER_SIZE as usize,
-                got: image.len(),
-            });
+            return Err(crate::error::truncated(
+                "RomFS header".into(),
+                HEADER_SIZE as usize,
+                image.len(),
+            ));
         }
         let header_size = crate::nsp::read_u64(image, 0);
         if header_size != HEADER_SIZE {
-            return Err(Error::RomFs(format!(
+            return Err(crate::error::rom_fs(format!(
                 "header size is {:#x}, expected {:#x}; not a RomFS image",
                 header_size, HEADER_SIZE
             )));
@@ -103,15 +101,15 @@ impl<'a> RomFs<'a> {
 }
 
 /// Walk the metadata tables and collect every file they describe.
-fn walk(dir_table: &[u8], file_table: &[u8]) -> Result<Vec<RomFsFile>, Error> {
+fn walk(dir_table: &[u8], file_table: &[u8]) -> Result<Vec<RomFsFile>, String> {
     // Bound the walk against cyclic chains: each table holds at most
     // size / fixed-part entries, and each directory is read twice.
     let mut budget =
         2 * (dir_table.len() / DIR_ENTRY_SIZE) + file_table.len() / FILE_ENTRY_SIZE + 2;
-    let spend = |budget: &mut usize| -> Result<(), Error> {
-        *budget = budget
-            .checked_sub(1)
-            .ok_or_else(|| Error::RomFs("entry chain doesn't terminate; corrupt image".into()))?;
+    let spend = |budget: &mut usize| -> Result<(), String> {
+        *budget = budget.checked_sub(1).ok_or_else(|| {
+            crate::error::rom_fs("entry chain doesn't terminate; corrupt image".into())
+        })?;
         Ok(())
     };
     let mut files = Vec::new();
@@ -147,14 +145,14 @@ fn walk(dir_table: &[u8], file_table: &[u8]) -> Result<Vec<RomFsFile>, Error> {
 }
 
 /// Slice one of the header's declared tables out of the image.
-fn table<'a>(image: &'a [u8], offset: u64, size: u64, what: &str) -> Result<&'a [u8], Error> {
+fn table<'a>(image: &'a [u8], offset: u64, size: u64, what: &str) -> Result<&'a [u8], String> {
     let start = offset as usize;
-    let end = start.checked_add(size as usize).ok_or(Error::Overflow)?;
-    image.get(start..end).ok_or_else(|| Error::Truncated {
-        what: what.to_owned(),
-        expected: end,
-        got: image.len(),
-    })
+    let end = start
+        .checked_add(size as usize)
+        .ok_or_else(crate::error::overflow)?;
+    image
+        .get(start..end)
+        .ok_or_else(|| crate::error::truncated(what.to_owned(), end, image.len()))
 }
 
 /// The bytes of one metadata entry: its fixed part plus its name, which the
@@ -164,19 +162,23 @@ fn entry<'a>(
     offset: u32,
     fixed_size: usize,
     what: &str,
-) -> Result<&'a [u8], Error> {
+) -> Result<&'a [u8], String> {
     let start = offset as usize;
-    let fixed_end = start.checked_add(fixed_size).ok_or(Error::Overflow)?;
+    let fixed_end = start
+        .checked_add(fixed_size)
+        .ok_or_else(crate::error::overflow)?;
     if fixed_end > table.len() {
-        return Err(Error::RomFs(format!(
+        return Err(crate::error::rom_fs(format!(
             "RomFS {} entry at {:#x} is outside its metadata table",
             what, offset
         )));
     }
     let name_len = crate::nsp::read_u32(table, fixed_end - 4) as usize;
-    let end = fixed_end.checked_add(name_len).ok_or(Error::Overflow)?;
+    let end = fixed_end
+        .checked_add(name_len)
+        .ok_or_else(crate::error::overflow)?;
     if end > table.len() {
-        return Err(Error::RomFs(format!(
+        return Err(crate::error::rom_fs(format!(
             "RomFS {} entry at {:#x} has a name that runs past its metadata table",
             what, offset
         )));
@@ -185,10 +187,10 @@ fn entry<'a>(
 }
 
 /// The name of an entry produced by [`entry`].
-fn name(entry: &[u8], fixed_size: usize, what: &str) -> Result<String, Error> {
+fn name(entry: &[u8], fixed_size: usize, what: &str) -> Result<String, String> {
     std::str::from_utf8(&entry[fixed_size..])
         .map(|s| s.to_owned())
-        .map_err(|_| Error::RomFs(format!("RomFS {} entry has a non-UTF-8 name", what)))
+        .map_err(|_| crate::error::rom_fs(format!("RomFS {} entry has a non-UTF-8 name", what)))
 }
 
 #[cfg(test)]
@@ -398,7 +400,7 @@ mod tests {
     fn rejects_a_non_romfs_image() {
         let mut image = build_tree(&[("a.bin", b"A")], None);
         image[0] = 0x40;
-        assert!(matches!(RomFs::parse(&image), Err(Error::RomFs(_))));
+        assert!(matches!(RomFs::parse(&image), Err(e) if e.starts_with("RomFS: ")));
     }
 
     #[test]
@@ -406,7 +408,7 @@ mod tests {
         let image = build_tree(&[("a.bin", b"A")], None);
         assert!(matches!(
             RomFs::parse(&image[..0x20]),
-            Err(Error::Truncated { .. })
+            Err(e) if e.contains(": expected at least ")
         ));
     }
 
@@ -416,7 +418,7 @@ mod tests {
         // Point the first file entry's sibling link back at itself.
         let file_table = crate::nsp::read_u64(&image, 0x38) as usize;
         image[file_table + 4..file_table + 8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(RomFs::parse(&image), Err(Error::RomFs(_))));
+        assert!(matches!(RomFs::parse(&image), Err(e) if e.starts_with("RomFS: ")));
     }
 
     #[test]
@@ -424,7 +426,7 @@ mod tests {
         let mut image = build_tree(&[("a.bin", b"A")], None);
         let dir_table = crate::nsp::read_u64(&image, 0x18) as usize;
         image[dir_table + 0x0C..dir_table + 0x10].copy_from_slice(&0x7000u32.to_le_bytes());
-        assert!(matches!(RomFs::parse(&image), Err(Error::RomFs(_))));
+        assert!(matches!(RomFs::parse(&image), Err(e) if e.starts_with("RomFS: ")));
     }
 
     #[test]

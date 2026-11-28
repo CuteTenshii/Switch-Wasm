@@ -185,7 +185,7 @@ fn mount_add_on_content(cpu: &mut Cpu, keys: &switch_core::keys::KeySet, dlc: &[
             let nca = Nca::parse_source(&window, Some(keys))?;
             let index = nca
                 .romfs_section_index()
-                .ok_or_else(|| switch_core::Error::Nca("no RomFS in this archive".into()))?;
+                .ok_or_else(|| "NCA: no RomFS in this archive".to_string())?;
             nca.romfs_source(window, keys, index)
         });
         match romfs {
@@ -282,7 +282,7 @@ fn mount_manual(s: &mut crate::Session, container: &crate::HostSource) {
     let romfs = Window::new(*container, f.offset, f.size, &f.name).and_then(|window| {
         let section = nca
             .romfs_section_index()
-            .ok_or_else(|| switch_core::Error::Nca("no RomFS in this Manual".into()))?;
+            .ok_or_else(|| "NCA: no RomFS in this Manual".to_string())?;
         nca.romfs_source(window, &s.keys, section)
     });
     match romfs {
