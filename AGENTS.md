@@ -21,6 +21,9 @@ the TypeScript frontend plus the Rust core compiled to `wasm32-unknown-unknown`.
 
 - `crates/core`: dependency-free emulator core, including the AArch64
   interpreter and JIT, loaders, services, memory, audio, and software GPU.
+- `crates/formats`: container formats (PFS0/NSP, XCI, NCA, RomFS, tickets,
+  keys) read through `ByteSource`; failures are `Err(String)`. The core
+  re-exports its modules, so `switch_core::nca` and the like still resolve.
 - `crates/shader`: Maxwell shader decoding, the scalar interpreter the software
   renderer runs, and WGSL translation. It reaches guest memory only through
   sources the core passes in.
