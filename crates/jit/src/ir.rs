@@ -1,13 +1,13 @@
 //! The translated form of an instruction: what a [`Block`] is made of.
 //! Operands are extracted from the encoding when the block is built.
 
-use crate::cpu::bits::Extract;
-use crate::cpu::fp::FpForm;
-use crate::cpu::loadstore::{Acc, Ext, PairKind, Wb};
-use crate::cpu::system::SysOp;
+use switch_arm::bits::Extract;
+use switch_arm::fp::FpForm;
+use switch_arm::loadstore::{Acc, Ext, PairKind, Wb};
+use switch_arm::system::SysOp;
 
 #[derive(Debug, Clone, Copy)]
-pub(in crate::cpu) enum Op {
+pub enum Op {
     /// A hint, barrier or PSTATE-immediate write, retired with no effect.
     Nop,
     /// Not translated: run the original instruction through the interpreter.
@@ -379,7 +379,7 @@ pub(in crate::cpu) enum Op {
 }
 
 impl Op {
-    pub(super) fn load_store_imm(rt: u8, rn: u8, acc: Acc, wb: Wb, offset: i64) -> Op {
+    pub fn load_store_imm(rt: u8, rn: u8, acc: Acc, wb: Wb, offset: i64) -> Op {
         match acc {
             Acc::Load64 => Op::Load64 { rt, rn, wb, offset },
             Acc::Store64 => Op::Store64 { rt, rn, wb, offset },
@@ -397,7 +397,7 @@ impl Op {
         }
     }
 
-    pub(super) fn pair(rt: u8, rt2: u8, rn: u8, offset: i64, kind: PairKind, wb: Wb) -> Op {
+    pub fn pair(rt: u8, rt2: u8, rn: u8, offset: i64, kind: PairKind, wb: Wb) -> Op {
         match kind {
             PairKind::Load64 => Op::PairLoad64 {
                 rt,
@@ -428,7 +428,7 @@ impl Op {
 /// The instruction a block ends on. Conditional branches are [`Exit`]s instead;
 /// a block with no terminator falls through at the length or page limit.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Term {
+pub enum Term {
     /// `B #imm`.
     B { target: u32 },
     /// `BL #imm`.
@@ -455,7 +455,7 @@ pub(super) enum Term {
 /// Carries its own tag byte for cheaper dispatch.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
-pub(super) enum Exit {
+pub enum Exit {
     /// `B.cond`.
     Cond { cond: u8, target: u32 },
     /// `CBZ`/`CBNZ`.
@@ -518,14 +518,14 @@ impl Exit {
 
 /// An `ADD`/`SUB`/`CMP`/`CMN` immediate packed into sixteen bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PackedImm(u16);
+pub struct PackedImm(u16);
 
 impl PackedImm {
     const SHIFTED: u16 = 1 << 12;
     const SUB: u16 = 1 << 13;
     const SF: u16 = 1 << 14;
 
-    pub(super) fn new(imm: u32, sub: bool, sf: bool) -> Option<PackedImm> {
+    pub fn new(imm: u32, sub: bool, sf: bool) -> Option<PackedImm> {
         let low = if imm & !0xFFF == 0 {
             imm as u16
         } else if imm & !0xFF_F000 == 0 {
@@ -539,7 +539,7 @@ impl PackedImm {
     }
 
     /// The constant, uninverted.
-    pub(super) fn imm(self) -> u64 {
+    pub fn imm(self) -> u64 {
         let low = u64::from(self.0 & 0xFFF);
         if self.0 & Self::SHIFTED != 0 {
             low << 12
@@ -549,27 +549,27 @@ impl PackedImm {
     }
 
     /// 1 for a subtraction, which is also the carry in.
-    pub(super) fn carry(self) -> u8 {
+    pub fn carry(self) -> u8 {
         u8::from(self.0 & Self::SUB != 0)
     }
 
-    pub(super) fn sf(self) -> bool {
+    pub fn sf(self) -> bool {
         self.0 & Self::SF != 0
     }
 }
 
 /// Where a conditional branch sits in a block, with its span precomputed.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Branch {
+pub struct Branch {
     /// Index into [`Block::ops`].
-    pub(super) at: u32,
+    pub at: u32,
     /// Instructions the branch covers.
-    pub(super) span: u8,
-    pub(super) exit: Exit,
+    pub span: u8,
+    pub exit: Exit,
 }
 
 impl Branch {
-    pub(super) fn new(at: u32, exit: Exit) -> Branch {
+    pub fn new(at: u32, exit: Exit) -> Branch {
         Branch {
             at,
             span: exit.span(),
@@ -586,12 +586,12 @@ const LINKS: usize = 4;
 
 /// Whether a block has been emitted as wasm. Blocks start cold and are counted up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Code {
+pub enum Code {
     /// Entered this many times, not emitted yet.
     Cold(u32),
     /// Emitted: its entry point and how many entries handed back without retiring anything.
     Ready {
-        entry: super::host::Entry,
+        entry: crate::host::Entry,
         misses: u16,
     },
     /// Never to be emitted.
@@ -600,31 +600,31 @@ pub(super) enum Code {
 
 /// A run of instructions with a single entry point, translated once.
 #[derive(Debug)]
-pub(super) struct Block {
-    /// The last [`LINKS`] successors, most recent first. [`Weak`] so a dropped
+pub struct Block {
+    /// The last `LINKS` successors, most recent first. [`Weak`](std::rc::Weak) so a dropped
     /// (invalidated) block cannot be reached through a link.
-    pub(super) link: std::cell::RefCell<[(u32, std::rc::Weak<Block>); LINKS]>,
-    pub(super) code: std::cell::Cell<Code>,
-    pub(super) start: u32,
+    pub link: std::cell::RefCell<[(u32, std::rc::Weak<Block>); LINKS]>,
+    pub code: std::cell::Cell<Code>,
+    pub start: u32,
     /// One entry per instruction before the terminator; branch slots hold [`Op::Nop`].
-    pub(super) ops: Vec<Op>,
+    pub ops: Vec<Op>,
     /// Original instruction words, kept for fault run-up trails.
-    pub(super) words: Vec<u32>,
+    pub words: Vec<u32>,
     /// Conditional branches, in ascending order.
-    pub(super) exits: Vec<Branch>,
+    pub exits: Vec<Branch>,
     /// Whether any exit is a followed [`Exit::Jump`].
-    pub(super) follows: bool,
-    pub(super) term: Option<Term>,
+    pub follows: bool,
+    pub term: Option<Term>,
     /// Page numbers the block was read from; a store to any drops the block.
-    pub(super) pages: Vec<u32>,
+    pub pages: Vec<u32>,
     /// The other blocks compiled into this one's region, in the order its
     /// `run` numbers them from 1. Cleared with the compiled form.
-    pub(super) members: std::cell::RefCell<Vec<std::rc::Rc<Block>>>,
+    pub members: std::cell::RefCell<Vec<std::rc::Rc<Block>>>,
 }
 
 impl Block {
     /// Trims `ops` and `words`, which the translator sizes for the longest block.
-    pub(super) fn new(
+    pub fn new(
         start: u32,
         mut ops: Vec<Op>,
         mut words: Vec<u32>,
@@ -651,7 +651,7 @@ impl Block {
     }
 
     /// The address of the `i`th instruction, across followed `B`s.
-    pub(super) fn pc_at(&self, i: usize) -> u32 {
+    pub fn pc_at(&self, i: usize) -> u32 {
         let (mut run_pc, mut run_i) = (self.start, 0usize);
         for branch in &self.exits {
             let Exit::Jump { target } = branch.exit else {
@@ -668,7 +668,7 @@ impl Block {
 
     /// Where control can go next that is known before running: conditional
     /// branch targets, a `B`'s target, and the fall-through of a block cut short.
-    pub(super) fn successors(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn successors(&self) -> impl Iterator<Item = u32> + '_ {
         let exits = self.exits.iter().filter_map(|branch| match branch.exit {
             Exit::Cond { target, .. }
             | Exit::Cbz { target, .. }
@@ -687,7 +687,7 @@ impl Block {
     }
 
     /// Where a terminator whose target is a register has recently gone, from the links.
-    pub(super) fn observed(&self) -> Vec<u32> {
+    pub fn observed(&self) -> Vec<u32> {
         match self.term {
             Some(
                 Term::Br { .. }
@@ -708,7 +708,7 @@ impl Block {
 
     /// The blocks a region may compile in with this one: [`Block::successors`],
     /// where a call goes and returns to, and what [`Block::observed`] saw.
-    pub(super) fn region_successors(&self) -> Vec<u32> {
+    pub fn region_successors(&self) -> Vec<u32> {
         let mut out: Vec<u32> = self.successors().collect();
         match self.term {
             Some(Term::Bl { target, ret_pc }) => out.extend([target, ret_pc]),
@@ -720,7 +720,7 @@ impl Block {
     }
 
     /// Pages this block's compiled region was read from, its members' included.
-    pub(super) fn region_pages(&self) -> Vec<u32> {
+    pub fn region_pages(&self) -> Vec<u32> {
         let mut pages = self.pages.clone();
         for member in self.members.borrow().iter() {
             for &page in &member.pages {
@@ -733,22 +733,22 @@ impl Block {
     }
 
     #[inline(always)]
-    pub(super) fn successor(&self, pc: u32) -> Option<std::rc::Rc<Block>> {
+    pub fn successor(&self, pc: u32) -> Option<std::rc::Rc<Block>> {
         let links = self.link.borrow();
         links.iter().find(|l| l.0 == pc).and_then(|l| l.1.upgrade())
     }
 
     #[inline(always)]
-    pub(super) fn link_to(&self, pc: u32, block: &std::rc::Rc<Block>) {
+    pub fn link_to(&self, pc: u32, block: &std::rc::Rc<Block>) {
         let mut links = self.link.borrow_mut();
         links.rotate_right(1);
         links[0] = (pc, std::rc::Rc::downgrade(block));
     }
 
     /// Release the emitted form's table slot; the block goes on being interpreted.
-    pub(super) fn drop_code(&self) {
+    pub fn drop_code(&self) {
         if let Code::Ready { entry, .. } = self.code.replace(Code::Never) {
-            super::host::release(entry);
+            crate::host::release(entry);
         }
         self.members.borrow_mut().clear();
     }

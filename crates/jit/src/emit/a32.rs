@@ -5,28 +5,28 @@
 use super::a32_neon::neon_writable;
 use super::a32_vfp::vfp_writable;
 use super::*;
-use crate::cpu::a32::loadstore::Access;
-use crate::cpu::jit::a32::decode::{decode, Decoded};
-use crate::cpu::jit::a32::{
+use crate::a32::decode::{decode, Decoded};
+use crate::a32::{
     Block as A32Block, Kind, Offset, Op as A32Op, Operand, Term as A32Term, TermKind, ALWAYS,
 };
+use switch_arm::a32::loadstore::Access;
 
 /// Registers hold 32-bit values zero-extended to 64.
 const WORD: i64 = 0xFFFF_FFFF;
 
 /// What [`emit_a32`] wrote.
-pub(in crate::cpu::jit) struct EmittedA32 {
-    pub(in crate::cpu::jit) module: Vec<u8>,
+pub struct EmittedA32 {
+    pub module: Vec<u8>,
     /// The most instructions the module can retire: the leading ops it covers, and
     /// the terminator too when it leaves through a branch.
-    pub(in crate::cpu::jit) retires: usize,
+    pub retires: usize,
 }
 
 /// Emit as many of `block`'s leading ops as there are writers for, as a module
 /// exporting `run`. A block written whole, with a terminator that branches or
 /// none at all, leaves with [`LEFT`] and `pc` set; `chain` has it jump into the
 /// next compiled block through the function table.
-pub(in crate::cpu::jit) fn emit_a32(
+pub fn emit_a32(
     block: &A32Block,
     layout: Layout,
     chain: bool,
@@ -479,7 +479,7 @@ impl Emitter<'_> {
     }
 
     /// Push `r`, with `r15` as the address of the instruction at `pc` plus 8.
-    pub(super) fn a32_read(&mut self, r: u8, pc: u32) {
+    pub fn a32_read(&mut self, r: u8, pc: u32) {
         if r == 15 {
             self.f.i64_const(i64::from(pc.wrapping_add(8)));
         } else {
@@ -736,7 +736,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// A data-processing instruction, as [`crate::cpu::Cpu::a32_alu`] computes it.
+    /// A data-processing instruction, as the core's `Cpu::a32_alu` computes it.
     fn a32_data_processing(
         &mut self,
         opcode: u8,

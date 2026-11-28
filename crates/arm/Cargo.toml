@@ -1,0 +1,9 @@
+[package]
+name = "switch-arm"
+version = "0.1.0"
+edition = "2021"
+description = "ARM encoding helpers shared by the interpreter and the JIT"
+license = "AGPL-3.0-or-later"
+
+[lints]
+workspace = true

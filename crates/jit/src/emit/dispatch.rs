@@ -3,9 +3,9 @@
 use super::*;
 
 impl Emitter<'_> {
-    /// Push the tick [`Cpu::system_tick`] answers at this instruction. Core 0
+    /// Push the tick the core's `Cpu::system_tick` answers at this instruction. Core 0
     /// reads its own cycles, which `run_jit` settles only when the chain ends.
-    pub(super) fn system_tick(&mut self) {
+    pub fn system_tick(&mut self) {
         self.fuel_used = true;
         self.f.local_get(STATE);
         self.f.i32_load(ALIGN_4, self.layout.core);
@@ -24,7 +24,7 @@ impl Emitter<'_> {
         self.f.i64_atomic_load();
         self.f.end();
         // `cycles * TICK_HZ / CLOCK_HZ` without its 128-bit product, as `q * N + r * N / D`.
-        let (n, d) = (i64::from(TICK_HZ), i64::from(CLOCK_RATES_HZ[0]));
+        let (n, d) = (i64::from(TICK_HZ), i64::from(self.layout.clock_hz));
         self.f.local_tee(L_T);
         self.f.i64_const(d);
         self.f.i64_div_u();
@@ -41,7 +41,7 @@ impl Emitter<'_> {
     }
 
     /// One op, or `false` if there is no way to write it yet.
-    pub(super) fn op(&mut self, op: &Op, retired: usize) -> bool {
+    pub fn op(&mut self, op: &Op, retired: usize) -> bool {
         match *op {
             Op::Nop => true,
             Op::MovConst { .. }
@@ -535,7 +535,7 @@ impl Emitter<'_> {
                 if is_imm {
                     self.f.i64_const(i64::from(imm));
                 } else {
-                    // Narrowed, as [`crate::cpu::Cpu::add_carry_overflow`] does.
+                    // Narrowed, as the core's `Cpu::add_carry_overflow` does.
                     self.read_reg(rm, sf);
                 }
                 self.invert_if(u8::from(sub), sf);

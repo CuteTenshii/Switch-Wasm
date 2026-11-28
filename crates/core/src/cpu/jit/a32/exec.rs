@@ -1,14 +1,14 @@
 //! Running a block: its ops through the interpreter's helpers, then its terminator.
 
-use super::decode::translate;
 use super::{Block, Kind, Offset, Op, Operand, Term, TermKind, ALWAYS};
 use crate::cpu::a32::shift::{shift_by_register, shift_c};
 use crate::cpu::jit::emit::{emit_a32, COUNT_MASK, LEFT};
 use crate::cpu::jit::exec::{HOT, MAX_MISSES};
 use crate::cpu::jit::host;
 use crate::cpu::jit::ir::Code;
-use crate::cpu::{Cpu, ExecMode, Layout, Result, RunReport};
+use crate::cpu::{Cpu, ExecMode, Result, RunReport};
 use std::rc::Rc;
+use switch_jit::a32::translate;
 
 /// What a visit to an emitted block did.
 struct Entered {
@@ -69,7 +69,7 @@ impl Cpu {
             self.jit.executed += 1;
             return block;
         }
-        let block = Rc::new(translate(&self.mem, pc));
+        let block = Rc::new(translate(&*self.mem, pc));
         for &page in &block.pages {
             self.mem
                 .mark_code_page(u64::from(page << crate::mem::PAGE_BITS));
@@ -155,10 +155,10 @@ impl Cpu {
         self.jit.chain.fuel = fuel;
         self.jit.chain.origin = self.cycles.wrapping_add_signed(i64::from(fuel));
         self.jit.chain.hops = 0;
-        let state = self as *mut Cpu;
+        let state = self as *mut Cpu as usize;
         // SAFETY: `entry` came from `host::install` for this block and is only
         // released after it leaves the chain table; it was emitted against
-        // `Layout::of_cpu`, as were the blocks it can jump to.
+        // `Cpu::LAYOUT`, as were the blocks it can jump to.
         let answer = unsafe { host::enter(entry, state) };
         let entered = Entered {
             retired: (answer & COUNT_MASK) as usize,
@@ -210,11 +210,11 @@ impl Cpu {
             return;
         }
         block.code.set(Code::Never);
-        if !host::available() {
+        if !host::has_jit_host() {
             return;
         }
         let chain = host::chains();
-        let Ok(emitted) = emit_a32(block, Layout::of_cpu(), chain, self.jit.watches) else {
+        let Ok(emitted) = emit_a32(block, Cpu::LAYOUT, chain, self.jit.watches) else {
             return;
         };
         let entry = host::install(&emitted.module);

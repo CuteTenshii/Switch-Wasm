@@ -1222,11 +1222,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "switch-arm"
+version = "0.1.0"
+
+[[package]]
 name = "switch-core"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "switch-arm",
  "switch-formats",
+ "switch-jit",
  "switch-opus",
  "switch-shader",
  "switch-vp9",
@@ -1246,6 +1252,13 @@ dependencies = [
  "switch-shader",
  "web-time",
  "wgpu",
+]
+
+[[package]]
+name = "switch-jit"
+version = "0.1.0"
+dependencies = [
+ "switch-arm",
 ]
 
 [[package]]

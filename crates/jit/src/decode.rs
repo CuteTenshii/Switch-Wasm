@@ -1,15 +1,17 @@
 //! Translation: walking forward from an address, turning each instruction
 //! into the one thing it does, and deciding where the block ends.
 
-use super::ir::{Block, Branch, Exit, Op, PackedImm, Term};
-use crate::cpu::bits::*;
-use crate::cpu::loadstore::{pair_slot, rt_slot, Acc, Ext, PairKind, Wb};
-use crate::cpu::system::SysOp;
-use crate::cpu::{Cpu, ZR_DISCARD};
-use crate::mem::{Memory, PAGE_BITS};
+use crate::ir::{Block, Branch, Exit, Op, PackedImm, Term};
+use crate::page::PAGE_BITS;
+use crate::CodeSource;
+use switch_arm::bits::*;
+use switch_arm::fp::fp_form;
+use switch_arm::loadstore::{pair_slot, rt_slot, Acc, Ext, PairKind, Wb};
+use switch_arm::regs::{mask, x_slot, zr_write_slot, ZR_DISCARD};
+use switch_arm::system::SysOp;
 
 /// Longest run of instructions one block may cover, followed branches included.
-pub(super) const MAX_BLOCK_OPS: usize = 64;
+pub const MAX_BLOCK_OPS: usize = 64;
 
 /// Whether the block translator has a real op for `insn`, or hands it back to
 /// the interpreter to decode again on every execution.
@@ -23,7 +25,7 @@ pub fn translates(insn: u32) -> bool {
 
 /// One decoded instruction: part of a block's body, a conditional branch the
 /// block can run through, or the terminator that ends it.
-pub(super) enum Decoded {
+pub enum Decoded {
     Op(Op),
     Exit(Exit),
     Term(Term),
@@ -35,7 +37,7 @@ pub(super) enum Decoded {
 /// follow, or at [`MAX_BLOCK_OPS`]. Direct `B`s to targets outside the block
 /// are followed (as an always-taken [`Exit::Jump`]); `BL`s are not. Every
 /// page read is listed in [`Block::pages`] so a store to any of them drops it.
-pub(super) fn translate(mem: &Memory, start: u32) -> Block {
+pub fn translate(code: &impl CodeSource, start: u32) -> Block {
     let mut ops = Vec::with_capacity(MAX_BLOCK_OPS);
     let mut words = Vec::with_capacity(MAX_BLOCK_OPS);
     let mut exits = Vec::new();
@@ -49,9 +51,9 @@ pub(super) fn translate(mem: &Memory, start: u32) -> Block {
         if !pages.contains(&page) {
             pages.push(page);
         }
-        let insn = match mem.fetch(pc) {
-            Ok(insn) => insn,
-            Err(_) => {
+        let insn = match code.word(pc) {
+            Some(insn) => insn,
+            None => {
                 fuse_compares(&mut ops, &mut exits);
                 return Block::new(start, ops, words, exits, Some(Term::Fetch), pages);
             }
@@ -71,7 +73,7 @@ pub(super) fn translate(mem: &Memory, start: u32) -> Block {
                 let followable = target & 3 == 0
                     && !inside(target)
                     && i + 1 < MAX_BLOCK_OPS
-                    && plt_slot(mem, target).is_none();
+                    && plt_slot(code, target).is_none();
                 followable.then_some(target)
             }
             _ => None,
@@ -89,13 +91,13 @@ pub(super) fn translate(mem: &Memory, start: u32) -> Block {
             (Decoded::Exit(Exit::Jump { target }), None) => {
                 words.push(insn);
                 fuse_compares(&mut ops, &mut exits);
-                let term = fold_plt(mem, Term::B { target }, &mut pages);
+                let term = fold_plt(code, Term::B { target }, &mut pages);
                 return Block::new(start, ops, words, exits, Some(term), pages);
             }
             (Decoded::Term(term), _) => {
                 words.push(insn);
                 fuse_compares(&mut ops, &mut exits);
-                let term = fold_plt(mem, term, &mut pages);
+                let term = fold_plt(code, term, &mut pages);
                 return Block::new(start, ops, words, exits, Some(term), pages);
             }
             // A conditional branch becomes an early exit; translation continues
@@ -118,9 +120,9 @@ pub(super) fn translate(mem: &Memory, start: u32) -> Block {
 
 /// A direct `BL` or `B` whose target is a PLT stub, turned into the terminator
 /// that runs the stub too, with the stub's page added to the block's.
-fn fold_plt(mem: &Memory, term: Term, pages: &mut Vec<u32>) -> Term {
+fn fold_plt(code: &impl CodeSource, term: Term, pages: &mut Vec<u32>) -> Term {
     let (target, folded) = match term {
-        Term::Bl { target, ret_pc } => match plt_slot(mem, target) {
+        Term::Bl { target, ret_pc } => match plt_slot(code, target) {
             Some(got) => (
                 target,
                 Term::BlPlt {
@@ -131,7 +133,7 @@ fn fold_plt(mem: &Memory, term: Term, pages: &mut Vec<u32>) -> Term {
             ),
             None => return term,
         },
-        Term::B { target } => match plt_slot(mem, target) {
+        Term::B { target } => match plt_slot(code, target) {
             Some(got) => (target, Term::BPlt { got, stub: target }),
             None => return term,
         },
@@ -154,14 +156,14 @@ fn fold_plt(mem: &Memory, term: Term, pages: &mut Vec<u32>) -> Term {
 /// ```
 ///
 /// Only the stub's code is taken as fixed; the slot is loaded on every call.
-fn plt_slot(mem: &Memory, at: u32) -> Option<u32> {
+fn plt_slot(code: &impl CodeSource, at: u32) -> Option<u32> {
     const X16: u32 = 16;
     const X17: u32 = 17;
     // The four words have to be on one page, the one the block registers.
     if at & 3 != 0 || (at & 0xFFF) > 0xFF0 {
         return None;
     }
-    let word = |i: u32| mem.fetch(at.wrapping_add(4 * i)).ok();
+    let word = |i: u32| code.word(at.wrapping_add(4 * i));
     let (adrp, ldr, add, br) = (word(0)?, word(1)?, word(2)?, word(3)?);
     let is_adrp = adrp & 0x9F00_0000 == 0x9000_0000 && adrp & 0x1F == X16;
     let is_ldr = ldr & 0xFFC0_0000 == 0xF940_0000 && (ldr >> 5) & 0x1F == X16 && ldr & 0x1F == X17;
@@ -271,9 +273,9 @@ fn fuse_update(ops: &[Op], at: usize, fused: Exit) -> Option<Exit> {
     })
 }
 
-/// Classify one instruction by bits 28:25, as [`crate::cpu::Cpu::execute`]
+/// Classify one instruction by bits 28:25, as the core's `Cpu::execute`
 /// does, and translate it.
-pub(super) fn decode(insn: u32, pc: u32) -> Decoded {
+pub fn decode(insn: u32, pc: u32) -> Decoded {
     match (insn >> 25) & 0xF {
         0x8 | 0x9 => Decoded::Op(decode_data_proc_imm(insn, pc)),
         0x5 | 0xD => Decoded::Op(decode_data_proc_reg(insn)),
@@ -282,7 +284,7 @@ pub(super) fn decode(insn: u32, pc: u32) -> Decoded {
         0x7 | 0xF => Decoded::Op(Op::Fp {
             insn,
             scalar: matches!((insn >> 24) & 0xFF, 0x1E | 0x1F | 0x9E | 0x9F),
-            form: Cpu::fp_form(insn),
+            form: fp_form(insn),
         }),
         0xA | 0xB => decode_branch_or_system(insn, pc),
         // Reserved and SVE. The interpreter rejects them; let it say so.
@@ -370,16 +372,16 @@ fn decode_system(insn: u32) -> Op {
 }
 
 /// The register-file slot a five-bit destination field names when 31 means
-/// `XZR` (see [`Cpu::zr_write_slot`]). Reads need no mapping: slot 31 is zero.
+/// `XZR` (see [`zr_write_slot`]). Reads need no mapping: slot 31 is zero.
 #[inline]
 fn zr_write(n: u32) -> u8 {
-    Cpu::zr_write_slot(n as u8)
+    zr_write_slot(n as u8)
 }
 
 /// The slot a five-bit field names when 31 means `SP`, read or written.
 #[inline]
 fn sp_form(n: u32) -> u8 {
-    Cpu::x_slot(n as u8)
+    x_slot(n as u8)
 }
 
 /// The target of a PC-relative branch. `imm` is already the sign-extended
@@ -448,11 +450,11 @@ fn decode_data_proc_imm(insn: u32, pc: u32) -> Op {
                 match (insn >> 29) & 0b11 {
                     0b00 => Op::MovConst {
                         rd,
-                        val: !(imm16 << shift) & Cpu::mask(sf),
+                        val: !(imm16 << shift) & mask(sf),
                     },
                     0b10 => Op::MovConst {
                         rd,
-                        val: (imm16 << shift) & Cpu::mask(sf),
+                        val: (imm16 << shift) & mask(sf),
                     },
                     0b11 => Op::MovK {
                         rd,
@@ -752,8 +754,8 @@ fn decode_data_proc_reg(insn: u32) -> Op {
     }
 }
 
-/// The load/store group, in the order [`crate::cpu::Cpu::execute`] tries it: the
-/// literal forms first, then everything [`crate::cpu::Cpu::try_load_store`] claims.
+/// The load/store group, in the order the core's `Cpu::execute` tries it: the
+/// literal forms first, then everything the core's `Cpu::try_load_store` claims.
 fn decode_load_store(insn: u32, pc: u32) -> Op {
     // LDR <t>, label.
     if ((insn >> 27) & 0b111) == 0b011 && ((insn >> 26) & 1) == 0 && ((insn >> 24) & 0b11) == 0b00 {
@@ -992,6 +994,19 @@ fn decode_vec_load_store(insn: u32, rn: u8) -> Option<Op> {
 mod tests {
     use super::*;
 
+    /// Guest code as words from `at`; anything else is unmapped.
+    struct Words<'a> {
+        at: u32,
+        words: &'a [u32],
+    }
+
+    impl CodeSource for Words<'_> {
+        fn word(&self, pc: u32) -> Option<u32> {
+            let i = pc.checked_sub(self.at)? / 4;
+            self.words.get(i as usize).copied()
+        }
+    }
+
     #[test]
     fn simd_register_loads_and_stores_decode_to_their_own_ops() {
         // ldr q1, [x2, #16]! ; ldur s3, [x2, #-4] ; str b5, [x3, #40] ; ldr d14, [sp, #8]
@@ -1027,12 +1042,15 @@ mod tests {
 
     #[test]
     fn an_update_compare_and_branch_is_one_exit() {
-        let mem = Memory::new();
         // add x5, x5, #4; cmp w3, #0x2d0; b.ne -8; ret
         let words = [0x910010a5u32, 0x710b407f, 0x54ffffc1, 0xd65f03c0];
-        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        mem.map(0x1000, &bytes).unwrap();
-        let block = translate(&mem, 0x1000);
+        let block = translate(
+            &Words {
+                at: 0x1000,
+                words: &words,
+            },
+            0x1000,
+        );
         assert_eq!(block.exits.len(), 1);
         assert_eq!(block.exits[0].at, 0);
         assert_eq!(block.exits[0].span, 3);

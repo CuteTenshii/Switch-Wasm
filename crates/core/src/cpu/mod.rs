@@ -11,7 +11,7 @@ use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 mod a32;
 mod alu;
-mod bits;
+use switch_arm::bits;
 mod crypto;
 mod debug;
 mod exec;

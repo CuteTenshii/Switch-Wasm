@@ -1,16 +1,17 @@
 //! Translation: walking forward from an address, one op per instruction.
 
-use super::super::ir::Code;
 use super::{Block, Kind, Offset, Op, Operand, Term, TermKind, ALWAYS};
-use crate::cpu::a32::loadstore::Access;
-use crate::cpu::a32::shift::{decode_imm_shift, expand_imm_c};
-use crate::mem::{Memory, PAGE_BITS};
+use crate::ir::Code;
+use crate::page::PAGE_BITS;
+use crate::CodeSource;
 use std::cell::Cell;
+use switch_arm::a32::loadstore::Access;
+use switch_arm::a32::shift::{decode_imm_shift, expand_imm_c};
 
 /// Longest run of instructions one block may cover.
 const MAX_BLOCK_OPS: usize = 64;
 
-pub(in crate::cpu::jit) enum Decoded {
+pub enum Decoded {
     Op(Op),
     Term(Term),
 }
@@ -33,7 +34,7 @@ pub fn a32_translates(insn: u32) -> bool {
 
 /// Translate the block starting at `start`, ending at the first instruction
 /// that can write the PC. Every page read is listed in [`Block::pages`].
-pub(in crate::cpu::jit) fn translate(mem: &Memory, start: u32) -> Block {
+pub fn translate(code: &impl CodeSource, start: u32) -> Block {
     let mut ops = Vec::with_capacity(MAX_BLOCK_OPS);
     let mut words = Vec::with_capacity(MAX_BLOCK_OPS);
     let mut pages = Vec::with_capacity(2);
@@ -44,7 +45,7 @@ pub(in crate::cpu::jit) fn translate(mem: &Memory, start: u32) -> Block {
         if !pages.contains(&page) {
             pages.push(page);
         }
-        let Ok(insn) = mem.fetch(pc) else {
+        let Some(insn) = code.word(pc) else {
             term = Some(Term {
                 cond: ALWAYS,
                 kind: TermKind::Fetch,
@@ -176,7 +177,7 @@ fn multiply(insn: u32, cond: u8) -> Decoded {
     )
 }
 
-pub(in crate::cpu::jit) fn decode(insn: u32, pc: u32) -> Decoded {
+pub fn decode(insn: u32, pc: u32) -> Decoded {
     let cond = (insn >> 28) as u8;
     if cond == 0xF {
         // The unconditional space: BLX immediate is the only branch.

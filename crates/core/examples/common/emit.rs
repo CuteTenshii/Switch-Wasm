@@ -36,6 +36,10 @@ pub const TPIDR_RW_AT: u32 = 0x1068;
 pub const CORE_AT: u32 = 0x1070;
 pub const CLOCK_AT_AT: u32 = 0x1074;
 pub const ORIGIN_AT: u32 = 0x1078;
+/// The rest of the chain table, never touched: a single block does not jump to another.
+pub const HOPS_AT: u32 = 0x10B0;
+pub const LAST_AT: u32 = 0x10B4;
+pub const SLOTS_AT: u32 = 0x10B8;
 /// The `[u128; 32]` vector register file.
 pub const VREGS_AT: u32 = 0x2000;
 
@@ -77,6 +81,12 @@ pub const LAYOUT: Layout = Layout {
     core: CORE_AT,
     clock_at: CLOCK_AT_AT,
     origin: ORIGIN_AT,
+    hops: HOPS_AT,
+    last: LAST_AT,
+    slots: SLOTS_AT,
+    // The guest constants a real core bakes in, so cases run as they would there.
+    self_return: Cpu::LAYOUT.self_return,
+    clock_hz: Cpu::LAYOUT.clock_hz,
 };
 
 /// Vector registers start each case at these, so a wrong register or half shows.

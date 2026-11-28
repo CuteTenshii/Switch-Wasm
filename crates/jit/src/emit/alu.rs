@@ -4,14 +4,14 @@ use super::*;
 
 impl Emitter<'_> {
     /// Write the local `L_R` into `regs[slot]`.
-    pub(super) fn write_reg_from_r(&mut self, slot: u8) {
+    pub fn write_reg_from_r(&mut self, slot: u8) {
         self.f.local_get(L_R);
         self.store_reg(slot);
     }
 
     /// Invert the value on the stack when the operation subtracts, as
     /// [`super::exec`]'s `invert_if` does, and narrow it again.
-    pub(super) fn invert_if(&mut self, carry: u8, sf: bool) {
+    pub fn invert_if(&mut self, carry: u8, sf: bool) {
         if carry != 0 {
             self.f.i64_const(-1);
             self.f.i64_xor();
@@ -21,7 +21,7 @@ impl Emitter<'_> {
 
     /// Push 1 if `cond` holds under the current NZCV and 0 if it does not:
     /// its [`CONDITION_MASKS`] row shifted by the flags.
-    pub(super) fn cond_holds(&mut self, cond: u8) {
+    pub fn cond_holds(&mut self, cond: u8) {
         self.f
             .i32_const(i32::from(CONDITION_MASKS[(cond & 0xF) as usize]));
         self.flags_used = true;
@@ -33,9 +33,9 @@ impl Emitter<'_> {
         self.f.i32_and();
     }
 
-    /// [`crate::cpu::bits::shift_reg`] applied to the value on the stack. An
+    /// [`switch_arm::bits::shift_reg`] applied to the value on the stack. An
     /// out-of-range distance answers as the interpreter does.
-    pub(super) fn shift_const(&mut self, st: u8, sa: u8, sf: bool) {
+    pub fn shift_const(&mut self, st: u8, sa: u8, sf: bool) {
         let size = size_of(sf);
         let sa = u32::from(sa);
         match st {
@@ -77,7 +77,7 @@ impl Emitter<'_> {
 
     /// Rotate the value on the stack right by `sa`, nonzero and in range. The
     /// 32-bit form is written as two shifts, using `L_S`.
-    pub(super) fn rotate_right_const(&mut self, sa: u32, sf: bool) {
+    pub fn rotate_right_const(&mut self, sa: u32, sf: bool) {
         if sf {
             self.f.i64_const(i64::from(sa));
             self.f.i64_rotr();
@@ -93,8 +93,8 @@ impl Emitter<'_> {
         self.mask_to(false);
     }
 
-    /// [`crate::cpu::bits::extend_reg`] applied to the value on the stack.
-    pub(super) fn extend_const(&mut self, option: u8, sf: bool) {
+    /// [`switch_arm::bits::extend_reg`] applied to the value on the stack.
+    pub fn extend_const(&mut self, option: u8, sf: bool) {
         match option & 0b111 {
             0b000 => {
                 self.f.i64_const(0xFF);
@@ -120,7 +120,7 @@ impl Emitter<'_> {
     /// `a + b + carry` from `L_A` and `L_B` into `L_R`, narrowed, with the
     /// carry out in `L_C` when flags are wanted. Only 64-bit operations need
     /// the explicit carry chain.
-    pub(super) fn add_carry(&mut self, carry: u8, set_flags: bool, sf: bool) {
+    pub fn add_carry(&mut self, carry: u8, set_flags: bool, sf: bool) {
         let chain = set_flags && sf;
 
         self.f.local_get(L_A);
@@ -170,8 +170,8 @@ impl Emitter<'_> {
     }
 
     /// `ADD`/`SUB`/`ADDS`/`SUBS` with operands in `L_A` and `L_B`, as
-    /// [`crate::cpu::Cpu::add_sub_pre`] receives them.
-    pub(super) fn add_sub(&mut self, rd: u8, carry: u8, set_flags: bool, sf: bool) {
+    /// the core's `Cpu::add_sub_pre` receives them.
+    pub fn add_sub(&mut self, rd: u8, carry: u8, set_flags: bool, sf: bool) {
         self.add_carry(carry, set_flags, sf);
         if set_flags {
             self.pack_nzcv(sf, true);
@@ -182,7 +182,7 @@ impl Emitter<'_> {
 
     /// Push the packed NZCV word from `L_R` and, when `arithmetic`, C and V
     /// from `L_A`, `L_B` and `L_C`; otherwise C and V are kept (`ANDS`).
-    pub(super) fn pack_nzcv(&mut self, sf: bool, arithmetic: bool) {
+    pub fn pack_nzcv(&mut self, sf: bool, arithmetic: bool) {
         let shift = if sf { 63 } else { 31 };
 
         // N
@@ -237,7 +237,7 @@ impl Emitter<'_> {
     }
 
     /// Store the packed word on the stack into NZCV.
-    pub(super) fn store_nzcv(&mut self) {
+    pub fn store_nzcv(&mut self) {
         self.flags_used = true;
         self.flags_written = true;
         self.f.local_set(L_NZCV);
@@ -249,7 +249,7 @@ impl Emitter<'_> {
     }
 
     /// Build NZCV from the compare held in the pending locals.
-    pub(super) fn materialize_pending(&mut self, sf: bool) {
+    pub fn materialize_pending(&mut self, sf: bool) {
         self.f.local_get(self.pend_a);
         self.f.local_set(L_A);
         self.f.local_get(self.pend_b);
@@ -262,7 +262,7 @@ impl Emitter<'_> {
 
     /// Whether `cond` after a `CMP` can be tested on the operands, and the
     /// wasm comparison that does it.
-    pub(super) fn direct_compare(cond: u8) -> Option<(u8, bool)> {
+    pub fn direct_compare(cond: u8) -> Option<(u8, bool)> {
         match cond & 0xF {
             0 => Some((0x51, false)),
             1 => Some((0x52, false)),
@@ -281,7 +281,7 @@ impl Emitter<'_> {
     /// A fused `CMP` and branch whose flags nothing reads: the condition is
     /// tested on the operands, which the caller left in the pending locals,
     /// and NZCV is built only where the run could leave the compare behind.
-    pub(super) fn lazy_branch(&mut self, cond: u8, sf: bool, retired: usize, target: u32) {
+    pub fn lazy_branch(&mut self, cond: u8, sf: bool, retired: usize, target: u32) {
         let (compare, signed) =
             Self::direct_compare(cond).expect("the caller checked the condition");
         self.pend_forms |= 1 << u8::from(sf);
@@ -303,7 +303,7 @@ impl Emitter<'_> {
     }
 
     /// The locals a held compare's operands and form live in, assigned on first use.
-    pub(super) fn pending_locals(&mut self) {
+    pub fn pending_locals(&mut self) {
         if self.pend_kind == 0 {
             self.pend_a = self.fresh_local(I64);
             self.pend_b = self.fresh_local(I64);
@@ -312,7 +312,7 @@ impl Emitter<'_> {
     }
 
     /// `AND`/`ORR`/`EOR`/`ANDS` with the second operand already in `L_B`.
-    pub(super) fn logical(&mut self, rd: u8, rn: u8, opc: u8, sf: bool) {
+    pub fn logical(&mut self, rd: u8, rn: u8, opc: u8, sf: bool) {
         self.read_reg(rn, sf);
         self.f.local_get(L_B);
         match opc {
@@ -330,7 +330,7 @@ impl Emitter<'_> {
 
     /// `MADD`/`MSUB` and the widening `SMADDL`/`UMADDL` family. A 32x32
     /// product fits in 64 bits.
-    pub(super) fn multiply_accumulate(
+    pub fn multiply_accumulate(
         &mut self,
         rd: u8,
         ra: u8,
@@ -352,7 +352,7 @@ impl Emitter<'_> {
 
     /// `UDIV`/`SDIV`, `L_A` by `L_B`. Division by zero answers zero and
     /// `i64::MIN / -1` wraps, guarded with real branches since wasm traps.
-    pub(super) fn divide(&mut self, signed: bool, sf: bool) {
+    pub fn divide(&mut self, signed: bool, sf: bool) {
         self.f.local_get(L_B);
         self.f.i64_eqz();
         self.f.if_result(I64);
@@ -385,7 +385,7 @@ impl Emitter<'_> {
     }
 
     /// `SMULH`/`UMULH`: the high half of the 128-bit product, from 32-bit partial products.
-    pub(super) fn mulh(&mut self, rd: u8, rn: u8, rm: u8, signed: bool) {
+    pub fn mulh(&mut self, rd: u8, rn: u8, rm: u8, signed: bool) {
         const LOW: i64 = 0xFFFF_FFFF;
         self.read_reg_raw(rn);
         self.f.local_tee(L_A);
@@ -445,14 +445,14 @@ impl Emitter<'_> {
     }
 
     /// Push the product of two locals.
-    pub(super) fn product(&mut self, a: u32, b: u32) {
+    pub fn product(&mut self, a: u32, b: u32) {
         self.f.local_get(a);
         self.f.local_get(b);
         self.f.i64_mul();
     }
 
     /// `RBIT`, `REV16`, `REV32`, `REV` and `CLZ`; false for the rest.
-    pub(super) fn one_source(&mut self, rd: u8, rn: u8, opcode: u8, sf: bool) -> bool {
+    pub fn one_source(&mut self, rd: u8, rn: u8, opcode: u8, sf: bool) -> bool {
         // A 32-bit `REV` of a doubleword is not an encoding.
         if opcode > 4 || (opcode == 3 && !sf) {
             return false;

@@ -2,7 +2,6 @@
 //! arm does what the interpreter would, mostly through the same helpers.
 
 use super::cache::JitStats;
-use super::decode::translate;
 use super::emit::{
     emit_region, term_retires, writes_term, Refused, COUNT_MASK, LEFT, MAX_WHOLE, MEMBER_SHIFT,
     PLT_STUB,
@@ -12,9 +11,10 @@ use super::ir::{Block, Code, Exit, Op, PackedImm, Term};
 use crate::cpu::bits::*;
 use crate::cpu::loadstore::{Acc, PairKind, Wb};
 use crate::cpu::system::{SysOp, SysReg};
-use crate::cpu::{Cpu, ExecMode, Layout, Result, RunReport, SELF_RETURN_TRAMPOLINE, TIME_SLICE};
+use crate::cpu::{mask, Cpu, ExecMode, Result, RunReport, SELF_RETURN_TRAMPOLINE, TIME_SLICE};
 use std::rc::Rc;
 use std::sync::atomic::{fence, Ordering::SeqCst};
+use switch_jit::decode::translate;
 
 /// Entries before a block is emitted as wasm. A region costs the core's thread milliseconds of
 /// V8 compiling, which boot code that runs a few thousand times never pays back.
@@ -229,7 +229,7 @@ impl Cpu {
         if let Some(block) = self.jit.get(pc) {
             return block;
         }
-        let block = Rc::new(translate(&self.mem, pc));
+        let block = Rc::new(translate(&*self.mem, pc));
         for &page in &block.pages {
             self.mem
                 .mark_code_page(u64::from(page) << crate::mem::PAGE_BITS);
@@ -452,9 +452,9 @@ impl Cpu {
         self.jit.chain.fuel = fuel;
         self.jit.chain.origin = self.cycles.wrapping_add_signed(i64::from(fuel));
         self.jit.chain.hops = 0;
-        let state = self as *mut Cpu;
+        let state = self as *mut Cpu as usize;
         // SAFETY: `entry` came from `host::install` for this block and is only
-        // released by `Block::drop_code`; it was emitted against `Layout::of_cpu`.
+        // released by `Block::drop_code`; it was emitted against `Cpu::LAYOUT`.
         // So were the blocks it can jump to, which leave the chain table first.
         let answer = unsafe { host::enter(entry, state) };
         let left = answer & LEFT != 0;
@@ -554,7 +554,7 @@ impl Cpu {
     #[cold]
     #[inline(never)]
     fn install(&mut self, block: &Block) {
-        if !host::available() {
+        if !host::has_jit_host() {
             block.code.set(Code::Never);
             return;
         }
@@ -565,14 +565,7 @@ impl Cpu {
                 .chain(members.iter().map(|m| &**m))
                 .collect();
             let watches = self.jit.watches;
-            match emit_region(
-                &blocks,
-                Layout::of_cpu(),
-                chains,
-                true,
-                host::simd(),
-                watches,
-            ) {
+            match emit_region(&blocks, Cpu::LAYOUT, chains, true, host::simd(), watches) {
                 Ok(code) => break Some(code),
                 Err((0, _)) => break None,
                 Err((j, Refused::TooLong)) => members.truncate(j - 1),
@@ -665,7 +658,7 @@ impl Cpu {
                 let sf = imm.sf();
                 let carry = imm.carry();
                 (
-                    self.reg_at(rn) & Cpu::mask(sf),
+                    self.reg_at(rn) & mask(sf),
                     invert_if(imm.imm(), carry),
                     carry,
                     sf,
@@ -674,7 +667,7 @@ impl Cpu {
             Exit::CmpImm {
                 rn, imm, carry, sf, ..
             } => (
-                self.reg_at(rn) & Cpu::mask(sf),
+                self.reg_at(rn) & mask(sf),
                 invert_if(u64::from(imm), carry),
                 carry,
                 sf,
@@ -682,8 +675,8 @@ impl Cpu {
             Exit::CmpReg {
                 rn, rm, carry, sf, ..
             } => (
-                self.reg_at(rn) & Cpu::mask(sf),
-                invert_if(self.reg_at(rm) & Cpu::mask(sf), carry),
+                self.reg_at(rn) & mask(sf),
+                invert_if(self.reg_at(rm) & mask(sf), carry),
                 carry,
                 sf,
             ),
@@ -715,7 +708,7 @@ impl Cpu {
                 cond,
                 target,
             } => {
-                let a = self.reg_at(rn) & Cpu::mask(sf);
+                let a = self.reg_at(rn) & mask(sf);
                 let b = invert_if(u64::from(imm), carry);
                 let (result, c, v) = Cpu::add_carry_overflow(a, b, u64::from(carry), sf);
                 self.set_nzcv_from_alu(result, sf, c, v);
@@ -733,8 +726,8 @@ impl Cpu {
                 cond,
                 target,
             } => {
-                let a = self.reg_at(rn) & Cpu::mask(sf);
-                let b = invert_if(self.reg_at(rm) & Cpu::mask(sf), carry);
+                let a = self.reg_at(rn) & mask(sf);
+                let b = invert_if(self.reg_at(rm) & mask(sf), carry);
                 let (result, c, v) = Cpu::add_carry_overflow(a, b, u64::from(carry), sf);
                 self.set_nzcv_from_alu(result, sf, c, v);
                 (self.condition_holds(cond), target)
@@ -880,7 +873,7 @@ impl Cpu {
                 set_flags,
                 sf,
             } => {
-                let v = self.reg_at(rm) & Cpu::mask(sf);
+                let v = self.reg_at(rm) & mask(sf);
                 self.add_sub_pre(rd, rn, invert_if(v, carry), carry, set_flags, sf);
             }
             Op::AddSubShifted {
@@ -893,12 +886,7 @@ impl Cpu {
                 set_flags,
                 sf,
             } => {
-                let v = shift_reg(
-                    self.reg_at(rm) & Cpu::mask(sf),
-                    u32::from(st),
-                    u32::from(sa),
-                    sf,
-                );
+                let v = shift_reg(self.reg_at(rm) & mask(sf), u32::from(st), u32::from(sa), sf);
                 self.add_sub_pre(rd, rn, invert_if(v, carry), carry, set_flags, sf);
             }
             Op::AddSubExtended {
@@ -911,8 +899,8 @@ impl Cpu {
                 set_flags,
                 sf,
             } => {
-                let v = extend_reg(self.reg_at(rm), option, sf) & Cpu::mask(sf);
-                let v = v.wrapping_shl(u32::from(shift)) & Cpu::mask(sf);
+                let v = extend_reg(self.reg_at(rm), option, sf) & mask(sf);
+                let v = v.wrapping_shl(u32::from(shift)) & mask(sf);
                 self.add_sub_pre(rd, rn, invert_if(v, carry), carry, set_flags, sf);
             }
 
@@ -936,14 +924,9 @@ impl Cpu {
                 invert,
                 sf,
             } => {
-                let b = shift_reg(
-                    self.reg_at(rm) & Cpu::mask(sf),
-                    u32::from(st),
-                    u32::from(sa),
-                    sf,
-                );
+                let b = shift_reg(self.reg_at(rm) & mask(sf), u32::from(st), u32::from(sa), sf);
                 // `BIC`/`ORN`/`EON` invert the shifted operand.
-                let b = if invert { !b & Cpu::mask(sf) } else { b };
+                let b = if invert { !b & mask(sf) } else { b };
                 self.logical(rd, rn, b, opc, sf);
             }
             Op::LogicalReg {
@@ -954,8 +937,8 @@ impl Cpu {
                 invert,
                 sf,
             } => {
-                let b = self.reg_at(rm) & Cpu::mask(sf);
-                let b = if invert { !b & Cpu::mask(sf) } else { b };
+                let b = self.reg_at(rm) & mask(sf);
+                let b = if invert { !b & mask(sf) } else { b };
                 self.logical(rd, rn, b, opc, sf);
             }
 
@@ -1515,8 +1498,8 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ir::{Block, Branch, Exit, Op};
     use crate::cpu::Cpu;
+    use switch_jit::ir::{Block, Branch, Exit, Op};
 
     #[test]
     fn a_block_places_each_instruction_where_exec_does() {

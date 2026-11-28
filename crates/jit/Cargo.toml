@@ -1,0 +1,12 @@
+[package]
+name = "switch-jit"
+version = "0.1.0"
+edition = "2021"
+description = "A64 and A32 block translation and the wasm emitter for compiled blocks"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+switch-arm = { path = "../arm" }
+
+[lints]
+workspace = true

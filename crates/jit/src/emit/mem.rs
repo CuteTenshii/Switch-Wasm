@@ -4,8 +4,8 @@ use super::*;
 
 impl Emitter<'_> {
     /// Leave an access's guest address in `L_ADDR` and any writeback value in
-    /// `L_W`, per [`crate::cpu::Cpu::indexed`].
-    pub(super) fn address(&mut self, rn: u8, offset: i64, wb: Wb) {
+    /// `L_W`, per the core's `Cpu::indexed`.
+    pub fn address(&mut self, rn: u8, offset: i64, wb: Wb) {
         if matches!(wb, Wb::None) {
             self.read_reg_raw(rn);
             if offset != 0 {
@@ -27,22 +27,22 @@ impl Emitter<'_> {
     }
 
     /// Take the `i64` address on the stack as the access's, whole and in its low bits.
-    pub(super) fn set_addr64(&mut self) {
+    pub fn set_addr64(&mut self) {
         self.f.local_tee(L_ADDR64);
         self.f.i32_wrap_i64();
         self.f.local_set(L_ADDR);
     }
 
     /// The same for an `i32` address: an A32 one, or a literal below 4 GiB.
-    pub(super) fn set_addr32(&mut self) {
+    pub fn set_addr32(&mut self) {
         self.f.local_tee(L_ADDR);
         self.f.i64_extend_i32_u();
         self.f.local_set(L_ADDR64);
     }
 
     /// The same for the register-offset form, per
-    /// [`crate::cpu::Cpu::reg_offset`].
-    pub(super) fn address_reg(&mut self, rn: u8, rm: u8, ext: Ext, shift: u8) {
+    /// the core's `Cpu::reg_offset`.
+    pub fn address_reg(&mut self, rn: u8, rm: u8, ext: Ext, shift: u8) {
         self.read_reg_raw(rn);
         self.read_reg_raw(rm);
         match ext {
@@ -59,7 +59,7 @@ impl Emitter<'_> {
     }
 
     /// Write `L_W` back to the base register, for the modes that have one.
-    pub(super) fn write_back(&mut self, rn: u8, wb: Wb) {
+    pub fn write_back(&mut self, rn: u8, wb: Wb) {
         if !matches!(wb, Wb::None) {
             self.f.local_get(L_W);
             self.store_reg(rn);
@@ -68,8 +68,8 @@ impl Emitter<'_> {
 
     /// Leave the page `L_ADDR` is on in `L_PAGE`, or leave the block if
     /// reading `n` bytes there needs more than the page table
-    /// ([`crate::mem::Memory::peek`]'s checks).
-    pub(super) fn page_for_read(&mut self, n: u32, retired: usize) {
+    /// (the core's `Memory::peek`'s checks).
+    pub fn page_for_read(&mut self, n: u32, retired: usize) {
         self.page_number();
         let crosses = n > 1;
         if crosses {
@@ -87,8 +87,8 @@ impl Emitter<'_> {
         self.page_or_defer(retired);
     }
 
-    /// The same for a store, with [`crate::mem::Memory::poke`]'s checks.
-    pub(super) fn page_for_write(&mut self, n: u32, retired: usize) {
+    /// The same for a store, with the core's `Memory::poke`'s checks.
+    pub fn page_for_write(&mut self, n: u32, retired: usize) {
         self.page_number();
         let crosses = n > 1;
         if crosses {
@@ -110,7 +110,7 @@ impl Emitter<'_> {
     /// Leave the table block the access is in in `L_BLOCK`, and the page's index within it
     /// in `L_IDX`. Address bits above the 39-bit space are dropped, as `Memory` drops them;
     /// a block nothing was backed in is a real, empty one, so this needs no test.
-    pub(super) fn page_number(&mut self) {
+    pub fn page_number(&mut self) {
         self.env(self.layout.blocks);
         self.f.local_get(L_ADDR64);
         self.f.i64_const(i64::from(PAGE_BITS + BLOCK_BITS));
@@ -132,7 +132,7 @@ impl Emitter<'_> {
     }
 
     /// Leave that page's storage in `L_PAGE`, or leave the block if it is null.
-    pub(super) fn page_or_defer(&mut self, retired: usize) {
+    pub fn page_or_defer(&mut self, retired: usize) {
         self.f.local_get(L_BLOCK);
         self.f.local_get(L_IDX);
         self.f.i32_const(PAGE_ENTRY_SHIFT);
@@ -145,7 +145,7 @@ impl Emitter<'_> {
     }
 
     /// Leave the block if anything has cached page `L_IDX`'s contents.
-    pub(super) fn owes_a_report(&mut self, retired: usize) {
+    pub fn owes_a_report(&mut self, retired: usize) {
         self.f.local_get(L_BLOCK);
         self.f.local_get(L_IDX);
         self.f.i32_const(6);
@@ -166,7 +166,7 @@ impl Emitter<'_> {
     }
 
     /// Push whether the `n` bytes at `L_ADDR` run past the end of their page.
-    pub(super) fn crosses_page(&mut self, n: u32) {
+    pub fn crosses_page(&mut self, n: u32) {
         self.f.local_get(L_ADDR);
         self.f.i32_const((PAGE_SIZE - 1) as i32);
         self.f.i32_and();
@@ -176,7 +176,7 @@ impl Emitter<'_> {
 
     /// Push whether the watchpoint at `lo`/`hi` overlaps the `n` bytes at
     /// `L_ADDR64`, wrapping included. Only regions emitted while one is armed test it.
-    pub(super) fn covers(&mut self, n: u32, lo: u32, hi: u32) {
+    pub fn covers(&mut self, n: u32, lo: u32, hi: u32) {
         self.f.local_get(L_ADDR64);
         self.memory_u64(hi);
         self.f.i64_lt_u();
@@ -196,7 +196,7 @@ impl Emitter<'_> {
     }
 
     /// Push the host address of the access: page plus offset.
-    pub(super) fn in_page(&mut self) {
+    pub fn in_page(&mut self) {
         self.f.local_get(L_PAGE);
         self.f.local_get(L_ADDR);
         self.f.i32_const((PAGE_SIZE - 1) as i32);
@@ -206,7 +206,7 @@ impl Emitter<'_> {
 
     /// A load into `rt` from `L_ADDR`. Only the sign-extend-to-32 forms need
     /// anything after the wasm load.
-    pub(super) fn load(&mut self, rt: u8, acc: Acc, retired: usize) {
+    pub fn load(&mut self, rt: u8, acc: Acc, retired: usize) {
         self.page_for_read(access_bytes(acc), retired);
         self.in_page();
         match acc {
@@ -232,7 +232,7 @@ impl Emitter<'_> {
 
     /// A word from `L_ADDR` into `L_TARGET`, leaving the block if its bit 0 is set:
     /// an interworking branch the interpreter runs.
-    pub(super) fn load_branch_target(&mut self, retired: usize) {
+    pub fn load_branch_target(&mut self, retired: usize) {
         self.page_for_read(4, retired);
         self.in_page();
         self.f.i64_load32_u(UNALIGNED, 0);
@@ -244,7 +244,7 @@ impl Emitter<'_> {
     }
 
     /// A store of `rt` to `L_ADDR`.
-    pub(super) fn store(&mut self, rt: u8, acc: Acc, retired: usize) {
+    pub fn store(&mut self, rt: u8, acc: Acc, retired: usize) {
         self.page_for_write(access_bytes(acc), retired);
         self.in_page();
         self.read_reg_raw(rt);
@@ -258,13 +258,13 @@ impl Emitter<'_> {
     }
 
     /// `LDXR`/`LDAXR`: the load, then the monitor armed at the address with what was read.
-    pub(super) fn load_exclusive(&mut self, rt: u8, rn: u8, sz: u8, retired: usize) {
+    pub fn load_exclusive(&mut self, rt: u8, rn: u8, sz: u8, retired: usize) {
         self.address(rn, 0, Wb::None);
         self.load_exclusive_at(rt, sz, retired);
     }
 
     /// The same at `L_ADDR`.
-    pub(super) fn load_exclusive_at(&mut self, rt: u8, sz: u8, retired: usize) {
+    pub fn load_exclusive_at(&mut self, rt: u8, sz: u8, retired: usize) {
         self.page_for_read(1 << sz, retired);
         self.in_page();
         match sz {
@@ -282,13 +282,13 @@ impl Emitter<'_> {
     /// `STXR`/`STLXR`: swap in `rt` only if the monitor is armed at the address and memory
     /// still holds what it read, and say which in `rs` (0 stored, 1 not). A misaligned
     /// address is the interpreter's, since a wasm atomic would trap on it.
-    pub(super) fn store_exclusive(&mut self, rs: u8, rt: u8, rn: u8, sz: u8, retired: usize) {
+    pub fn store_exclusive(&mut self, rs: u8, rt: u8, rn: u8, sz: u8, retired: usize) {
         self.address(rn, 0, Wb::None);
         self.store_exclusive_at(rs, rt, sz, retired);
     }
 
     /// The same at `L_ADDR`.
-    pub(super) fn store_exclusive_at(&mut self, rs: u8, rt: u8, sz: u8, retired: usize) {
+    pub fn store_exclusive_at(&mut self, rs: u8, rt: u8, sz: u8, retired: usize) {
         self.page_for_write(1 << sz, retired);
         if sz > 0 {
             self.f.local_get(L_ADDR);
@@ -330,7 +330,7 @@ impl Emitter<'_> {
     }
 
     /// Arm the monitor at `L_ADDR` with `L_T` and `value1`, an `i64` local or zero.
-    pub(super) fn arm_monitor(&mut self, value1: Option<u32>) {
+    pub fn arm_monitor(&mut self, value1: Option<u32>) {
         let at = self.layout.exclusive;
         self.f.local_get(STATE);
         self.f.local_get(L_ADDR64);
@@ -351,14 +351,7 @@ impl Emitter<'_> {
 
     /// `LDXP`/`LDAXP`: the pair loaded, then the monitor armed over both halves. The word
     /// form keeps its pair as the one doubleword it was read as.
-    pub(super) fn load_exclusive_pair(
-        &mut self,
-        rt: u8,
-        rt2: u8,
-        rn: u8,
-        wide: bool,
-        retired: usize,
-    ) {
+    pub fn load_exclusive_pair(&mut self, rt: u8, rt2: u8, rn: u8, wide: bool, retired: usize) {
         self.address(rn, 0, Wb::None);
         self.page_for_read(if wide { 16 } else { 8 }, retired);
         self.in_page();
@@ -386,7 +379,7 @@ impl Emitter<'_> {
     }
 
     /// Whether the monitor is armed at `L_ADDR`, in `L_C`.
-    pub(super) fn monitor_held(&mut self) {
+    pub fn monitor_held(&mut self) {
         let at = self.layout.exclusive;
         self.f.local_get(STATE);
         self.f.i32_load(ALIGN_4, at + MONITOR_ARMED);
@@ -400,7 +393,7 @@ impl Emitter<'_> {
 
     /// Disarm the monitor, whether or not the store happens, and start `L_R` at 1, the
     /// status of a store that did not.
-    pub(super) fn spend_monitor(&mut self) {
+    pub fn spend_monitor(&mut self) {
         self.f.local_get(STATE);
         self.f.i32_const(0);
         self.f
@@ -409,8 +402,8 @@ impl Emitter<'_> {
         self.f.local_set(L_R);
     }
 
-    /// Push the address of the byte [`crate::mem::Memory::compare_exchange_pair`] serialises on.
-    pub(super) fn pair_lock(&mut self) {
+    /// Push the address of the byte the core's `Memory::compare_exchange_pair` serialises on.
+    pub fn pair_lock(&mut self) {
         self.f.local_get(STATE);
         self.f.i32_load(ALIGN_4, self.layout.memory);
         self.f.i32_const(self.layout.pair_lock as i32);
@@ -420,7 +413,7 @@ impl Emitter<'_> {
     /// `STXP`/`STLXP`, as `STXR` is. The word form swaps its doubleword with one `cmpxchg`
     /// (a misaligned address is the interpreter's). Wasm has no 16-byte atomic, so the
     /// doubleword form compares and writes under the lock the interpreter's pair store takes.
-    pub(super) fn store_exclusive_pair(
+    pub fn store_exclusive_pair(
         &mut self,
         rs: u8,
         rt: u8,
@@ -509,7 +502,7 @@ impl Emitter<'_> {
     }
 
     /// A load of two `n`-byte registers from `L_ADDR`, checked as one access.
-    pub(super) fn load_pair(&mut self, rt: u8, rt2: u8, n: u32, signed: bool, retired: usize) {
+    pub fn load_pair(&mut self, rt: u8, rt2: u8, n: u32, signed: bool, retired: usize) {
         self.page_for_read(2 * n, retired);
         for (slot, at) in [(rt, 0), (rt2, n)] {
             self.in_page();
@@ -523,7 +516,7 @@ impl Emitter<'_> {
     }
 
     /// A store of two `n`-byte registers to `L_ADDR`, checked as one access.
-    pub(super) fn store_pair(&mut self, rt: u8, rt2: u8, n: u32, retired: usize) {
+    pub fn store_pair(&mut self, rt: u8, rt2: u8, n: u32, retired: usize) {
         self.page_for_write(2 * n, retired);
         for (slot, at) in [(rt, 0), (rt2, n)] {
             self.in_page();
@@ -536,7 +529,7 @@ impl Emitter<'_> {
     }
 
     /// A single-register access. `PRFM` has no guard: it touches no memory.
-    pub(super) fn access(&mut self, rt: u8, acc: Acc, retired: usize) {
+    pub fn access(&mut self, rt: u8, acc: Acc, retired: usize) {
         match acc {
             Acc::Prefetch => {}
             _ if acc.writes_rt() => self.load(rt, acc, retired),
@@ -546,7 +539,7 @@ impl Emitter<'_> {
 }
 
 /// How many bytes an access touches.
-pub(super) fn access_bytes(acc: Acc) -> u32 {
+pub fn access_bytes(acc: Acc) -> u32 {
     match acc {
         Acc::Load8 | Acc::LoadS8 | Acc::LoadS8To32 | Acc::Store8 => 1,
         Acc::Load16 | Acc::LoadS16 | Acc::LoadS16To32 | Acc::Store16 => 2,

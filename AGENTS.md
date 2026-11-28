@@ -19,8 +19,15 @@ the TypeScript frontend plus the Rust core compiled to `wasm32-unknown-unknown`.
 
 ## Repository map
 
-- `crates/core`: dependency-free emulator core, including the AArch64
-  interpreter and JIT, loaders, services, memory, audio, and software GPU.
+- `crates/core`: emulator core, including the AArch64 interpreter, the JIT's
+  block caches and the code that runs blocks, loaders, services, memory, audio,
+  and software GPU.
+- `crates/arm`: ARM encoding helpers the interpreter and the JIT share: bit
+  manipulation, the load/store and system-op classes, register slots and the
+  A32 immediates. No emulator state.
+- `crates/jit`: A64 and A32 block translation and the wasm emitter. It reaches
+  a `Cpu` only through the `Layout` the core builds (`Cpu::LAYOUT`) and reads
+  code through `CodeSource`.
 - `crates/formats`: container formats (PFS0/NSP, XCI, NCA, RomFS, tickets,
   keys) read through `ByteSource`; failures are `Err(String)`. The core
   re-exports its modules, so `switch_core::nca` and the like still resolve.

@@ -3,7 +3,7 @@
 //! its block on the interpreter.
 
 use super::*;
-use crate::cpu::bits::simd_imm_const;
+use switch_arm::bits::simd_imm_const;
 
 /// Wasm SIMD opcodes, after the `0xFD` prefix.
 mod op {
@@ -113,14 +113,14 @@ fn truncate_lanes(dest: u32) -> [u8; 16] {
 
 impl Emitter<'_> {
     /// Push `V<r>`.
-    pub(super) fn vget(&mut self, r: u32) {
+    pub fn vget(&mut self, r: u32) {
         self.vused |= 1 << r;
         let local = self.vlocal_of(r);
         self.f.local_get(local);
     }
 
     /// Pop into `V<r>`.
-    pub(super) fn vset(&mut self, r: u32) {
+    pub fn vset(&mut self, r: u32) {
         self.vused |= 1 << r;
         self.vwritten |= 1 << r;
         let local = self.vlocal_of(r);
@@ -128,7 +128,7 @@ impl Emitter<'_> {
     }
 
     /// `LDP` of two Q registers, checked as one 32-byte access.
-    pub(super) fn load_pair_q(&mut self, rt: u8, rt2: u8, retired: usize) {
+    pub fn load_pair_q(&mut self, rt: u8, rt2: u8, retired: usize) {
         self.page_for_read(32, retired);
         for (i, reg) in [rt, rt2].into_iter().enumerate() {
             self.in_page();
@@ -138,7 +138,7 @@ impl Emitter<'_> {
     }
 
     /// `STP` of two Q registers, checked as one 32-byte access.
-    pub(super) fn store_pair_q(&mut self, rt: u8, rt2: u8, retired: usize) {
+    pub fn store_pair_q(&mut self, rt: u8, rt2: u8, retired: usize) {
         self.page_for_write(32, retired);
         for (i, reg) in [rt, rt2].into_iter().enumerate() {
             self.in_page();
@@ -210,7 +210,7 @@ impl Emitter<'_> {
     }
 
     /// One Advanced SIMD data-processing instruction, or `false`.
-    pub(super) fn simd(&mut self, insn: u32) -> bool {
+    pub fn simd(&mut self, insn: u32) -> bool {
         if !self.simd {
             return false;
         }
@@ -943,7 +943,7 @@ impl Emitter<'_> {
     }
 
     /// A SIMD&FP load or store, or `false`.
-    pub(super) fn simd_load_store(&mut self, insn: u32, retired: usize) -> bool {
+    pub fn simd_load_store(&mut self, insn: u32, retired: usize) -> bool {
         if !self.simd {
             return false;
         }

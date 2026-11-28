@@ -4,7 +4,7 @@
 //! most saturation, `VMAX.F32`, polynomial multiplies) stay on the interpreter.
 
 use super::*;
-use crate::cpu::a32::neon::modified_immediate;
+use switch_arm::a32::neon::modified_immediate;
 
 mod op {
     pub const V128_LOAD: u32 = 0x00;
@@ -264,7 +264,7 @@ enum Neon {
 }
 
 /// Whether `insn` is one the emitter writes as Advanced SIMD.
-pub(super) fn neon_writable(insn: u32) -> bool {
+pub fn neon_writable(insn: u32) -> bool {
     plan(insn).is_some()
 }
 
@@ -764,7 +764,7 @@ impl Emitter<'_> {
     }
 
     /// Write Advanced SIMD instruction `insn`. The caller checked [`neon_writable`].
-    pub(super) fn a32_neon(&mut self, insn: u32, at: usize, pc: u32) {
+    pub fn a32_neon(&mut self, insn: u32, at: usize, pc: u32) {
         match plan(insn).expect("`neon_writable` was checked") {
             Neon::Registers {
                 load,

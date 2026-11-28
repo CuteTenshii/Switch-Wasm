@@ -3,7 +3,7 @@
 //! FPSCR's rounding mode stay on the interpreter.
 
 use super::*;
-use crate::cpu::a32::vfp::{expand_imm_f32, expand_imm_f64};
+use switch_arm::a32::vfp::{expand_imm_f32, expand_imm_f64};
 
 const F64_ADD: u8 = 0xA0;
 const F64_SUB: u8 = 0xA1;
@@ -164,7 +164,7 @@ enum Vfp {
 }
 
 /// Whether `insn` is one the emitter writes as VFP.
-pub(super) fn vfp_writable(insn: u32) -> bool {
+pub fn vfp_writable(insn: u32) -> bool {
     plan(insn).is_some()
 }
 
@@ -410,12 +410,12 @@ fn lane_transfer(insn: u32, to_core: bool, rt: u8) -> Option<Vfp> {
 
 impl Emitter<'_> {
     /// The offset of `S<n>` from the state.
-    pub(super) fn s_at(&self, n: u8) -> u32 {
+    pub fn s_at(&self, n: u8) -> u32 {
         self.layout.vregs + 4 * u32::from(n)
     }
 
     /// The offset of `D<n>` from the state.
-    pub(super) fn d_at(&self, n: u8) -> u32 {
+    pub fn d_at(&self, n: u8) -> u32 {
         self.layout.vregs + 8 * u32::from(n)
     }
 
@@ -452,7 +452,7 @@ impl Emitter<'_> {
 
     /// Write VFP instruction `insn`, the `at`th of its block, at `pc`. The caller checked
     /// [`vfp_writable`].
-    pub(super) fn a32_vfp(&mut self, insn: u32, at: usize, pc: u32) {
+    pub fn a32_vfp(&mut self, insn: u32, at: usize, pc: u32) {
         let plan = plan(insn).expect("`vfp_writable` was checked");
         match plan {
             Vfp::Transfer {
@@ -745,7 +745,7 @@ impl Emitter<'_> {
 
     /// Move `regs` between the guest memory at `L_ADDR` and the register file, checking the
     /// whole range first so a hand-back leaves nothing half moved.
-    pub(super) fn vfp_copy(&mut self, regs: &[u8], double: bool, size: u32, load: bool, at: usize) {
+    pub fn vfp_copy(&mut self, regs: &[u8], double: bool, size: u32, load: bool, at: usize) {
         let total = size * regs.len() as u32;
         if load {
             self.page_for_read(total, at);

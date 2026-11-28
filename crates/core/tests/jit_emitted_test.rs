@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use switch_core::cpu::{set_jit_host, Cpu, Entry, JitHost, Layout, HOT, LEFT};
+use switch_core::cpu::{set_jit_host, Cpu, Entry, JitHost, HOT, LEFT};
 
 const CODE: u32 = 0x1000;
 
@@ -62,7 +62,7 @@ static LAST_MODULE: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn fake_run(state: usize) -> u32 {
     ENTERED.fetch_add(1, Ordering::SeqCst);
     let retired = RETIRE.load(Ordering::SeqCst);
-    let regs = state + Layout::of_cpu().regs as usize;
+    let regs = state + Cpu::LAYOUT.regs as usize;
     // SAFETY: `state` is a live `Cpu` passed by the core; the writes are
     // register slots at the layout's offsets.
     unsafe {
@@ -80,7 +80,7 @@ extern "C" fn fake_run(state: usize) -> u32 {
 /// target with [`LEFT`].
 extern "C" fn fake_branch(state: usize) -> u32 {
     ENTERED.fetch_add(1, Ordering::SeqCst);
-    let layout = Layout::of_cpu();
+    let layout = Cpu::LAYOUT;
     let regs = state + layout.regs as usize;
     // SAFETY: as `fake_run`; `pc` is a field of the same `Cpu`.
     unsafe {
@@ -96,7 +96,7 @@ extern "C" fn fake_branch(state: usize) -> u32 {
 extern "C" fn fake_jump(state: usize) -> u32 {
     ENTERED.fetch_add(1, Ordering::SeqCst);
     let retired = RETIRE.load(Ordering::SeqCst);
-    let regs = state + Layout::of_cpu().regs as usize;
+    let regs = state + Cpu::LAYOUT.regs as usize;
     // SAFETY: as `fake_run`.
     unsafe {
         if retired >= 1 {

@@ -2,7 +2,7 @@
 //! bitfield, shift, multiply/divide, conditional-select and compare groups.
 
 use super::bits::*;
-use super::Cpu;
+use super::{mask, x_slot, zr_write_slot, Cpu};
 use crate::{Error, Result};
 
 impl Cpu {
@@ -50,15 +50,15 @@ impl Cpu {
                     match opc {
                         0b00 => {
                             // MOVN
-                            let v = !(imm16 << shift) & Self::mask(sf);
+                            let v = !(imm16 << shift) & mask(sf);
                             self.write_zr(rd, v);
                         }
                         0b10 => {
                             // MOVZ
-                            self.write_zr(rd, (imm16 << shift) & Self::mask(sf));
+                            self.write_zr(rd, (imm16 << shift) & mask(sf));
                         }
                         0b11 => {
-                            self.movk(Self::zr_write_slot(rd), shift as u8, imm16 as u16, sf);
+                            self.movk(zr_write_slot(rd), shift as u8, imm16 as u16, sf);
                         }
                         _ => {
                             return Err(Error::Cpu(format!(
@@ -81,9 +81,9 @@ impl Cpu {
                     })?;
                     // Rd == 31 is SP for AND/ORR/EOR, and ZR only for ANDS.
                     let rd = if opc == 0b11 {
-                        Self::zr_write_slot(rd)
+                        zr_write_slot(rd)
                     } else {
-                        Self::x_slot(rd)
+                        x_slot(rd)
                     };
                     self.logical(rd, rn, mask, opc as u8, sf);
                     Ok(true)
@@ -112,14 +112,7 @@ impl Cpu {
                         }
                         (((insn >> 16) & 0x1F), ((insn >> 10) & 0x1F))
                     };
-                    self.bitfield(
-                        Self::zr_write_slot(rd),
-                        rn,
-                        opc as u8,
-                        immr as u8,
-                        imms as u8,
-                        sf,
-                    );
+                    self.bitfield(zr_write_slot(rd), rn, opc as u8, immr as u8, imms as u8, sf);
                     Ok(true)
                 } else {
                     // EXTR
@@ -145,7 +138,7 @@ impl Cpu {
                     if !ok {
                         return Err(Error::Cpu(format!("unallocated EXTR at {:#x}", self.pc)));
                     }
-                    self.extr(Self::zr_write_slot(rd), rn, rm, imm as u8, sf);
+                    self.extr(zr_write_slot(rd), rn, rm, imm as u8, sf);
                     Ok(true)
                 }
             }
@@ -168,13 +161,13 @@ impl Cpu {
                 let rn = ((insn >> 5) & 0x1F) as u8;
                 let rd = (insn & 0x1F) as u8;
                 if sa == 0 && opc == 1 && !invert && rn == 31 {
-                    self.copy_reg(Self::zr_write_slot(rd), rm, sf);
+                    self.copy_reg(zr_write_slot(rd), rm, sf);
                     return Ok(true);
                 }
-                let b = shift_reg(self.read_zr(rm) & Self::mask(sf), st, sa, sf);
+                let b = shift_reg(self.read_zr(rm) & mask(sf), st, sa, sf);
                 // BIC/ORN/EON invert the shifted operand, not the register.
-                let b = if invert { !b & Self::mask(sf) } else { b };
-                self.logical(Self::zr_write_slot(rd), rn, b, opc as u8, sf);
+                let b = if invert { !b & mask(sf) } else { b };
+                self.logical(zr_write_slot(rd), rn, b, opc as u8, sf);
                 Ok(true)
             }
             0b01011 => {
@@ -189,14 +182,14 @@ impl Cpu {
                     // Extended register
                     let option = ((insn >> 13) & 0b111) as u8;
                     let shift = (insn >> 10) & 0b111;
-                    let v = extend_reg(self.read_zr(rm), option, sf) & Self::mask(sf);
-                    let v = v.wrapping_shl(shift) & Self::mask(sf);
+                    let v = extend_reg(self.read_zr(rm), option, sf) & mask(sf);
+                    let v = v.wrapping_shl(shift) & mask(sf);
                     self.add_sub(rd, rn, v, set_flags, sub, sf, true);
                 } else {
                     // Shifted register
                     let st = (insn >> 22) & 0b11;
                     let sa = (insn >> 10) & 0x3F;
-                    let v = shift_reg(self.read_zr(rm) & Self::mask(sf), st, sa, sf);
+                    let v = shift_reg(self.read_zr(rm) & mask(sf), st, sa, sf);
                     self.add_sub(rd, rn, v, set_flags, sub, sf, false);
                 }
                 Ok(true)
@@ -211,7 +204,7 @@ impl Cpu {
                         let rm = ((insn >> 16) & 0x1F) as u8;
                         if ((insn >> 29) & 0b11) == 0b00 {
                             // 2-source (bits[30:29]=00)
-                            let rd_slot = Self::zr_write_slot(rd);
+                            let rd_slot = zr_write_slot(rd);
                             match opcode2 {
                                 0b000010 | 0b000011 => {
                                     self.divide(rd_slot, rn, rm, opcode2 & 1 == 1, sf)
@@ -245,7 +238,7 @@ impl Cpu {
                                     opcode2, self.pc
                                 )));
                             }
-                            self.one_source(Self::zr_write_slot(rd), rn, opcode2 as u8, sf);
+                            self.one_source(zr_write_slot(rd), rn, opcode2 as u8, sf);
                         } else {
                             return Err(Error::Cpu(format!(
                                 "unimplemented data-processing op at {:#x}",
@@ -277,19 +270,11 @@ impl Cpu {
                         let rn = ((insn >> 5) & 0x1F) as u8;
                         let rd = (insn & 0x1F) as u8;
                         let rm = ((insn >> 16) & 0x1F) as u8;
-                        self.cond_sel(
-                            Self::zr_write_slot(rd),
-                            rn,
-                            rm,
-                            cond,
-                            else_inv,
-                            else_inc,
-                            sf,
-                        );
+                        self.cond_sel(zr_write_slot(rd), rn, rm, cond, else_inv, else_inc, sf);
                     } else {
                         // ADC / ADCS / SBC / SBCS: bit 30 subtracts, bit 29 sets flags.
                         self.adc(
-                            Self::zr_write_slot((insn & 0x1F) as u8),
+                            zr_write_slot((insn & 0x1F) as u8),
                             ((insn >> 5) & 0x1F) as u8,
                             ((insn >> 16) & 0x1F) as u8,
                             ((insn >> 30) & 1) == 1,
@@ -307,7 +292,7 @@ impl Cpu {
                 let rm = ((insn >> 16) & 0x1F) as u8;
                 let ra = ((insn >> 10) & 0x1F) as u8;
                 let o0 = ((insn >> 15) & 1) == 1;
-                let rd = Self::zr_write_slot(rd);
+                let rd = zr_write_slot(rd);
                 match (insn >> 21) & 0xFF {
                     // MADD / MSUB (bits[28:21] == 11011000), 32- and 64-bit.
                     0b11011000 => self.madd(rd, rn, rm, ra, o0, sf),
@@ -337,15 +322,15 @@ impl Cpu {
     /// `MOVK`: replace the 16-bit field at `shift`, leaving the rest alone.
     #[inline(always)]
     pub(super) fn movk(&mut self, rd: u8, shift: u8, val: u16, sf: bool) {
-        let mask = 0xFFFFu64 << shift;
-        let cur = self.reg_at(rd) & !mask;
-        self.set_reg_at(rd, (cur | (u64::from(val) << shift)) & Self::mask(sf));
+        let field = 0xFFFFu64 << shift;
+        let cur = self.reg_at(rd) & !field;
+        self.set_reg_at(rd, (cur | (u64::from(val) << shift)) & mask(sf));
     }
 
     /// `AND`/`ORR`/`EOR`/`ANDS`; `ANDS` leaves C and V alone.
     #[inline(always)]
     pub(super) fn logical(&mut self, rd: u8, rn: u8, b: u64, opc: u8, sf: bool) {
-        let a = self.reg_at(rn) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
         let r = match opc {
             0b00 => a & b,
             0b01 => a | b,
@@ -372,8 +357,8 @@ impl Cpu {
             return;
         }
         let r = if opc == 0b01 {
-            let val = self.reg_at(rn) & Self::mask(sf);
-            let cur = self.reg_at(rd) & Self::mask(sf);
+            let val = self.reg_at(rn) & mask(sf);
+            let cur = self.reg_at(rd) & mask(sf);
             bitfield_insert(val, cur, immr, imms, sf)
         } else {
             0
@@ -390,21 +375,21 @@ impl Cpu {
     /// `LSLV`/`LSRV`/`ASRV`/`RORV`: `kind` is the shift type, 3 = rotate.
     #[inline(always)]
     pub(super) fn shift_by_reg(&mut self, rd: u8, rn: u8, rm: u8, kind: u8, sf: bool) {
-        let a = self.reg_at(rn) & Self::mask(sf);
-        let b = self.reg_at(rm) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
+        let b = self.reg_at(rm) & mask(sf);
         self.set_reg_at(rd, shift_var(a, b, u32::from(kind), sf));
     }
 
     #[inline(always)]
     pub(super) fn copy_reg(&mut self, rd: u8, rn: u8, sf: bool) {
-        self.set_reg_at(rd, self.reg_at(rn) & Self::mask(sf));
+        self.set_reg_at(rd, self.reg_at(rn) & mask(sf));
     }
 
     /// `RBIT`/`REV16`/`REV32`/`REV`/`CLZ`/`CLS`/`CTZ` by one-source `opcode`.
     #[inline(always)]
     pub(super) fn one_source(&mut self, rd: u8, rn: u8, opcode: u8, sf: bool) {
         let size = if sf { 64 } else { 32 };
-        let a = self.reg_at(rn) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
         let r = match opcode {
             0b000 => reverse_bits(a, size),
             0b001 => reverse_16_lanes(a, size),
@@ -414,7 +399,7 @@ impl Cpu {
             0b101 => cls(a, size),
             _ => ctz(a, size),
         };
-        self.set_reg_at(rd, r & Self::mask(sf));
+        self.set_reg_at(rd, r & mask(sf));
     }
 
     /// `CRC32`/`CRC32C` over `8 << sz` bits of Rm.
@@ -428,8 +413,8 @@ impl Cpu {
     #[inline(always)]
     pub(super) fn adc(&mut self, rd: u8, rn: u8, rm: u8, sub: bool, set_flags: bool, sf: bool) {
         let carry = u64::from((self.nzcv >> 29) & 1);
-        let a = self.reg_at(rn) & Self::mask(sf);
-        let b = self.reg_at(rm) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
+        let b = self.reg_at(rm) & mask(sf);
         let (result, c, v) = if sub {
             Self::add_carry_overflow(a, !b, carry, sf)
         } else {
@@ -444,8 +429,8 @@ impl Cpu {
     /// `UDIV`/`SDIV`: division by zero gives 0, `INT_MIN / -1` wraps.
     #[inline(always)]
     pub(super) fn divide(&mut self, rd: u8, rn: u8, rm: u8, signed: bool, sf: bool) {
-        let a = self.reg_at(rn) & Self::mask(sf);
-        let b = self.reg_at(rm) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
+        let b = self.reg_at(rm) & mask(sf);
         let q = if signed {
             // Operands are sign-extended from their own width.
             let size = if sf { 64 } else { 32 };
@@ -459,20 +444,20 @@ impl Cpu {
         } else {
             a.checked_div(b).unwrap_or(0)
         };
-        self.set_reg_at(rd, q & Self::mask(sf));
+        self.set_reg_at(rd, q & mask(sf));
     }
 
     /// `EXTR`: low `size` bits of `Rn:Rm >> imm` (Rn is the high half).
     #[inline(always)]
     pub(super) fn extr(&mut self, rd: u8, rn: u8, rm: u8, imm: u8, sf: bool) {
         let size = if sf { 64u32 } else { 32 };
-        let a = self.reg_at(rn) & Self::mask(sf);
-        let b = self.reg_at(rm) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
+        let b = self.reg_at(rm) & mask(sf);
         let imm = u32::from(imm);
         let r = if imm == 0 {
             b
         } else {
-            ((b >> imm) | a.wrapping_shl(size.wrapping_sub(imm))) & Self::mask(sf)
+            ((b >> imm) | a.wrapping_shl(size.wrapping_sub(imm))) & mask(sf)
         };
         self.set_reg_at(rd, r);
     }
@@ -489,8 +474,8 @@ impl Cpu {
         else_inc: bool,
         sf: bool,
     ) {
-        let a = self.reg_at(rn) & Self::mask(sf);
-        let b = self.reg_at(rm) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
+        let b = self.reg_at(rm) & mask(sf);
         let take_a = self.condition_holds(cond);
         let mut else_val = b;
         if else_inv {
@@ -500,7 +485,7 @@ impl Cpu {
             else_val = else_val.wrapping_add(1);
         }
         let r = if take_a { a } else { else_val };
-        self.set_reg_at(rd, r & Self::mask(sf));
+        self.set_reg_at(rd, r & mask(sf));
     }
 
     /// `CCMP`/`CCMN`; when the condition fails the flags come from the immediate.
@@ -518,7 +503,7 @@ impl Cpu {
         sf: bool,
     ) {
         if self.condition_holds(cond) {
-            let a = self.reg_at(rn) & Self::mask(sf);
+            let a = self.reg_at(rn) & mask(sf);
             let b = if is_imm {
                 u64::from(imm)
             } else {
@@ -532,7 +517,7 @@ impl Cpu {
 
     #[inline(always)]
     pub(super) fn madd(&mut self, rd: u8, rn: u8, rm: u8, ra: u8, sub: bool, sf: bool) {
-        let mask = Self::mask(sf);
+        let mask = mask(sf);
         let product = (self.reg_at(rn) & mask).wrapping_mul(self.reg_at(rm) & mask);
         let c = self.reg_at(ra) & mask;
         let r = if sub {

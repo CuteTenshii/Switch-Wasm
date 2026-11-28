@@ -4,35 +4,7 @@ use super::shift::{decode_imm_shift, shift_c};
 use crate::cpu::Cpu;
 use crate::{Error, Result};
 use std::sync::atomic::{fence, Ordering::SeqCst};
-
-/// The addressing common to every A32 load and store: which registers, which way, and when the base moves.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::cpu) struct Access {
-    pub(in crate::cpu) rn: u8,
-    pub(in crate::cpu) rt: u8,
-    pub(in crate::cpu) load: bool,
-    pub(in crate::cpu) pre: bool,
-    pub(in crate::cpu) add: bool,
-    pub(in crate::cpu) wb: bool,
-}
-
-impl Access {
-    pub(in crate::cpu) fn of(insn: u32) -> Access {
-        Access {
-            rn: ((insn >> 16) & 0xF) as u8,
-            rt: ((insn >> 12) & 0xF) as u8,
-            load: (insn >> 20) & 1 != 0,
-            pre: (insn >> 24) & 1 != 0,
-            add: (insn >> 23) & 1 != 0,
-            wb: (insn >> 21) & 1 != 0,
-        }
-    }
-
-    /// Whether the base register is written: post-indexed forms always are.
-    pub(in crate::cpu) fn writes_base(self) -> bool {
-        !self.pre || self.wb
-    }
-}
+pub(in crate::cpu) use switch_arm::a32::loadstore::Access;
 
 impl Cpu {
     /// Returns the address to access and the base register's new value; post-indexed forms always write back.

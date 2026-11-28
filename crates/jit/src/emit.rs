@@ -1,10 +1,10 @@
 //! Turning a region of translated blocks into wasm.
 //!
-//! A region function takes the address of the [`crate::cpu::Cpu`] in linear
-//! memory and reaches guest state through baked [`Layout`] offsets. Guest
+//! A region function takes the address of the core's guest state in linear
+//! memory and reaches it through baked [`Layout`] offsets. Guest
 //! registers and NZCV live in locals, loaded on entry and stored on the way
 //! out. Guest accesses walk the page table inline and make exactly the checks
-//! of [`crate::mem::Memory::peek`]/[`crate::mem::Memory::poke`], handing the
+//! of the core's `Memory::peek`/`Memory::poke`, handing the
 //! instruction back to the interpreter when they decline. Branches between the
 //! region's blocks stay inside the function while the fuel lasts. `run`
 //! returns how many instructions the block it stopped in retired, that block's
@@ -13,16 +13,15 @@
 //! cannot write is [`Refused`]. Chained regions leave by tail-calling the next
 //! compiled region when the chain table has it and the fuel allows.
 
-use super::cache::{Chain, Jit, CHAIN_SLOTS};
-use super::decode::{decode, translate, Decoded, MAX_BLOCK_OPS};
-use super::ir::{Block, Exit, Op, Term};
-use super::wasm::{Func, Module, F32, F64, I32, I64, V128};
-use crate::cpu::bits::mask_of_width;
-use crate::cpu::loadstore::{Acc, Ext, PairKind, Wb};
-use crate::cpu::power::CLOCK_RATES_HZ;
-use crate::cpu::system::{SysOp, SysReg, TICK_HZ};
-use crate::cpu::{Cpu, CONDITION_MASKS, REG_SLOTS, SELF_RETURN_TRAMPOLINE};
-use crate::mem::{BLOCK_BITS, BLOCK_COUNT, BLOCK_PAGES, PAGE_BITS, PAGE_SIZE};
+use crate::chain::CHAIN_SLOTS;
+use crate::decode::{decode, Decoded, MAX_BLOCK_OPS};
+use crate::ir::{Block, Exit, Op, Term};
+use crate::page::{BLOCK_BITS, BLOCK_COUNT, BLOCK_PAGES, PAGE_BITS, PAGE_SIZE};
+use crate::wasm::{Func, Module, F32, F64, I32, I64, V128};
+use switch_arm::bits::mask_of_width;
+use switch_arm::loadstore::{Acc, Ext, PairKind, Wb};
+use switch_arm::regs::{CONDITION_MASKS, REG_SLOTS};
+use switch_arm::system::{SysOp, SysReg, TICK_HZ};
 
 mod a32;
 mod a32_neon;
@@ -35,7 +34,7 @@ mod mem;
 mod simd;
 
 pub use a32::a32_emits;
-pub(super) use a32::emit_a32;
+pub use a32::emit_a32;
 use mem::access_bytes;
 
 /// Whether the emitter has a way to write `insn` out as wasm. Block-ending and
@@ -114,10 +113,16 @@ const SCRATCH: Layout = Layout {
     core: 0,
     clock_at: 0,
     origin: 0,
+    hops: 0,
+    last: 0,
+    slots: 0,
+    self_return: 0,
+    clock_hz: 1,
 };
 
 /// Byte offsets of the guest state an emitted block touches, from the pointer
-/// it is handed. Taken from `offset_of!`, since `Cpu` is not `#[repr(C)]`.
+/// it is handed, and the two guest constants it bakes in. The core takes the
+/// offsets from `offset_of!`, since its state is not `#[repr(C)]`.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
     /// Start of the `[u64; REG_FILE]` register file.
@@ -164,44 +169,16 @@ pub struct Layout {
     pub core: u32,
     /// Where the pointer to core 0's published clock, a `u64`, is kept.
     pub clock_at: u32,
-    /// The `u64` clock origin of the chain being run; see `Chain::origin`.
+    /// The `u64` clock origin of the chain being run; see [`crate::Chain::origin`].
     pub origin: u32,
-}
-
-impl Layout {
-    /// Where that state sits inside a real [`Cpu`].
-    pub const fn of_cpu() -> Layout {
-        let m = crate::mem::Offsets::OF_MEMORY;
-        Layout {
-            regs: std::mem::offset_of!(Cpu, regs) as u32,
-            nzcv: std::mem::offset_of!(Cpu, nzcv) as u32,
-            fpsr: std::mem::offset_of!(Cpu, fpsr) as u32,
-            fpcr: std::mem::offset_of!(Cpu, fpcr) as u32,
-            fpscr_nzcv: std::mem::offset_of!(Cpu, fpscr_nzcv) as u32,
-            pc: std::mem::offset_of!(Cpu, pc) as u32,
-            fuel: (std::mem::offset_of!(Cpu, jit)
-                + std::mem::offset_of!(Jit, chain)
-                + std::mem::offset_of!(Chain, fuel)) as u32,
-            vregs: std::mem::offset_of!(Cpu, vregs) as u32,
-            memory: std::mem::offset_of!(Cpu, mem) as u32 + crate::mem::AddressSpace::MEMORY_AT,
-            blocks: m.blocks,
-            block_pages: m.block_pages,
-            block_watched: m.block_watched,
-            read_watch_lo: m.read_watch_lo,
-            read_watch_hi: m.read_watch_hi,
-            watch_lo: m.watch_lo,
-            watch_hi: m.watch_hi,
-            pair_lock: m.pair_lock,
-            exclusive: std::mem::offset_of!(Cpu, exclusive) as u32,
-            tpidr: std::mem::offset_of!(Cpu, tpidr) as u32,
-            tpidr_rw: std::mem::offset_of!(Cpu, tpidr_rw) as u32,
-            core: std::mem::offset_of!(Cpu, core) as u32,
-            clock_at: std::mem::offset_of!(Cpu, clock_at) as u32,
-            origin: (std::mem::offset_of!(Cpu, jit)
-                + std::mem::offset_of!(Jit, chain)
-                + std::mem::offset_of!(Chain, origin)) as u32,
-        }
-    }
+    /// The rest of the [`crate::Chain`]: its jump count, its last target and the pointer to its slots.
+    pub hops: u32,
+    pub last: u32,
+    pub slots: u32,
+    /// Where a return to address 0 goes instead: the homebrew exit trampoline.
+    pub self_return: u32,
+    /// The guest CPU clock the cycle count runs at, which `CNTVCT_EL0` is scaled from.
+    pub clock_hz: u32,
 }
 
 /// Log2 bytes per entry of either table level, an `AtomicPtr`; only `wasm32` runs emitted code.
@@ -236,7 +213,7 @@ pub enum Refused {
     ControlFlow,
     /// An op with no emitter, as the instruction word it was decoded from.
     Op(u32),
-    /// The body grew past [`MAX_BODY_BYTES`].
+    /// The body grew past `MAX_BODY_BYTES`.
     TooLong,
 }
 
@@ -245,23 +222,19 @@ pub enum Refused {
 pub const LEFT: u32 = 1 << 31;
 
 /// The retired count in `run`'s result.
-pub(super) const COUNT_MASK: u32 = 0xFFFF;
+pub const COUNT_MASK: u32 = 0xFFFF;
 
 /// Where `run`'s result keeps the index of the block it stopped in.
-pub(super) const MEMBER_SHIFT: u32 = 16;
+pub const MEMBER_SHIFT: u32 = 16;
 
 /// The parameter every block function takes.
 const STATE: u32 = 0;
 
-/// Offsets inside `Monitor`, which is `#[repr(C)]`.
-const MONITOR_ADDR: u32 = 0;
-const MONITOR_ARMED: u32 = 8;
-const MONITOR_VALUE: u32 = 16;
-const _: () = {
-    assert!(std::mem::offset_of!(crate::cpu::Monitor, addr) as u32 == MONITOR_ADDR);
-    assert!(std::mem::offset_of!(crate::cpu::Monitor, armed) as u32 == MONITOR_ARMED);
-    assert!(std::mem::offset_of!(crate::cpu::Monitor, value) as u32 == MONITOR_VALUE);
-};
+/// Offsets from [`Layout::exclusive`] of the monitor's `u64` address, `u32` armed
+/// flag and two `u64` values; the core's `#[repr(C)]` monitor must match.
+pub const MONITOR_ADDR: u32 = 0;
+pub const MONITOR_ARMED: u32 = 8;
+pub const MONITOR_VALUE: u32 = 16;
 
 /// Scratch locals.
 const L_A: u32 = 1;
@@ -313,7 +286,7 @@ const ZR_SLOT: u8 = 31;
 /// Register 31 as a base register is SP.
 fn base_slot(rn: u32) -> u8 {
     if rn == 31 {
-        crate::cpu::regs::SP_SLOT as u8
+        switch_arm::regs::SP_SLOT as u8
     } else {
         rn as u8
     }
@@ -328,35 +301,17 @@ fn gp_dst(rd: u32) -> u8 {
     }
 }
 /// Takes writes to the zero register; not guest state, so never loaded or stored.
-const DISCARD: u8 = crate::cpu::DISCARD_SLOT as u8;
+const DISCARD: u8 = switch_arm::regs::DISCARD_SLOT as u8;
 
 /// A block bigger than this is not emitted, to bound module compile time.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Instructions in a PLT stub, which a folded call retires after the `BL`.
-pub(super) const PLT_STUB: u32 = 4;
+pub const PLT_STUB: u32 = 4;
 
 /// The most a block can retire, terminator and stub included: fuel keeps this
 /// much budget for the next.
-pub(super) const MAX_WHOLE: i64 = MAX_BLOCK_OPS as i64 + 1 + PLT_STUB as i64;
-
-/// Offsets from the `Cpu` of what a jump between regions touches.
-struct ChainLayout {
-    hops: u32,
-    last: u32,
-    slots: u32,
-}
-
-impl ChainLayout {
-    const OF_CPU: ChainLayout = {
-        let chain = std::mem::offset_of!(Cpu, jit) + std::mem::offset_of!(Jit, chain);
-        ChainLayout {
-            hops: (chain + std::mem::offset_of!(Chain, hops)) as u32,
-            last: (chain + std::mem::offset_of!(Chain, last)) as u32,
-            slots: (chain + std::mem::offset_of!(Chain, slots)) as u32,
-        }
-    };
-}
+pub const MAX_WHOLE: i64 = MAX_BLOCK_OPS as i64 + 1 + PLT_STUB as i64;
 
 /// The immediate of a fused `CMP` inverted at emit time, as
 /// [`Emitter::invert_if`] does at run time.
@@ -574,7 +529,7 @@ impl Emitter<'_> {
     }
 }
 
-pub(super) fn writes_term(term: &Term) -> bool {
+pub fn writes_term(term: &Term) -> bool {
     matches!(
         term,
         Term::B { .. }
@@ -588,7 +543,7 @@ pub(super) fn writes_term(term: &Term) -> bool {
 }
 
 /// Instructions a written `term` retires: a folded PLT call runs its stub too.
-pub(super) fn term_retires(term: &Term) -> usize {
+pub fn term_retires(term: &Term) -> usize {
     match term {
         Term::BlPlt { .. } | Term::BPlt { .. } => 1 + PLT_STUB as usize,
         _ => 1,
@@ -625,7 +580,7 @@ pub fn tail_call_probe() -> Vec<u8> {
 }
 
 /// Emit `block` alone as a module exporting `run`, leaving at every branch.
-pub(super) fn emit_block(block: &Block, layout: Layout, watches: bool) -> Result<Vec<u8>, Refused> {
+pub fn emit_block(block: &Block, layout: Layout, watches: bool) -> Result<Vec<u8>, Refused> {
     emit_region(&[block], layout, false, false, true, watches).map_err(|(_, refused)| refused)
 }
 
@@ -634,7 +589,7 @@ pub(super) fn emit_block(block: &Block, layout: Layout, watches: bool) -> Result
 /// jumps into compiled successors through the function table it imports;
 /// `simd` writes Advanced SIMD as SIMD128; `watches` tests the watchpoints. A
 /// refusal names the block that caused it.
-pub(super) fn emit_region(
+pub fn emit_region(
     blocks: &[&Block],
     layout: Layout,
     chain: bool,
@@ -704,83 +659,6 @@ pub(super) fn emit_region(
     let idx = m.add_func(ty, f);
     m.export("run", idx);
     Ok(m.finish())
-}
-
-impl Cpu {
-    /// The same for the A32 block at `pc`, with how many instructions it can retire.
-    pub fn emit_a32_block_at(&self, pc: u32, layout: Layout) -> Result<(Vec<u8>, usize), Refused> {
-        let block = super::a32::translate(&self.mem, pc);
-        let emitted = emit_a32(&block, layout, false, self.mem.watchpoints_armed())?;
-        Ok((emitted.module, emitted.retires))
-    }
-
-    /// Translate the block at `pc` and emit it against `layout`, for
-    /// `examples/emit_difftest.rs`. Also reports the address of each covered
-    /// instruction and the one after.
-    pub fn emit_block_at(&self, pc: u32, layout: Layout) -> Result<(Vec<u8>, Vec<u32>), Refused> {
-        let block = translate(&self.mem, pc);
-        let bytes = emit_block(&block, layout, self.mem.watchpoints_armed())?;
-        let mut jumps = block.exits.iter().filter_map(|branch| match branch.exit {
-            Exit::Jump { target } => Some((branch.at as usize + branch.span as usize, target)),
-            _ => None,
-        });
-        let mut next_jump = jumps.next();
-        let mut path = Vec::with_capacity(block.ops.len() + 1);
-        let mut at = pc;
-        for i in 0..=block.ops.len() {
-            if let Some((_, target)) = next_jump.filter(|&(after, _)| after == i) {
-                at = target;
-                next_jump = jumps.next();
-            }
-            path.push(at);
-            at = at.wrapping_add(4);
-        }
-        // A written terminator is covered too; no branch target is `u32::MAX`. A
-        // folded PLT call reads its GOT slot, which difftests never map, so it is not.
-        let covered = |term: &Term| {
-            writes_term(term) && !matches!(term, Term::BlPlt { .. } | Term::BPlt { .. })
-        };
-        if block.term.as_ref().is_some_and(covered) {
-            path.push(u32::MAX);
-        }
-        Ok((bytes, path))
-    }
-
-    /// The thread registers `MRS` reads, for the difftests to seed.
-    pub fn set_thread_pointers(&mut self, tpidr: u64, tpidr_rw: u64) {
-        self.tpidr = tpidr;
-        self.tpidr_rw = tpidr_rw;
-    }
-
-    /// `TPIDRRO_EL0` and `TPIDR_EL0`, for the difftests to carry into a case.
-    pub fn thread_pointers(&self) -> (u64, u64) {
-        (self.tpidr, self.tpidr_rw)
-    }
-
-    /// Arm the exclusive monitor at `addr` as having read `value`, or disarm it.
-    pub fn set_exclusive(&mut self, armed: bool, addr: u64, value: [u64; 2]) {
-        if armed {
-            self.exclusive.arm(addr, value);
-        } else {
-            self.exclusive = Default::default();
-        }
-    }
-
-    /// The monitor as `(address, armed, doublewords)`, which the difftests compare.
-    pub fn exclusive_state(&self) -> (u64, bool, [u64; 2]) {
-        (
-            self.exclusive.addr,
-            self.exclusive.armed != 0,
-            self.exclusive.value,
-        )
-    }
-
-    /// The register file by slot, including the three register 31 resolves to.
-    pub fn reg_slots(&self) -> [u64; crate::cpu::REG_SLOTS] {
-        let mut out = [0u64; crate::cpu::REG_SLOTS];
-        out.copy_from_slice(&self.regs[..crate::cpu::REG_SLOTS]);
-        out
-    }
 }
 
 #[cfg(test)]

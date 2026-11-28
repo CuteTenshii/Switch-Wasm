@@ -1,69 +1,16 @@
 //! Translation cache: block lookup, generations, and store invalidation.
 
 use super::a32;
-use super::ir::{Block, Code};
 use crate::IdMap;
 use std::rc::Rc;
+use switch_jit::ir::{Block, Code};
+use switch_jit::Chain;
 
 /// Blocks per generation; two are live, bounding the cache at twice this.
 const MAX_BLOCKS: usize = 32 * 1024;
 
 /// Direct-mapped lookup slots, indexed by entry address.
 const LOOKUP_SLOTS: usize = 4096;
-
-/// Chain-table slots, indexed like the lookup; retail titles compile some ten thousand blocks.
-pub(super) const CHAIN_SLOTS: usize = 256 * 1024;
-
-/// What emitted blocks read and write to jump straight into the next one.
-#[derive(Debug)]
-pub(super) struct Chain {
-    /// Instructions jumped-from blocks may still retire; a jump that would take it below zero returns.
-    pub(super) fuel: i32,
-    /// `cycles` plus `fuel` when `run_jit` entered a block: emitted code's clock
-    /// is this less the fuel left, plus the instruction's place in its block.
-    pub(super) origin: u64,
-    /// Jumps since `run_jit` last entered a block.
-    pub(super) hops: u32,
-    /// Entry address of the last block jumped to.
-    pub(super) last: u32,
-    /// `[entry address, table entry]` of compiled blocks, by [`Chain::slot`].
-    pub(super) slots: Box<[[u32; 2]; CHAIN_SLOTS]>,
-}
-
-impl Chain {
-    #[inline(always)]
-    pub(super) fn slot(pc: u32) -> usize {
-        (pc >> 2) as usize & (CHAIN_SLOTS - 1)
-    }
-
-    /// An address that hashes to another slot, so no lookup can match it.
-    fn vacant(slot: usize) -> u32 {
-        (((slot + 1) & (CHAIN_SLOTS - 1)) << 2) as u32
-    }
-
-    fn reset(&mut self) {
-        for (slot, entry) in self.slots.iter_mut().enumerate() {
-            *entry = [Chain::vacant(slot), 0];
-        }
-    }
-}
-
-impl Default for Chain {
-    fn default() -> Chain {
-        let mut chain = Chain {
-            fuel: -1,
-            origin: 0,
-            hops: 0,
-            last: 0,
-            slots: vec![[0; 2]; CHAIN_SLOTS]
-                .into_boxed_slice()
-                .try_into()
-                .expect("CHAIN_SLOTS long by construction"),
-        };
-        chain.reset();
-        chain
-    }
-}
 
 #[derive(Debug)]
 pub(in crate::cpu) struct Jit {
@@ -225,7 +172,7 @@ impl Jit {
     }
 
     /// Stop emitted blocks jumping to the A32 `block`, before its compiled form is released.
-    pub(super) fn unchain_a32(&mut self, block: &a32::Block) {
+    pub(super) fn unchain_a32(&mut self, block: &switch_jit::a32::Block) {
         let Code::Ready { entry, .. } = block.code.get() else {
             return;
         };
@@ -236,7 +183,7 @@ impl Jit {
     }
 
     /// Cache an A32 block, starting over when the cache is full.
-    pub(super) fn insert_a32(&mut self, block: Rc<a32::Block>) {
+    pub(super) fn insert_a32(&mut self, block: Rc<switch_jit::a32::Block>) {
         if self.a32.len() >= a32::MAX_BLOCKS {
             self.clear();
         }

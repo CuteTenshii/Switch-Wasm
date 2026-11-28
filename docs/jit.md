@@ -2,7 +2,7 @@
 
 How AArch64 blocks are translated, run, and written out as wasm.
 
-Section headings are paths under `crates/core/src/cpu/jit/`; a heading that starts with `crates/`, `tools/` or `web/` is from the repository root.
+Translation and the emitter are the `switch-jit` crate (`crates/jit`), over the encoding helpers in `switch-arm` (`crates/arm`) that the interpreter shares; the caches and running blocks on a `Cpu` stay in the core. Section headings are paths under `crates/core/src/cpu/jit/`; a heading that starts with `crates/`, `tools/` or `web/` is from the repository root.
 
 ## `mod.rs`
 
@@ -14,7 +14,7 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - Staleness: a block lists every page it read (it can span pages through followed `B`s and page boundaries); `Memory` reports stores to translated pages and `jit_block_at` drops their blocks before each lookup. The process's shared `Memory` keeps one dirty-page list per core (`dirty_code_pages(core)`), so each core's cache drops its own translations; a list that overflows reports every translation stale.
 - Caches are per core and per process: `Cpu::jit` holds the running process's blocks, and `enter_process` swaps it with that process's entry in `parked_jits`. `forget_translations` drops an ended process's cache, `jit_flush` also clears the parked ones, and `run_jit` drops its held block when the pid changes, so one process's code is never linked to another's.
 
-## `decode.rs`
+## `crates/jit/src/decode.rs`
 
 - Blocks continue through conditional branches (`B.cond`, `CBZ/CBNZ`, `TBZ/TBNZ`) as `ir::Exit`s; only an always-leaving instruction ends a block. On hbmenu this took the average block from 7 to 13 instructions, and it puts `CMP`+`B.cond` in one block so they can fuse.
 - `MAX_BLOCK_OPS` is not the binding limit: raising it to 160 moved hbmenu's block entries by 0.2%, since indirect branches and returns end blocks.
@@ -23,7 +23,7 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - PLT stub folding: otherwise a cross-module call costs two block transitions and four dispatches (500K of 1.78M block entries on Just Dance 2019, whose `nn::` lives in the sdk module). The stub's four words must be on one page, which the block lists. The stub code is assumed fixed, but the GOT slot is loaded on every call so rebinding imports still works, and an unreadable slot falls back to running the stub so the fault lands on its `ldr`.
 - The `0xD5` group goes through `decode_system`, not a `Nop` shortcut: the shortcut made `CLREX` a hint while the interpreter cleared the monitor.
 
-## `ir.rs`
+## `crates/jit/src/ir.rs`
 
 - Size budgets (asserted in tests): `Op` is 16 bytes (one 64-bit payload plus tag), so `Op::MovK` stores shift+halfword instead of mask+value; `Exit` is 16 bytes with its own tag byte (a niche-hidden tag cost several instructions per taken exit), so `Exit::CmpImm` keeps the encoded immediate instead of the inverted `u64`; `Branch` is 24 bytes, its precomputed span fitting in existing padding.
 - Specialized variants (`Load64`, `PairLoad64`, `PairStore64` etc.) exist because the general form dispatched twice (op, then access) and V8 mispredicted each indirect jump separately.
@@ -32,6 +32,11 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - Blocks start cold and are counted before emission: most translated blocks run once or twice, so emitting them costs more than interpreting them.
 - `Block::new` trims `ops`/`words`, which the translator sizes for the longest block; untrimmed, a full cache was about 80 MiB of mostly empty heap.
 - Dropping a block frees its function-table slot and clears its region members; otherwise the table grows by one slot per block ever compiled.
+
+## `layout.rs`
+
+- `Cpu::LAYOUT` is where emitted code finds a `Cpu`'s state; the examples' emit harnesses build their own `Layout` over a flat buffer instead.
+- `switch-jit` cannot see `Memory` or the monitor, so this file asserts at compile time that `Memory`'s page-table geometry is `switch_jit::page`'s and that `Monitor`'s fields sit at the emitter's `MONITOR_*` offsets. It also gives `Memory` the `CodeSource` the translators fetch through.
 
 ## `exec.rs`
 
@@ -63,7 +68,7 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - A region's head is also listed under its members' pages (`cover`, and the rotation rebuild through `region_pages`), so a store to any of them drops the region. Every block that leaves the cache drops its compiled form and its member list, since heads may hold each other and the `Rc` cycle would otherwise outlive the cache. A member that leaves the cache while its region lives keeps only its translation, which the region's answers still name.
 - A block leaves the chain table when it leaves the cache (invalidation, rotation, clear) or loses its compiled form, before its function-table slot can be reused. A block compiled after it left the cache is never chained to.
 
-## `emit.rs`
+## `crates/jit/src/emit.rs`
 
 - The file holds the layout, constants, the `Emitter` state and the entry points. Its `impl Emitter` is split by concern into `emit/flow.rs` (block walk, exits, terminators, prologue and epilogue), `emit/alu.rs` (arithmetic, flags, shifts, multiplies), `emit/mem.rs` (page checks, loads, stores, the exclusive monitor) and `emit/dispatch.rs` (the per-instruction `op`), beside the `simd`, `fp` and `a32*` writers.
 - The `Cpu` address is a parameter, not baked in: blocks belong to guest addresses and guest threads share one `Cpu`, but tests build many, and a baked pointer would address a freed one. Since the module imports host memory, nothing is copied in or out.
@@ -81,7 +86,7 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - A region is one function: a `loop` whose head dispatches on a block index with `br_table`, each block falling into the next when that is where it goes. Forward branches inside it are plain `br`s to the target's label; only backward ones go through the `br_table`, an indirect jump shared by every edge.
 - A register branch (`BR`, `BLR`, `RET`, a folded PLT call) compares its target with the region's blocks among its linked successors and, for a `RET`, with the return points of the region's calls, and branches inside on a match. Without this every call and return left the region: a guest loop doing one virtual call per byte ran at 0.48G instructions/s, and 1.85G with it. Every exit stores its answer and branches to one epilogue, so the stores are written once. `run`'s answer is the stopping block's retired count, its index above `MEMBER_SHIFT`, and `LEFT`; a lone block answers as before, which keeps the difftest harnesses unchanged.
 - Guest registers, NZCV and the A64 vector registers live in locals (`v128` ones for `V<n>`, through `vget`/`vset`): the prologue loads every slot the region touches, the epilogue stores every slot it writes. Locals are allocated per slot on first use; declaring all 34 up front made every entry pay V8's zero-initialization and ran about a third slower. The zero register reads as a constant and the discard slot is never stored. A32 blocks keep only the core registers in locals; their VFP and NEON read and write `vregs` in memory.
-- `Layout` offsets for registers, NZCV, FPSR, `pc`, fuel and vector registers are `offset_of!` into `Cpu`. Guest memory state is not in `Cpu`: `Layout.memory` is where the core's `AddressSpace` keeps its `*const Memory` (`offset_of!(Cpu, mem) + AddressSpace::MEMORY_AT`), and the remaining fields are offsets into `Memory` (`mem::Offsets::OF_MEMORY`).
+- The core builds its `Layout` as `Cpu::LAYOUT` (`crates/core/src/cpu/jit/layout.rs`): offsets for registers, NZCV, FPSR, `pc`, the chain table and vector registers are `offset_of!` into `Cpu`, beside the two guest constants emitted code bakes in, the homebrew return trampoline and the CPU clock. Guest memory state is not in `Cpu`: `Layout.memory` is where the core's `AddressSpace` keeps its `*const Memory` (`offset_of!(Cpu, mem) + AddressSpace::MEMORY_AT`), and the remaining fields are offsets into `Memory` (`mem::Offsets::OF_MEMORY`).
 - The top-level table pointer changes only in host code, so the prologue loads the `Memory` address once and then the pointer into an `L_ENV` local, rather than per access. Watchpoint bounds are `u64`s, wider than an `L_ENV` local, and are loaded where tested, only in regions emitted while one is armed.
 - Chained regions leave a taken exit or written terminator with `return_call_indirect` from the epilogue into the target's compiled region, when the chain table has it and the fuel covers what the stopping block retired. The jump stores the fuel, counts itself and records the target. A tail call keeps the native stack flat however long the chain, and costs little: in real code the cost is what stays interpreted.
 - `CLZ`/`RBIT`/`REV*` are wasm `clz` and mask-and-shift swaps, and `MRS` of `TPIDR_EL0`, `TPIDRRO_EL0` and the constant registers is a load from `Cpu`. Scalar FMIN/FMAX/FMINNM/FMAXNM select the NaN operand by hand, since wasm's `min` and `max` canonicalise it, and FCCMP selects between the comparison's flags and its immediate.
@@ -92,22 +97,22 @@ Section headings are paths under `crates/core/src/cpu/jit/`; a heading that star
 - Past bug: a 32-bit `CCMN` read Rm unnarrowed, carrying its top half into the bit-32 carry; `CCMP` hid it because inverting masks again.
 - Fusing: a fused compare retires two instructions; misreporting would make the interpreter re-run the compare with stale operands. An exit the walk never reaches would make the guarded instructions run unconditionally, so such blocks are refused (`Refused::ControlFlow`).
 
-## `wasm.rs`
+## `crates/jit/src/wasm.rs`
 
-- Hand-written because `switch-core` has no dependencies and the encoder must compile to wasm and stay small (it runs for every region compiled). No globals or multi-memory: unneeded ops would be untestable dead code. SIMD opcodes go through `simd()`, with the numbers named where they are used.
+- Hand-written because `switch-jit` depends only on `switch-arm` and the encoder must compile to wasm and stay small (it runs for every region compiled). No globals or multi-memory: unneeded ops would be untestable dead code. SIMD opcodes go through `simd()`, with the numbers named where they are used.
 - Signed and unsigned LEB128 agree only up to 63; a constant 64 written unsigned decodes as -64 and still validates, hence separate names and a test.
 - Load/store alignment is a hint the engine may rely on, so it must not exceed real alignment; guest addresses promise none, so callers pass it explicitly.
 - The module imports the emulator's memory as `e`.`m` with a minimum of zero pages, since the host has sized it. When the core is built with atomics the import is declared shared with a 65,536-page maximum, because a shared memory only matches an import that says so.
 
-## `host.rs`
+## `crates/jit/src/host.rs`
 
 - Compiled regions are called through the embedder's function table (an `Entry` is a table index on wasm32, a function address on host), not a JS import: a host call per entry would cost more than the dispatch the JIT removes. The JS boundary is crossed only at install time.
-- `switch-core` cannot reach `WebAssembly.Module` (zero dependencies), so the embedder supplies `install`/`release` and whether the engine has tail calls and SIMD128.
+- `switch-jit` cannot reach `WebAssembly.Module` (no dependencies past `switch-arm`), so the embedder supplies `install`/`release` and whether the engine has tail calls and SIMD128.
 - `install` failure is never an error: the block stays on the interpreter. The first `set_jit_host` wins because entries from one host mean nothing to another.
 
-## `a32/`
+## `a32/` and `crates/jit/src/a32/`
 
-- The A32 translator is a separate, smaller pipeline: `decode.rs` turns each ARM word into an `a32::Op` (pre-decoded fields, the condition on every op), `exec.rs` runs it, and `Jit::a32` caches the blocks. `run_translated` picks `run_jit` or `run_a32_jit` by the running thread's mode, and each returns when the mode changes.
+- The A32 translator is a separate, smaller pipeline: `switch-jit`'s `a32/decode.rs` turns each ARM word into an `a32::Op` (pre-decoded fields, the condition on every op), the core's `a32/exec.rs` runs it, and `Jit::a32` caches the blocks. `run_translated` picks `run_jit` or `run_a32_jit` by the running thread's mode, and each returns when the mode changes.
 - A block ends at the first instruction that can write the PC (`B`, `BL`, `BX`, `SVC`, a data-processing or load destination of `r15`, `LDM` with `pc`, `BLX`), as `a32::Term`. Branches are not followed, and a skipped conditional terminator falls through to the next address.
 - Ops call the interpreter's helpers (`a32_alu`, `a32_single`, `a32_extra`, `a32_block_transfer`, `shift_c`), so semantics are shared. `self.pc` is set before every op, which makes `r15` reads and the helpers' own `pc + 4` correct.
 - `SXT`/`UXT` of a byte, halfword or `B16`, `BFI`/`BFC`, `MUL`, `MLA`, `MLS`, the long multiplies (not `UMAAL`), `LDREX`/`STREX` of a word, halfword or byte and the `MRC` reads of `TPIDRURO`/`TPIDRURW` are ops. `BLX` through a register, `LDR pc` and `LDM` with `pc` in the list are terminators with their own kinds. Anything else (the other media instructions, `UMAAL`, VFP, NEON, other coprocessor access, `MRS`/`MSR`, `LDREXD`, acquire/release) is `Kind::Interpret`, which calls `execute_a32` and so tests the condition itself; one of those that can write the PC is `TermKind::Interpret`.

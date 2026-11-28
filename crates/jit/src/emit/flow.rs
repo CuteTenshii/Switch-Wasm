@@ -4,12 +4,12 @@ use super::*;
 
 impl Emitter<'_> {
     /// `run`'s result for leaving `retired` instructions into the current block.
-    pub(super) fn answer(&self, retired: usize) -> u32 {
+    pub fn answer(&self, retired: usize) -> u32 {
         (self.member as u32) << MEMBER_SHIFT | retired as u32
     }
 
     /// Leave the region through the epilogue with `answer`.
-    pub(super) fn exit_with(&mut self, answer: u32) {
+    pub fn exit_with(&mut self, answer: u32) {
         if answer & LEFT != 0 {
             self.leaves = true;
         }
@@ -21,7 +21,7 @@ impl Emitter<'_> {
     /// Continue at `target` after `retired` instructions of the current block:
     /// inside the region if it has the block, out through the epilogue if not.
     /// `fall` says the code emitted next is where the following block starts.
-    pub(super) fn goto(&mut self, retired: usize, target: u32, fall: bool) {
+    pub fn goto(&mut self, retired: usize, target: u32, fall: bool) {
         match self.inside(target) {
             Some(k) => self.edge(retired, k, fall),
             None => {
@@ -33,7 +33,7 @@ impl Emitter<'_> {
     }
 
     /// The region's block at `pc`, when there is a loop head to reach it by.
-    pub(super) fn inside(&self, pc: u32) -> Option<usize> {
+    pub fn inside(&self, pc: u32) -> Option<usize> {
         self.top?;
         self.targets.iter().position(|&start| start == pc)
     }
@@ -41,7 +41,7 @@ impl Emitter<'_> {
     /// Branch to the region's block `k`, charging `retired` to the fuel; out
     /// of fuel, leave with nothing of block `k` retired. Block `k` reads NZCV
     /// from its local, so an owed compare's is built first.
-    pub(super) fn edge(&mut self, retired: usize, k: usize, fall: bool) {
+    pub fn edge(&mut self, retired: usize, k: usize, fall: bool) {
         let owed = self.pending;
         if let Some(sf) = owed {
             self.materialize_pending(sf);
@@ -79,7 +79,7 @@ impl Emitter<'_> {
     /// linking `x30` for a call. A register target that is one of `observed`
     /// (or, for a `RET`, where one of the region's calls returns) and in the
     /// region is branched to inside it.
-    pub(super) fn term(&mut self, term: &Term, len: usize, observed: &[u32]) {
+    pub fn term(&mut self, term: &Term, len: usize, observed: &[u32]) {
         let retired = len + term_retires(term);
         match *term {
             Term::B { target } => self.goto(retired, target, true),
@@ -98,7 +98,7 @@ impl Emitter<'_> {
                 self.f.local_set(L_TARGET);
                 // A return to 0 is homebrew's exit, routed through the trampoline.
                 if let Term::Ret { .. } = term {
-                    self.f.i32_const(SELF_RETURN_TRAMPOLINE as i32);
+                    self.f.i32_const(self.layout.self_return as i32);
                     self.f.local_get(L_TARGET);
                     self.f.local_get(L_TARGET);
                     self.f.i32_eqz();
@@ -147,7 +147,7 @@ impl Emitter<'_> {
     }
 
     /// Branch to whichever of `observed` the region has when `L_TARGET` is it.
-    pub(super) fn predict(&mut self, observed: &[u32], retired: usize) {
+    pub fn predict(&mut self, observed: &[u32], retired: usize) {
         for &pc in observed {
             let Some(k) = self.inside(pc) else {
                 continue;
@@ -162,7 +162,7 @@ impl Emitter<'_> {
     }
 
     /// The current block's body and how it ends.
-    pub(super) fn block(&mut self, block: &Block) -> Result<(), Refused> {
+    pub fn block(&mut self, block: &Block) -> Result<(), Refused> {
         self.pending = None;
         let mut next_exit = 0usize;
         let mut i = 0usize;
@@ -210,7 +210,7 @@ impl Emitter<'_> {
 
     /// Fall into `next` when the region has it; otherwise stop, `exec` finding
     /// the pc from the count.
-    pub(super) fn goto_or_stop(&mut self, retired: usize, next: u32) {
+    pub fn goto_or_stop(&mut self, retired: usize, next: u32) {
         match self.inside(next) {
             Some(k) => self.edge(retired, k, true),
             None => self.exit_with(self.answer(retired)),
@@ -219,7 +219,7 @@ impl Emitter<'_> {
 
     /// Store what the region changed and answer `L_RET`; a region that left
     /// writes the target to `pc` and, chained, jumps into its compiled form.
-    pub(super) fn epilogue(&mut self) {
+    pub fn epilogue(&mut self) {
         if self.pend_kind != 0 {
             for sf in [false, true] {
                 if self.pend_forms & (1 << u8::from(sf)) != 0 {
@@ -276,8 +276,8 @@ impl Emitter<'_> {
 
     /// Jump into the compiled region at `L_TARGET` if the chain table has it
     /// and what the stopping block retired fits the fuel; otherwise fall through.
-    pub(super) fn jump_out(&mut self) {
-        let at = ChainLayout::OF_CPU;
+    pub fn jump_out(&mut self) {
+        let at = self.layout;
         self.f.local_get(STATE);
         self.f.i32_load(ALIGN_4, self.layout.fuel);
         self.f.local_get(L_RET);
@@ -332,7 +332,7 @@ impl Emitter<'_> {
     }
 
     /// Load what the region touches, ahead of everything else.
-    pub(super) fn prologue(&self) -> Vec<u8> {
+    pub fn prologue(&self) -> Vec<u8> {
         let mut f = Func::new();
         for slot in 0..REG_SLOTS as u32 {
             if self.used & (1 << slot) != 0 {
@@ -376,7 +376,7 @@ impl Emitter<'_> {
 
     /// Leave the region if the value on the stack is nonzero, reporting
     /// `retired` instructions of this block done; the interpreter resumes there.
-    pub(super) fn deopt_if(&mut self, retired: usize) {
+    pub fn deopt_if(&mut self, retired: usize) {
         self.f.if_void();
         self.exit_with(self.answer(retired));
         self.f.end();
@@ -384,7 +384,7 @@ impl Emitter<'_> {
 
     /// Branch to `target` if the value on the stack is nonzero, with
     /// `retired` instructions (the branch included) done.
-    pub(super) fn branch_if(&mut self, retired: usize, target: u32) {
+    pub fn branch_if(&mut self, retired: usize, target: u32) {
         self.f.if_void();
         self.goto(retired, target, false);
         self.f.end();
@@ -392,7 +392,7 @@ impl Emitter<'_> {
 
     /// The flag-setting half of a fused compare-and-branch, operands in `L_A`
     /// and `L_B`.
-    pub(super) fn compare_flags(&mut self, carry: u8, sf: bool) {
+    pub fn compare_flags(&mut self, carry: u8, sf: bool) {
         self.add_carry(carry, true, sf);
         self.pack_nzcv(sf, true);
         self.store_nzcv();
@@ -400,7 +400,7 @@ impl Emitter<'_> {
 
     /// Emit the conditional branch `retired` instructions into the block, or
     /// answer `false`. The not-taken path is whatever is emitted next.
-    pub(super) fn exit(&mut self, exit: &Exit, retired: usize) -> bool {
+    pub fn exit(&mut self, exit: &Exit, retired: usize) -> bool {
         let target = match *exit {
             Exit::Cond { cond, target } => {
                 self.cond_holds(cond);
@@ -530,7 +530,7 @@ impl Emitter<'_> {
 
     /// Replace the value on the stack with whether it is zero (or nonzero
     /// when `want_zero` is false).
-    pub(super) fn is_zero(&mut self, want_zero: bool) {
+    pub fn is_zero(&mut self, want_zero: bool) {
         if want_zero {
             self.f.i64_eqz();
         } else {

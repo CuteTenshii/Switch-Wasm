@@ -3,141 +3,10 @@
 //! with the JIT.
 
 use super::bits::*;
-use super::Cpu;
+use super::{x_slot, zr_write_slot, Cpu};
 use crate::{Error, Result};
 use std::sync::atomic::{fence, Ordering::SeqCst};
-
-/// What a load/store does to its base register.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Wb {
-    /// No writeback: the access is at `base + offset`.
-    None,
-    /// Pre-index: the access is at `base + offset`, which is also written back.
-    Pre,
-    /// Post-index: the access is at `base`, and `base + offset` is written back.
-    Post,
-}
-
-/// A load or store's width, direction and sign-extension, from `size`:`opc`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Acc {
-    Store8,
-    Store16,
-    Store32,
-    Store64,
-    Load8,
-    Load16,
-    Load32,
-    Load64,
-    /// Sign-extending loads into a 64-bit register (`opc == 10`).
-    LoadS8,
-    LoadS16,
-    LoadS32,
-    /// Sign-extending loads into a W register (`opc == 11`); the top half is zeroed.
-    LoadS8To32,
-    LoadS16To32,
-    /// `PRFM`: no effect, but the addressing mode's writeback still happens.
-    Prefetch,
-}
-
-impl Acc {
-    pub(super) fn writes_rt(self) -> bool {
-        !matches!(
-            self,
-            Acc::Store8 | Acc::Store16 | Acc::Store32 | Acc::Store64 | Acc::Prefetch
-        )
-    }
-
-    /// `size == 11` with `opc == 1x` is `PRFM`, not a sign-extending load.
-    pub(super) fn of(sz: u8, opc: u8) -> Acc {
-        if sz == 0b11 && opc >= 0b10 {
-            return Acc::Prefetch;
-        }
-        match (opc, sz) {
-            (0b00, 0b00) => Acc::Store8,
-            (0b00, 0b01) => Acc::Store16,
-            (0b00, 0b10) => Acc::Store32,
-            (0b00, _) => Acc::Store64,
-            (0b01, 0b00) => Acc::Load8,
-            (0b01, 0b01) => Acc::Load16,
-            (0b01, 0b10) => Acc::Load32,
-            (0b01, _) => Acc::Load64,
-            (0b10, 0b00) => Acc::LoadS8,
-            (0b10, 0b01) => Acc::LoadS16,
-            (0b11, 0b00) => Acc::LoadS8To32,
-            (0b11, 0b01) => Acc::LoadS16To32,
-            (_, _) => Acc::LoadS32,
-        }
-    }
-}
-
-/// How a register-offset load/store extends its index register.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ext {
-    /// `UXTW`: the low 32 bits, zero-extended.
-    Uxtw,
-    /// `SXTW`: the low 32 bits, sign-extended.
-    Sxtw,
-    /// `LSL`, `UXTX` and `SXTX`.
-    None,
-}
-
-impl Ext {
-    /// `None` for the undefined `option` encodings.
-    pub(super) fn of(option: u8) -> Option<Ext> {
-        match option {
-            0b010 => Some(Ext::Uxtw),
-            0b110 => Some(Ext::Sxtw),
-            0b011 | 0b111 => Some(Ext::None),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PairKind {
-    Load32,
-    /// `LDPSW`: two words, each sign-extended to 64 bits.
-    Load32Sext,
-    Load64,
-    Store32,
-    Store64,
-    /// SIMD&FP `LDP`/`STP` of Q registers; Rt and Rt2 index `vregs`.
-    LoadQ,
-    StoreQ,
-}
-
-impl PairKind {
-    pub(super) fn loads(self) -> bool {
-        matches!(
-            self,
-            PairKind::Load32 | PairKind::Load32Sext | PairKind::Load64 | PairKind::LoadQ
-        )
-    }
-
-    pub(super) fn vector(self) -> bool {
-        matches!(self, PairKind::LoadQ | PairKind::StoreQ)
-    }
-}
-
-/// The slot `Rt` names, which depends on whether the access writes it.
-#[inline]
-pub(super) fn rt_slot(rt: u32, acc: Acc) -> u8 {
-    if acc.writes_rt() {
-        Cpu::zr_write_slot(rt as u8)
-    } else {
-        (rt & 0x1F) as u8
-    }
-}
-
-#[inline]
-pub(super) fn pair_slot(rt: u32, kind: PairKind) -> u8 {
-    if kind.loads() && !kind.vector() {
-        Cpu::zr_write_slot(rt as u8)
-    } else {
-        (rt & 0x1F) as u8
-    }
-}
+pub(super) use switch_arm::loadstore::{pair_slot, rt_slot, Acc, Ext, PairKind, Wb};
 
 impl Cpu {
     /// SIMD&FP loads and stores (V=1).
@@ -699,25 +568,23 @@ impl Cpu {
             let base = self.read_x(rn);
             match grp_excl {
                 0b001000000 => self.store_exclusive(
-                    Self::zr_write_slot(((insn >> 16) & 0x1F) as u8),
+                    zr_write_slot(((insn >> 16) & 0x1F) as u8),
                     rt,
-                    Self::x_slot(rn),
+                    x_slot(rn),
                     sz as u8,
                 )?,
-                0b001000010 => {
-                    self.load_exclusive(Self::zr_write_slot(rt), Self::x_slot(rn), sz as u8)?
-                }
+                0b001000010 => self.load_exclusive(zr_write_slot(rt), x_slot(rn), sz as u8)?,
                 0b001000001 => self.store_exclusive_pair(
-                    Self::zr_write_slot(((insn >> 16) & 0x1F) as u8),
+                    zr_write_slot(((insn >> 16) & 0x1F) as u8),
                     rt,
                     rt2,
-                    Self::x_slot(rn),
+                    x_slot(rn),
                     sz == 0b11,
                 )?,
                 0b001000011 => self.load_exclusive_pair(
-                    Self::zr_write_slot(rt),
-                    Self::zr_write_slot(rt2),
-                    Self::x_slot(rn),
+                    zr_write_slot(rt),
+                    zr_write_slot(rt2),
+                    x_slot(rn),
                     sz == 0b11,
                 )?,
                 0b001000100 => {
@@ -1018,7 +885,7 @@ impl Cpu {
         self.pair(
             pair_slot(insn, kind),
             pair_slot(insn >> 10, kind),
-            Cpu::x_slot((insn >> 5) as u8),
+            x_slot((insn >> 5) as u8),
             offset,
             kind,
             wb,

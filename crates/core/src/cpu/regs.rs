@@ -1,6 +1,10 @@
 //! Register file layout, register access and condition flags.
 
 use super::*;
+pub use switch_arm::regs::DISCARD_SLOT;
+pub(crate) use switch_arm::regs::{
+    mask, x_slot, zr_write_slot, CONDITION_MASKS, REG_FILE, REG_SLOTS, SP_SLOT,
+};
 
 /// SIMD register file; indices come from 5-bit fields, so accesses are in range.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,14 +47,6 @@ impl IndexMut<usize> for VRegs {
     }
 }
 
-/// Meaningful register slots: X0..=X30, then the zero register's discard slot and SP,
-/// so register 31's meaning is an index chosen at decode time.
-pub(crate) const REG_SLOTS: usize = 34;
-
-/// Slots allocated: the full `u8` range, so indexing by a slot byte needs no bounds check.
-pub(crate) const REG_FILE: usize = 256;
-const _: () = assert!(REG_FILE == u8::MAX as usize + 1 && REG_FILE >= REG_SLOTS);
-
 /// A slot as an index into the register file.
 #[inline(always)]
 fn reg_slot(slot: u8) -> usize {
@@ -59,57 +55,6 @@ fn reg_slot(slot: u8) -> usize {
         "register slot {slot} is not one"
     );
     slot as usize
-}
-/// Reads of `XZR`; never written.
-const ZR_SLOT: usize = 31;
-/// The read path indexes with the encoding's 5-bit field, so this must be 31.
-const _: () = assert!(ZR_SLOT == 31);
-/// Writes to `XZR` land here.
-pub(crate) const ZR_DISCARD: usize = 32;
-
-/// Exposed for difftest harnesses, which must skip it: its contents are not guest state.
-pub const DISCARD_SLOT: usize = ZR_DISCARD;
-pub(crate) const SP_SLOT: usize = 33;
-
-/// Per condition code, a 16-bit mask with bit `nzcv` set when the code holds.
-/// Branchless evaluation of `B.cond`.
-pub(crate) const CONDITION_MASKS: [u16; 16] = condition_masks();
-
-const fn condition_masks() -> [u16; 16] {
-    let mut table = [0u16; 16];
-    let mut cond = 0usize;
-    while cond < 16 {
-        let mut nzcv = 0usize;
-        while nzcv < 16 {
-            let n = (nzcv >> 3) & 1;
-            let z = (nzcv >> 2) & 1;
-            let c = (nzcv >> 1) & 1;
-            let v = nzcv & 1;
-            let holds = match cond {
-                0x0 => z == 1,           // EQ
-                0x1 => z == 0,           // NE
-                0x2 => c == 1,           // CS
-                0x3 => c == 0,           // CC
-                0x4 => n == 1,           // MI
-                0x5 => n == 0,           // PL
-                0x6 => v == 1,           // VS
-                0x7 => v == 0,           // VC
-                0x8 => c == 1 && z == 0, // HI
-                0x9 => c == 0 || z == 1, // LS
-                0xA => n == v,           // GE
-                0xB => n != v,           // LT
-                0xC => z == 0 && n == v, // GT
-                0xD => z == 1 || n != v, // LE
-                _ => true,               // AL / NV
-            };
-            if holds {
-                table[cond] |= 1 << nzcv;
-            }
-            nzcv += 1;
-        }
-        cond += 1;
-    }
-    table
 }
 
 impl Cpu {
@@ -152,21 +97,7 @@ impl Cpu {
     /// Read a register where 31 is SP.
     #[inline(always)]
     pub fn read_x(&self, idx: u8) -> u64 {
-        self.regs[reg_slot(Self::x_slot(idx))]
-    }
-
-    /// The slot a register number names when 31 means SP.
-    #[inline(always)]
-    pub(crate) fn x_slot(idx: u8) -> u8 {
-        let idx = idx & 0x1F;
-        idx + (SP_SLOT as u8 - 31) * u8::from(idx == 31)
-    }
-
-    /// The slot a register number names when 31 means `XZR` and is written.
-    #[inline(always)]
-    pub(crate) fn zr_write_slot(idx: u8) -> u8 {
-        let idx = idx & 0x1F;
-        idx + (ZR_DISCARD as u8 - 31) * u8::from(idx == 31)
+        self.regs[reg_slot(x_slot(idx))]
     }
 
     pub fn read_reg(&self, idx: u8) -> u64 {
@@ -194,13 +125,13 @@ impl Cpu {
     /// Write a register where 31 is `XZR`.
     #[inline(always)]
     pub(crate) fn write_zr(&mut self, idx: u8, val: u64) {
-        self.regs[reg_slot(Self::zr_write_slot(idx))] = val;
+        self.regs[reg_slot(zr_write_slot(idx))] = val;
     }
 
     /// Write a register where 31 is SP.
     #[inline(always)]
     pub(crate) fn write_x(&mut self, idx: u8, val: u64) {
-        self.regs[reg_slot(Self::x_slot(idx))] = val;
+        self.regs[reg_slot(x_slot(idx))] = val;
     }
 
     /// Read the register file by slot; see [`REG_SLOTS`].
@@ -269,19 +200,10 @@ impl Cpu {
         (CONDITION_MASKS[(cond & 0xF) as usize] >> (self.nzcv >> 28)) & 1 == 1
     }
 
-    #[inline(always)]
-    pub(crate) fn mask(sf: bool) -> u64 {
-        if sf {
-            u64::MAX
-        } else {
-            u32::MAX as u64
-        }
-    }
-
     /// `a + b + carry_in` as (result, carry-out, overflow), with operands masked to the operation size.
     #[inline(always)]
     pub(crate) fn add_carry_overflow(a: u64, b: u64, carry_in: u64, sf: bool) -> (u64, u32, u32) {
-        let mask = Self::mask(sf);
+        let mask = mask(sf);
         let a = a & mask;
         let b = b & mask;
         // Two exclusive `overflowing_add`s form the carry chain without u128 or a width branch.
@@ -336,11 +258,11 @@ impl Cpu {
     ) {
         // Rd=31 is SP only for the non-flag-setting immediate and extended forms.
         let rd = if set_flags || !sp_form {
-            Self::zr_write_slot(rd)
+            zr_write_slot(rd)
         } else {
-            Self::x_slot(rd)
+            x_slot(rd)
         };
-        let rn = if sp_form { Self::x_slot(rn) } else { rn & 0x1F };
+        let rn = if sp_form { x_slot(rn) } else { rn & 0x1F };
         // Subtraction is addition of the inverted operand with a carry in.
         self.add_sub_pre(
             rd,
@@ -364,7 +286,7 @@ impl Cpu {
         set_flags: bool,
         sf: bool,
     ) {
-        let a = self.reg_at(rn) & Self::mask(sf);
+        let a = self.reg_at(rn) & mask(sf);
         let (result, c, v) = Self::add_carry_overflow(a, rhs, u64::from(carry), sf);
         if set_flags {
             self.set_nzcv_from_alu(result, sf, c, v);

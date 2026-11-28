@@ -9,7 +9,7 @@ mod disasm;
 pub(in crate::cpu) mod loadstore;
 mod media;
 pub(in crate::cpu) mod neon;
-pub(in crate::cpu) mod shift;
+pub(in crate::cpu) use switch_arm::a32::shift;
 mod thumb;
 pub(in crate::cpu) mod vfp;
 

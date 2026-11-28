@@ -3,12 +3,12 @@
 //! `false` and keeps its block on the interpreter.
 
 use super::*;
-use crate::cpu::bits::{FPSR_DZC, FPSR_IOC, FPSR_IXC};
-use crate::cpu::fp::FpForm;
+use switch_arm::bits::{FPSR_DZC, FPSR_IOC, FPSR_IXC};
+use switch_arm::fp::FpForm;
 
-pub(super) const F32X4_EXTRACT: u32 = 0x1F;
+pub const F32X4_EXTRACT: u32 = 0x1F;
 const F32X4_REPLACE: u32 = 0x20;
-pub(super) const F64X2_EXTRACT: u32 = 0x21;
+pub const F64X2_EXTRACT: u32 = 0x21;
 const F64X2_REPLACE: u32 = 0x22;
 
 /// Wasm scalar float opcodes, single then double.
@@ -51,7 +51,7 @@ impl Emitter<'_> {
     }
 
     /// Pop into `Sd` or `Dd`, zeroing the rest of the vector register.
-    pub(super) fn fset(&mut self, r: u32, double: bool) {
+    pub fn fset(&mut self, r: u32, double: bool) {
         let local = if double { L_F64 } else { L_F32 };
         self.f.local_set(local);
         self.f.v128_const([0; 16]);
@@ -178,7 +178,7 @@ impl Emitter<'_> {
     }
 
     /// One scalar floating-point instruction of `form`, or `false`.
-    pub(super) fn fp(&mut self, insn: u32, form: FpForm, retired: usize) -> bool {
+    pub fn fp(&mut self, insn: u32, form: FpForm, retired: usize) -> bool {
         if !self.simd {
             return false;
         }
@@ -899,7 +899,7 @@ impl Emitter<'_> {
 
     /// A float to an integer of its own width, in the low lane of a vector register.
     /// Sets no FPSR flags, as the interpreter's two-register-misc path does not.
-    pub(super) fn scalar_convert_to_int(&mut self, insn: u32, double: bool, unsigned: bool) {
+    pub fn scalar_convert_to_int(&mut self, insn: u32, double: bool, unsigned: bool) {
         let rounding = ((insn >> 12) & 1) << 1 | (insn >> 23) & 1;
         self.f.v128_const([0; 16]);
         self.fget((insn >> 5) & 0x1F, double);

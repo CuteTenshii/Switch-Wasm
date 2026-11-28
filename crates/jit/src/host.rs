@@ -4,13 +4,12 @@
 //! a real function address on the host. The embedder compiles the module with
 //! the emulator's memory imported as `e`.`m` and puts `run` in the function table.
 
-use crate::cpu::Cpu;
 use std::sync::OnceLock;
 
 /// A callable block address; zero means none.
 pub type Entry = usize;
 
-/// A block's `run` export: takes the [`Cpu`] address, returns instructions retired.
+/// A block's `run` export: takes the guest state's address, returns instructions retired.
 type Run = unsafe extern "C" fn(state: usize) -> u32;
 
 /// The two operations an embedder supplies so emitted blocks can run.
@@ -41,31 +40,28 @@ pub fn has_jit_host() -> bool {
     HOST.get().is_some()
 }
 
-#[inline]
-pub(super) fn available() -> bool {
-    has_jit_host()
-}
-
 /// Whether blocks are emitted to jump straight into each other.
 #[inline]
-pub(super) fn chains() -> bool {
+pub fn chains() -> bool {
     HOST.get().is_some_and(|host| host.tail_calls)
 }
 
 /// Whether Advanced SIMD is emitted.
 #[inline]
-pub(super) fn simd() -> bool {
+pub fn simd() -> bool {
     HOST.get().is_some_and(|host| host.simd)
 }
 
-pub(super) fn install(code: &[u8]) -> Entry {
+/// Compile `code` through the registered host: zero without one, or when it fails.
+pub fn install(code: &[u8]) -> Entry {
     match HOST.get() {
         Some(host) => (host.install)(code),
         None => 0,
     }
 }
 
-pub(super) fn release(entry: Entry) {
+/// Hand `entry` back to the registered host for reuse.
+pub fn release(entry: Entry) {
     if let Some(host) = HOST.get() {
         (host.release)(entry);
     }
@@ -76,10 +72,11 @@ pub(super) fn release(entry: Entry) {
 /// # Safety
 ///
 /// `entry` must come from [`install`] and not be [`release`]d, and `state` must
-/// be the address of a live [`Cpu`] matching [`super::emit::Layout`].
+/// be the address of live guest state laid out as the [`crate::Layout`] the
+/// block was emitted against.
 #[inline(always)]
-pub(super) unsafe fn enter(entry: Entry, state: *mut Cpu) -> u32 {
+pub unsafe fn enter(entry: Entry, state: usize) -> u32 {
     // `Entry` is this target's function-pointer representation.
     let run = std::mem::transmute::<Entry, Run>(entry);
-    run(state as usize)
+    run(state)
 }

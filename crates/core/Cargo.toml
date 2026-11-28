@@ -6,7 +6,9 @@ description = "Browser-oriented Nintendo Switch emulation core: the ARM64 CPU, k
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+switch-arm = { path = "../arm" }
 switch-formats = { path = "../formats" }
+switch-jit = { path = "../jit" }
 switch-opus = { path = "../opus" }
 switch-shader = { path = "../shader" }
 switch-vp9 = { path = "../vp9" }
