@@ -10,7 +10,6 @@ pub mod channel;
 pub mod compute;
 pub mod engine;
 pub mod exec;
-pub mod h264;
 pub mod macro_engine;
 pub mod multimedia;
 pub mod nvdrv;

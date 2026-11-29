@@ -1232,6 +1232,7 @@ dependencies = [
  "clap",
  "switch-arm",
  "switch-formats",
+ "switch-h264",
  "switch-jit",
  "switch-opus",
  "switch-shader",
@@ -1253,6 +1254,10 @@ dependencies = [
  "web-time",
  "wgpu",
 ]
+
+[[package]]
+name = "switch-h264"
+version = "0.1.0"
 
 [[package]]
 name = "switch-jit"

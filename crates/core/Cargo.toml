@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 switch-arm = { path = "../arm" }
 switch-formats = { path = "../formats" }
+switch-h264 = { path = "../h264" }
 switch-jit = { path = "../jit" }
 switch-opus = { path = "../opus" }
 switch-shader = { path = "../shader" }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/arm", "crates/core", "crates/formats", "crates/gpu", "crates/jit", "crates/opus", "crates/relay", "crates/relay-proto", "crates/shader", "crates/vp9", "crates/wasm"]
+members = ["crates/arm", "crates/core", "crates/formats", "crates/gpu", "crates/h264", "crates/jit", "crates/opus", "crates/relay", "crates/relay-proto", "crates/shader", "crates/vp9", "crates/wasm"]
 
 [profile.release]
 opt-level = 3

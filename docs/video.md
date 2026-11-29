@@ -1,6 +1,6 @@
 # Video decoding
 
-Titles decode video on the console's nvdec engine and hand the frames to VIC. `gpu/multimedia.rs` models both. VP9 (codec 9) goes to the browser's decoder as frames rebuilt from what nvdec is given (`vp9/rebuild.rs`), with `vp9/` as the software decoder where the browser has none or gives up; H.264 (codec 3) goes to the browser's decoder (`gpu/h264.rs`). Both browser decoders are `WebDecoder` in `wasm/src/video.rs`. Other codecs, and H.264 in a native build, only retire their syncpoints.
+Titles decode video on the console's nvdec engine and hand the frames to VIC. `gpu/multimedia.rs` models both. VP9 (codec 9) goes to the browser's decoder as frames rebuilt from what nvdec is given (`vp9/rebuild.rs`), with `vp9/` as the software decoder where the browser has none or gives up; H.264 (codec 3) goes to the browser's decoder (`h264/`). Both browser decoders are `WebDecoder` in `wasm/src/video.rs`. Other codecs, and H.264 in a native build, only retire their syncpoints.
 
 ## The decoder
 

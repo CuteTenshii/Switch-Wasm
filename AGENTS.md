@@ -34,6 +34,8 @@ the TypeScript frontend plus the Rust core compiled to `wasm32-unknown-unknown`.
 - `crates/shader`: Maxwell shader decoding, the scalar interpreter the software
   renderer runs, and WGSL translation. It reaches guest memory only through
   sources the core passes in.
+- `crates/h264`: nvdec H.264 picture setups written back out as the SPS and
+  PPS the browser's decoder needs, and the slices of an access unit.
 - `crates/gpu`: optional `wgpu` renderer behind the core renderer
   interface. The software renderer is its correctness reference.
 - `crates/wasm`: browser bindings over the one global session. Buffers cross the

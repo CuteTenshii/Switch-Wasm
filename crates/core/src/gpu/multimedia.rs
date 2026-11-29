@@ -2,7 +2,6 @@
 //! `/dev/nvhost-nvdec` and `/dev/nvhost-vic`. Engine methods go through THI's
 //! `METHOD0`/`METHOD1`. Work retires as the stream reaches each syncpoint increment.
 
-use crate::gpu::h264;
 use crate::gpu::nvmap::NvMap;
 use crate::gpu::syncpt::Host1x;
 use crate::mem::Memory;
@@ -10,6 +9,7 @@ use crate::trace::{enabled, Level, Trace};
 use crate::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use switch_h264 as h264;
 use switch_vp9 as vp9;
 
 /// host1x's own class, for syncpoint waits and loads.
