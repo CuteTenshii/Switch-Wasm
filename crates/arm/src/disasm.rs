@@ -617,7 +617,7 @@ fn disasm_dp_imm(insn: u32, s: &mut String) -> Result<bool, std::fmt::Error> {
                 0b10 => "eor",
                 _ => "ands",
             };
-            let mask = crate::cpu::decode_bit_mask(sf == 1, n, immr, imms).unwrap_or(0);
+            let mask = crate::bits::decode_bit_mask(sf == 1, n, immr, imms).unwrap_or(0);
             // Rd 31 is SP for and/orr/eor, XZR for ands.
             let d = if opc == 0b11 { zr(rd) } else { sp(rd) };
             Ok(write!(s, "{} {}, {}, #{:#x}", name, d, zr(rn), mask).is_ok())

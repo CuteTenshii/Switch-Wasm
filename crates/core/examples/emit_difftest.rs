@@ -14,8 +14,8 @@ use common::emit::{self, LAYOUT, POOL_AT};
 use common::{Flow, Pace};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use switch_arm::disasm::disassemble;
 use switch_core::cpu::{defers, Refused};
-use switch_core::disasm::disassemble;
 
 /// Encodings listed in the refusal report.
 const ROWS: usize = 20;

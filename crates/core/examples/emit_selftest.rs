@@ -15,8 +15,8 @@ use clap::Parser;
 use common::emit::{self, LAYOUT, POOL_AT};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use switch_arm::disasm::disassemble;
 use switch_core::cpu::{defers, emits, Cpu};
-use switch_core::disasm::disassemble;
 
 /// Slot of the `n`th window page, scattered so page-boundary checks are exercised.
 /// [`WINDOW_PAGES`] is prime, so the stepping reaches every slot.

@@ -3,7 +3,7 @@
 mod common;
 
 use clap::Parser;
-use switch_core::disasm::disassemble;
+use switch_arm::disasm::disassemble;
 use switch_core::mem::Memory;
 use switch_core::nro::load_nro;
 

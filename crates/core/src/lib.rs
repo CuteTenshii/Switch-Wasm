@@ -60,7 +60,6 @@ pub type IdMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDef
 pub mod chunk_cache;
 pub mod control;
 pub mod cpu;
-pub mod disasm;
 pub mod display;
 pub mod dump;
 pub mod elf;

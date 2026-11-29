@@ -6,8 +6,8 @@ mod common;
 use clap::Parser;
 use common::{Flow, Pace};
 use std::collections::HashMap;
+use switch_arm::disasm::disassemble;
 use switch_core::cpu::{emits, writes_exit};
-use switch_core::disasm::disassemble;
 
 const ROWS: usize = 20;
 

@@ -126,7 +126,7 @@ fn main() {
             let insn = cpu.mem.fetch(*pc).unwrap();
             println!(
                 "{pc:#010x} {count:>12} {insn:08x} {}",
-                switch_core::disasm::disassemble(insn)
+                switch_arm::disasm::disassemble(insn)
             );
         }
     }
@@ -162,7 +162,7 @@ fn report_simd(cpu: &switch_core::cpu::Cpu, by_pc: &HashMap<u32, u64>, total: u6
         if !is_simd(insn) {
             continue;
         }
-        let text = switch_core::disasm::disassemble(insn);
+        let text = switch_arm::disasm::disassemble(insn);
         // The disassembler has no vector data processing; key those by encoding, registers masked.
         let mnemonic = match text.split_whitespace().next() {
             Some(".word") | None => format!("{:#010x}", insn & 0xFFE0_FC00),

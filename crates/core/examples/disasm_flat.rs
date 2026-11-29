@@ -3,7 +3,7 @@
 mod common;
 
 use clap::Parser;
-use switch_core::disasm::disassemble;
+use switch_arm::disasm::disassemble;
 
 #[derive(Parser)]
 struct Cli {

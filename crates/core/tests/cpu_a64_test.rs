@@ -557,7 +557,7 @@ fn adrp_adr_with_nonzero_immlo() {
 
 #[test]
 fn disassembler_agrees_with_llvm_on_load_store_size_and_addressing() {
-    use switch_core::disasm::disassemble;
+    use switch_arm::disasm::disassemble;
     // Encodings and expected strings are from `llvm-mc --show-encoding` and `--disassemble`.
     for (insn, want) in [
         // Sizes on the indexed forms.
@@ -594,7 +594,7 @@ fn disassembler_agrees_with_llvm_on_load_store_size_and_addressing() {
 
 #[test]
 fn disassembler_names_rev_ccmp_and_the_barriers() {
-    use switch_core::disasm::disassemble;
+    use switch_arm::disasm::disassemble;
     // The 32-bit form reverses the whole register, so it is REV; REV32 is 64-bit only.
     assert_eq!(disassemble(0x5ac00808), "rev w8, w0");
     assert_eq!(disassemble(0xdac00829), "rev32 x9, x1");
@@ -612,7 +612,7 @@ fn disassembler_names_rev_ccmp_and_the_barriers() {
 
 #[test]
 fn disassembler_produces_readable_output() {
-    use switch_core::disasm::disassemble;
+    use switch_arm::disasm::disassemble;
     // MOVZ X1, #0x1234
     assert_eq!(disassemble(0xD2824681), "movz x1, #0x1234");
     // ADR X0, #0x54

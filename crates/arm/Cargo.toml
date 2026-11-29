@@ -2,7 +2,7 @@
 name = "switch-arm"
 version = "0.1.0"
 edition = "2021"
-description = "ARM encoding helpers shared by the interpreter and the JIT"
+description = "ARM encoding helpers shared by the interpreter and the JIT, and the A64 and A32 disassemblers"
 license = "AGPL-3.0-or-later"
 
 [lints]

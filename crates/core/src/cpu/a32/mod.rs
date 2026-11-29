@@ -5,7 +5,6 @@
 
 mod branch;
 mod dataproc;
-mod disasm;
 pub(in crate::cpu) mod loadstore;
 mod media;
 pub(in crate::cpu) mod neon;
@@ -16,8 +15,7 @@ pub(in crate::cpu) mod vfp;
 use super::Cpu;
 use crate::Result;
 
-pub use disasm::disassemble_a32;
-use vfp::vfp_mnemonic;
+use switch_arm::a32::disasm::disassemble_a32;
 
 /// Which instruction set the current thread is executing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -184,7 +182,7 @@ impl Cpu {
 
     pub(super) fn disassemble_for_mode(&self, insn: u32) -> String {
         match self.mode {
-            ExecMode::A64 => crate::disasm::disassemble(insn),
+            ExecMode::A64 => switch_arm::disasm::disassemble(insn),
             ExecMode::A32 => disassemble_a32(insn),
         }
     }

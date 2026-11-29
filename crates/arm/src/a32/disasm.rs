@@ -139,7 +139,7 @@ pub fn disassemble_a32(insn: u32) -> String {
             }
             let coproc = (insn >> 8) & 0xF;
             if coproc == 10 || coproc == 11 {
-                return super::vfp_mnemonic(insn, cond);
+                return vfp_mnemonic(insn, cond);
             }
             let dir = if (insn >> 20) & 1 != 0 { "mrc" } else { "mcr" };
             format!(
@@ -197,4 +197,67 @@ pub fn disassemble_a32(insn: u32) -> String {
             }
         }
     }
+}
+
+/// Name a VFP encoding for a trace.
+fn vfp_mnemonic(insn: u32, cond: &str) -> String {
+    let width = if (insn >> 8) & 0xF == 10 {
+        "f32"
+    } else {
+        "f64"
+    };
+    if (insn >> 25) & 0x7 == 0b110 {
+        let load = (insn >> 20) & 1 != 0;
+        let base = (insn >> 16) & 0xF;
+        let count = insn & 0xFF;
+        let pre = (insn >> 24) & 1 != 0;
+        let writeback = (insn >> 21) & 1 != 0;
+        return match (pre, writeback, base) {
+            _ if (insn >> 21) & 0xF == 0b0010 => format!("vmov{cond} (core pair)"),
+            (true, false, _) => format!(
+                "v{}r{cond}.{width} d{}, [r{base}]",
+                if load { "ld" } else { "st" },
+                (insn >> 12) & 0xF
+            ),
+            (true, true, 13) if !load => format!("vpush{cond} ({count} words)"),
+            (false, true, 13) if load => format!("vpop{cond} ({count} words)"),
+            _ => format!(
+                "v{}m{cond} r{base}, ({count} words)",
+                if load { "ld" } else { "st" }
+            ),
+        };
+    }
+    if insn & 0x10 != 0 {
+        if (insn >> 21) & 0b111 == 0b111 {
+            return format!(
+                "vm{}s{cond} fpscr",
+                if (insn >> 20) & 1 != 0 { "r" } else { "" }
+            );
+        }
+        return format!("vmov{cond} (core)");
+    }
+    let name = match ((insn >> 23) & 1, (insn >> 20) & 0b11, (insn >> 6) & 1) {
+        (0, 0b00, 0) => "vmla",
+        (0, 0b00, 1) => "vmls",
+        (0, 0b01, 0) => "vnmls",
+        (0, 0b01, 1) => "vnmla",
+        (0, 0b10, 0) => "vmul",
+        (0, 0b10, 1) => "vnmul",
+        (0, 0b11, 0) => "vadd",
+        (0, 0b11, 1) => "vsub",
+        (1, 0b00, _) => "vdiv",
+        (1, 0b01 | 0b10, _) => "vfma",
+        _ => match ((insn >> 16) & 0xF, (insn >> 6) & 0b11) {
+            (_, 0b00 | 0b10) => "vmov (imm)",
+            (0b0000, 0b01) => "vmov",
+            (0b0000, _) => "vabs",
+            (0b0001, 0b01) => "vneg",
+            (0b0001, _) => "vsqrt",
+            (0b0100 | 0b0101, _) => "vcmp",
+            (0b0111, _) => "vcvt",
+            (0b1000 | 0b1100 | 0b1101, _) => "vcvt",
+            _ => "vfp",
+        },
+    };
+    format!("{name}{cond}.{width}")
 }

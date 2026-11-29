@@ -53,7 +53,6 @@ pub use jit::{
 pub(crate) use crate::services::acc::{default_uid, DEFAULT_NICKNAME};
 pub use crate::services::acc::{random_uid, UserAccount, UsersRefused, MAX_USERS, NICKNAME_LEN};
 pub use crate::services::am::{ErrorDialog, KeyboardRequest};
-pub(crate) use bits::decode_bit_mask;
 use bits::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

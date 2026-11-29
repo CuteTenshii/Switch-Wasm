@@ -24,7 +24,7 @@ the TypeScript frontend plus the Rust core compiled to `wasm32-unknown-unknown`.
   and software GPU.
 - `crates/arm`: ARM encoding helpers the interpreter and the JIT share: bit
   manipulation, the load/store and system-op classes, register slots and the
-  A32 immediates. No emulator state.
+  A32 immediates, plus the A64 and A32 disassemblers. No emulator state.
 - `crates/jit`: A64 and A32 block translation and the wasm emitter. It reaches
   a `Cpu` only through the `Layout` the core builds (`Cpu::LAYOUT`) and reads
   code through `CodeSource`.
