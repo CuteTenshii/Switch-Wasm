@@ -552,11 +552,13 @@ impl Gpu {
             wgpu::TextureViewDimension::CubeArray => layers.is_multiple_of(6),
             _ => true,
         };
-        if !cube_layers_fit {
-            return Err(format!(
+        // Only a texture made from its texels can be given the faces it lacks; see
+        // `upload_texture`.
+        let misfit = || {
+            format!(
                 "binds a {layers}-layer texture where the program declared a {view_dimension:?}"
-            ));
-        }
+            )
+        };
         // Nothing the device holds is as tall as an image that needs folding.
         // `prepare` settled that the held surface's corner is sampled in place.
         let cropped = match declared_texture.crop {
@@ -597,6 +599,9 @@ impl Gpu {
             _ => upload,
         };
         let mut reason = None;
+        if !cube_layers_fit && (direct.is_some() || !held.is_empty() || compare) {
+            return Err(misfit());
+        }
         let texture = if let Some(surface) = direct {
             surface
         } else if !held.is_empty() {
@@ -1716,6 +1721,40 @@ impl Gpu {
             Some(tiles) => (tiles.as_slice(), fold.map_or(upload.rows, |f| f.tile_rows)),
             None => (bytes, upload.rows),
         };
+        // A cube view takes six layers a cube. An image with others answers each face from the
+        // layer the rasterizer clamps it to: the face's own, or the image's last.
+        let have = upload.layers.max(1);
+        let cube_layers = match view {
+            wgpu::TextureViewDimension::Cube => Some(6),
+            wgpu::TextureViewDimension::CubeArray => Some(have.next_multiple_of(6)),
+            _ => None,
+        }
+        .filter(|&want| want != have);
+        let faces;
+        let bytes = match cube_layers {
+            None => bytes,
+            Some(_) if fold.is_some() || packed => {
+                return Err(format!(
+                    "a {have}-layer image sampled as a {view:?}, folded or packed"
+                ));
+            }
+            Some(want) => {
+                let layer = row_bytes as usize * rows as usize;
+                if bytes.len() < layer * have as usize {
+                    return Err(format!(
+                        "a {have}-layer image with too few texels for a {view:?}"
+                    ));
+                }
+                faces = (0..want)
+                    .flat_map(|face| {
+                        let at = face.min(have - 1) as usize * layer;
+                        &bytes[at..at + layer]
+                    })
+                    .copied()
+                    .collect::<Vec<u8>>();
+                faces.as_slice()
+            }
+        };
         let size = match fold {
             Some(fold) => wgpu::Extent3d {
                 width: upload.width.max(1),
@@ -1725,7 +1764,7 @@ impl Gpu {
             None => wgpu::Extent3d {
                 width: upload.width.max(1),
                 height: upload.height.max(1),
-                depth_or_array_layers: upload.layers.max(1),
+                depth_or_array_layers: cube_layers.unwrap_or(have),
             },
         };
         // A 3D image must be created as one so sampling filters between slices.

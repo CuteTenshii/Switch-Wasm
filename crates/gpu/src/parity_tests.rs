@@ -2144,6 +2144,40 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
     }
 }
 
+/// A one-layer image sampled as a cube, or as the second cube of an array, reads its one layer
+/// for every face, as the rasterizer clamps a face to the image: Pokémon Legends: Z-A binds one
+/// after naming the player.
+#[test]
+fn a_one_layer_image_sampled_as_a_cube_reads_its_layer_on_every_face() {
+    // Directions over the +z face's edges onto -x and +x, so three faces are read.
+    const SEAM: [[f32; 4]; 3] = [
+        [-0.95, -0.43, 1.0, 1.0],
+        [0.95, -0.43, 1.0, 1.0],
+        [-0.95, 0.43, 1.0, 1.0],
+    ];
+    type Shader = fn() -> Vec<u8>;
+    let shaders: [(&str, Shader); 2] = [
+        ("cube", || testing::gather_cube_fragment_shader(2)),
+        ("cube array", || {
+            testing::gather_cube_array_fragment_shader(2, 1)
+        }),
+    ];
+    for (name, shader) in shaders {
+        let set_up = |h: &mut Harness| {
+            h.bindless_texture();
+            colour_triangle(h, SEAM);
+        };
+        let mut h = Harness::with_fragment_shader(shader());
+        set_up(&mut h);
+        h.draw_with(&mut Software).expect("the draw");
+        let distinct: std::collections::BTreeSet<u32> =
+            h.target().into_iter().filter(|&c| c != 0).collect();
+        assert!(distinct.len() >= 4, "{name}: only {distinct:x?} was drawn");
+
+        agrees_shading(|| Harness::with_fragment_shader(shader()), |_| {}, set_up);
+    }
+}
+
 /// A `tex.aoffi` with an immediate offset samples the same texel on both renderers.
 #[test]
 fn a_constant_texel_offset_samples_what_the_rasterizer_samples() {
