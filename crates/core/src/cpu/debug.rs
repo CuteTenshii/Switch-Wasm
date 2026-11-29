@@ -1,6 +1,7 @@
 //! Host-side diagnostics, tracing and backtraces.
 
 use super::*;
+use switch_arm::regs::{REG_FILE, SP_SLOT};
 
 impl Cpu {
     /// Index of the running thread, for host-side sampling profilers.

@@ -1,10 +1,10 @@
 //! NEON/AdvSIMD instruction decode and execution.
 
-use super::bits::*;
 use super::crypto::poly_mul;
 use super::fp;
 use super::Cpu;
 use crate::{Error, Result};
+use switch_arm::bits::*;
 
 mod lanes;
 mod misc;

@@ -1249,6 +1249,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "pollster",
+ "switch-arm",
  "switch-core",
  "switch-formats",
  "switch-shader",

@@ -1,6 +1,8 @@
 //! Guest thread creation, priorities and affinity.
 
+use crate::cpu::regs::VRegs;
 use crate::cpu::*;
+use switch_arm::regs::{REG_FILE, SP_SLOT};
 
 /// A guest thread's state. Threads only switch at blocking syscalls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

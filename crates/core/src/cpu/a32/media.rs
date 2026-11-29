@@ -1,9 +1,9 @@
 //! The ARMv6 media instructions: extends, reverses, bitfield moves, saturations,
 //! parallel arithmetic and the media-space multiplies.
 
-use super::shift::{decode_imm_shift, shift_c};
 use crate::cpu::Cpu;
 use crate::{Error, Result};
+use switch_arm::a32::shift::{decode_imm_shift, shift_c};
 
 impl Cpu {
     pub(super) fn a32_media(&mut self, insn: u32) -> Result<()> {

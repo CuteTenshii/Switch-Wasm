@@ -78,9 +78,9 @@ impl Cpu {
     }
 
     /// The register file by slot, including the three register 31 resolves to.
-    pub fn reg_slots(&self) -> [u64; crate::cpu::REG_SLOTS] {
-        let mut out = [0u64; crate::cpu::REG_SLOTS];
-        out.copy_from_slice(&self.regs[..crate::cpu::REG_SLOTS]);
+    pub fn reg_slots(&self) -> [u64; switch_arm::regs::REG_SLOTS] {
+        let mut out = [0u64; switch_arm::regs::REG_SLOTS];
+        out.copy_from_slice(&self.regs[..switch_arm::regs::REG_SLOTS]);
         out
     }
 }

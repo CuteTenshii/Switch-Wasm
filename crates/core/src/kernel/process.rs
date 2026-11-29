@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use crate::cpu::regs::VRegs;
 use crate::cpu::*;
 use crate::mem::AddressSpace;
 use crate::npdm::AddressSpaceType;
 use crate::services::*;
 use crate::trace::Level;
 use crate::IdMap;
+use switch_arm::regs::{REG_FILE, SP_SLOT};
 
 /// How a process ended.
 #[derive(Debug)]

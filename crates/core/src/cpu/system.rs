@@ -2,11 +2,11 @@
 //!
 //! [`SysOp::of`] classifies an encoding; the `Cpu` methods below execute it.
 
-use super::bits::{FPCR_MASK, FPSR_MASK};
 use super::power::CLOCK_RATES_HZ;
 use super::Cpu;
 use crate::{Error, Result};
-pub(super) use switch_arm::system::{SysOp, SysReg, TICK_HZ};
+use switch_arm::bits::{FPCR_MASK, FPSR_MASK};
+use switch_arm::system::{SysOp, SysReg, TICK_HZ};
 
 impl Cpu {
     pub(super) fn system(&mut self, insn: u32, next_pc: u32) -> Result<()> {

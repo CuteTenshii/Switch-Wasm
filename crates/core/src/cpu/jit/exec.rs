@@ -8,12 +8,13 @@ use super::emit::{
 };
 use super::host;
 use super::ir::{Block, Code, Exit, Op, PackedImm, Term};
-use crate::cpu::bits::*;
-use crate::cpu::loadstore::{Acc, PairKind, Wb};
-use crate::cpu::system::{SysOp, SysReg};
-use crate::cpu::{mask, Cpu, ExecMode, Result, RunReport, SELF_RETURN_TRAMPOLINE, TIME_SLICE};
+use crate::cpu::{Cpu, ExecMode, Result, RunReport, SELF_RETURN_TRAMPOLINE, TIME_SLICE};
 use std::rc::Rc;
 use std::sync::atomic::{fence, Ordering::SeqCst};
+use switch_arm::bits::*;
+use switch_arm::loadstore::{Acc, PairKind, Wb};
+use switch_arm::regs::mask;
+use switch_arm::system::{SysOp, SysReg};
 use switch_jit::decode::translate;
 
 /// Entries before a block is emitted as wasm. A region costs the core's thread milliseconds of

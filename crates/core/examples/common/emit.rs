@@ -2,7 +2,8 @@
 //! `tools/emit_difftest.mjs` reads it back from the manifest header.
 
 use std::fmt::Write as _;
-use switch_core::cpu::{Cpu, Layout, DISCARD_SLOT};
+use switch_arm::regs::DISCARD_SLOT;
+use switch_core::cpu::{Cpu, Layout};
 
 pub const REGS_AT: u32 = 0;
 pub const NZCV_AT: u32 = 0x1000;

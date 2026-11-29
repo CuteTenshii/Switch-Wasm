@@ -391,7 +391,7 @@ mod tests {
     /// Frames are only reported while their return address follows a call.
     #[test]
     fn a_backtrace_reports_only_frames_that_return_after_a_call() {
-        use crate::cpu::SP_SLOT;
+        use switch_arm::regs::SP_SLOT;
         const BL: u32 = 0x9400_0000;
         const BLR_X8: u32 = 0xD63F_0100;
         const NOP: u32 = 0xD503_201F;

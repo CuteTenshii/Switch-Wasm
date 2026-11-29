@@ -2,10 +2,10 @@
 //! interworking. Instructions with an A32 twin of the same shape are rewritten as
 //! it and run by the A32 decoder; the rest call the helpers the A32 decoder uses.
 
-use super::loadstore::Access;
-use super::shift::{decode_imm_shift, shift_by_register, shift_c};
 use crate::cpu::Cpu;
 use crate::{Error, Result};
+use switch_arm::a32::loadstore::Access;
+use switch_arm::a32::shift::{decode_imm_shift, shift_by_register, shift_c};
 
 /// The A32 condition field of an instruction that always runs.
 const AL: u32 = 0xE000_0000;

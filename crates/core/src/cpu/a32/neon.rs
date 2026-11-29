@@ -4,7 +4,7 @@
 
 use crate::cpu::Cpu;
 use crate::{Error, Result};
-pub(in crate::cpu) use switch_arm::a32::neon::modified_immediate;
+use switch_arm::a32::neon::modified_immediate;
 
 type Lane = u64;
 
@@ -345,9 +345,9 @@ impl Cpu {
                 }
                 self.neon_f32(a, b, quad, |x, y| {
                     if minimum {
-                        crate::cpu::bits::min_f32(x, y)
+                        switch_arm::bits::min_f32(x, y)
                     } else {
-                        crate::cpu::bits::max_f32(x, y)
+                        switch_arm::bits::max_f32(x, y)
                     }
                 })
             }
@@ -432,9 +432,9 @@ impl Cpu {
         let half = count as usize / 2;
         let pick = |p: f32, q: f32| {
             if minimum {
-                crate::cpu::bits::min_f32(p, q)
+                switch_arm::bits::min_f32(p, q)
             } else {
-                crate::cpu::bits::max_f32(p, q)
+                switch_arm::bits::max_f32(p, q)
             }
         };
         for i in 0..half {

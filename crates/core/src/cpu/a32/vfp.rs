@@ -5,7 +5,7 @@
 
 use crate::cpu::Cpu;
 use crate::{Error, Result};
-pub(in crate::cpu) use switch_arm::a32::vfp::{expand_imm_f32, expand_imm_f64};
+use switch_arm::a32::vfp::{expand_imm_f32, expand_imm_f64};
 
 impl Cpu {
     #[inline]
@@ -610,9 +610,9 @@ impl Cpu {
                 let (a, b) = self.vfp_pair(double, rn, rm);
                 let minimum = (insn >> 6) & 1 != 0;
                 let result = if minimum {
-                    crate::cpu::bits::min_f64(a, b)
+                    switch_arm::bits::min_f64(a, b)
                 } else {
-                    crate::cpu::bits::max_f64(a, b)
+                    switch_arm::bits::max_f64(a, b)
                 };
                 self.vfp_store(double, rd, result);
             }

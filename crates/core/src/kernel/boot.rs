@@ -3,6 +3,7 @@
 use crate::cpu::*;
 use crate::trace::Level;
 use crate::{Error, Result};
+use switch_arm::regs::SP_SLOT;
 
 impl Cpu {
     /// Map a runtime environment and point SP at a stack, as the loader does before

@@ -1,9 +1,10 @@
 //! Data processing: the immediate and register forms of the integer ALU,
 //! bitfield, shift, multiply/divide, conditional-select and compare groups.
 
-use super::bits::*;
-use super::{mask, x_slot, zr_write_slot, Cpu};
+use super::Cpu;
 use crate::{Error, Result};
+use switch_arm::bits::*;
+use switch_arm::regs::{mask, x_slot, zr_write_slot};
 
 impl Cpu {
     pub(super) fn try_data_proc_imm(&mut self, insn: u32, _next_pc: &mut u32) -> Result<bool> {

@@ -1,10 +1,7 @@
 //! Register file layout, register access and condition flags.
 
 use super::*;
-pub use switch_arm::regs::DISCARD_SLOT;
-pub(crate) use switch_arm::regs::{
-    mask, x_slot, zr_write_slot, CONDITION_MASKS, REG_FILE, REG_SLOTS, SP_SLOT,
-};
+use switch_arm::regs::{mask, x_slot, zr_write_slot, CONDITION_MASKS, REG_SLOTS, SP_SLOT};
 
 /// SIMD register file; indices come from 5-bit fields, so accesses are in range.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

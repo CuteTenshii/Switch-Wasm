@@ -1,8 +1,8 @@
 //! A32 data processing, multiplies, and the miscellaneous branch/status group.
 
-use super::shift::{decode_imm_shift, expand_imm_c, shift_by_register, shift_c};
 use crate::cpu::Cpu;
 use crate::{Error, Result};
+use switch_arm::a32::shift::{decode_imm_shift, expand_imm_c, shift_by_register, shift_c};
 
 impl Cpu {
     pub(super) fn a32_data_processing(&mut self, insn: u32) -> Result<()> {

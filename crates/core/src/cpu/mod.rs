@@ -11,14 +11,13 @@ use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 mod a32;
 mod alu;
-use switch_arm::bits;
 mod crypto;
 mod debug;
 mod exec;
 mod fp;
 mod jit;
 mod loadstore;
-mod regs;
+pub(crate) mod regs;
 mod simd;
 mod system;
 
@@ -37,7 +36,6 @@ pub use crate::kernel::thread::{ThreadContext, ThreadState};
 pub use crate::services::audio::*;
 pub use crate::services::fonts::*;
 pub use crate::services::input::*;
-pub use regs::*;
 
 pub use crate::kernel::ipc::POINTER_BUFFER_SIZE;
 pub use crate::kernel::ipc::{GapKind, ServiceGap};
@@ -53,7 +51,9 @@ pub use jit::{
 pub(crate) use crate::services::acc::{default_uid, DEFAULT_NICKNAME};
 pub use crate::services::acc::{random_uid, UserAccount, UsersRefused, MAX_USERS, NICKNAME_LEN};
 pub use crate::services::am::{ErrorDialog, KeyboardRequest};
-use bits::*;
+use regs::VRegs;
+use switch_arm::bits::*;
+use switch_arm::regs::REG_FILE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunReport {

@@ -1,13 +1,13 @@
 //! Running a block: its ops through the interpreter's helpers, then its terminator.
 
 use super::{Block, Kind, Offset, Op, Operand, Term, TermKind, ALWAYS};
-use crate::cpu::a32::shift::{shift_by_register, shift_c};
 use crate::cpu::jit::emit::{emit_a32, COUNT_MASK, LEFT};
 use crate::cpu::jit::exec::{HOT, MAX_MISSES};
 use crate::cpu::jit::host;
 use crate::cpu::jit::ir::Code;
 use crate::cpu::{Cpu, ExecMode, Result, RunReport};
 use std::rc::Rc;
+use switch_arm::a32::shift::{shift_by_register, shift_c};
 use switch_jit::a32::translate;
 
 /// What a visit to an emitted block did.

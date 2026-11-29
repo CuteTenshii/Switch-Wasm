@@ -8,7 +8,6 @@ mod dataproc;
 pub(in crate::cpu) mod loadstore;
 mod media;
 pub(in crate::cpu) mod neon;
-pub(in crate::cpu) use switch_arm::a32::shift;
 mod thumb;
 pub(in crate::cpu) mod vfp;
 
@@ -145,7 +144,7 @@ impl Cpu {
         }
         match mode {
             ExecMode::A32 => {
-                self.regs[13] = self.regs[super::SP_SLOT];
+                self.regs[13] = self.regs[switch_arm::regs::SP_SLOT];
                 self.regs[14] = self.regs[30];
                 // The trampolines `bootstrap` wrote are A64; re-assemble them as A32.
                 let _ = self
@@ -165,7 +164,7 @@ impl Cpu {
             ExecMode::A64 => {
                 self.thumb = false;
                 self.it_state = 0;
-                self.regs[super::SP_SLOT] = self.regs[13];
+                self.regs[switch_arm::regs::SP_SLOT] = self.regs[13];
                 self.regs[30] = self.regs[14];
             }
         }

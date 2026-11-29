@@ -1,9 +1,9 @@
 //! Scalar floating point: FMOV/arithmetic/compare/convert on the S and D
 //! views of the vector registers, using the host's IEEE-754 semantics.
 
-use super::bits::*;
 use super::Cpu;
-pub(super) use switch_arm::fp::{fp_form, FpForm};
+use switch_arm::bits::*;
+use switch_arm::fp::{fp_form, FpForm};
 
 use crate::Result;
 
@@ -720,7 +720,7 @@ pub(super) fn rsqrt_estimate_bits(bits: u64, esize: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{recip_estimate_bits, rsqrt_estimate_bits};
-    use crate::cpu::bits::{fp_max, fp_maxnum, fp_min, fp_minnum};
+    use switch_arm::bits::{fp_max, fp_maxnum, fp_min, fp_minnum};
 
     #[test]
     fn only_the_number_forms_of_min_and_max_let_a_number_beat_a_nan() {

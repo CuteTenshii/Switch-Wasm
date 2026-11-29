@@ -2,11 +2,12 @@
 //! including the structure forms. The access types here are shared
 //! with the JIT.
 
-use super::bits::*;
-use super::{x_slot, zr_write_slot, Cpu};
+use super::Cpu;
 use crate::{Error, Result};
 use std::sync::atomic::{fence, Ordering::SeqCst};
-pub(super) use switch_arm::loadstore::{pair_slot, rt_slot, Acc, Ext, PairKind, Wb};
+use switch_arm::bits::*;
+use switch_arm::loadstore::{pair_slot, rt_slot, Acc, Ext, PairKind, Wb};
+use switch_arm::regs::{x_slot, zr_write_slot};
 
 impl Cpu {
     /// SIMD&FP loads and stores (V=1).

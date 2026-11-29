@@ -1,10 +1,10 @@
 //! A32 memory access: single, extra (halfword/doubleword), block, and exclusive transfers.
 
-use super::shift::{decode_imm_shift, shift_c};
 use crate::cpu::Cpu;
 use crate::{Error, Result};
 use std::sync::atomic::{fence, Ordering::SeqCst};
-pub(in crate::cpu) use switch_arm::a32::loadstore::Access;
+use switch_arm::a32::loadstore::Access;
+use switch_arm::a32::shift::{decode_imm_shift, shift_c};
 
 impl Cpu {
     /// Returns the address to access and the base register's new value; post-indexed forms always write back.
