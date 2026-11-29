@@ -3,7 +3,7 @@
 mod cpu;
 
 use cpu::*;
-use switch_core::cpu::{AudioRendererActivity, AudioVoiceActivity};
+use switch_core::cpu::{AudioRendererActivity, AudioVoiceActivity, Cpu};
 
 #[test]
 fn audout_plays_the_buffers_the_guest_hands_it() {

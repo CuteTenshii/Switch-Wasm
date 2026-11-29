@@ -2,7 +2,8 @@
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::{session, FB_HEIGHT, FB_WIDTH};
+use crate::session;
+use switch_core::{FB_HEIGHT, FB_WIDTH};
 
 /// Framebuffer size as `[width, height]`: the presented resolution, or the demo
 /// framebuffer's before the first present.

@@ -9,7 +9,6 @@ use crate::trace::{enabled, Level, Trace};
 use crate::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use switch_vp9 as vp9;
 
 /// host1x's own class, for syncpoint waits and loads.
 const CLASS_HOST1X: u32 = 0x01;
@@ -115,7 +114,7 @@ pub struct MmChannel {
     methods: Vec<u32>,
     pub submits: u64,
     pub executes: u64,
-    vp9: vp9::nvdec::Channel,
+    vp9: switch_vp9::nvdec::Channel,
     vp9_route: Vp9Route,
     vp9_host: Option<Vp9Host>,
 }
@@ -137,20 +136,20 @@ enum Vp9Route {
 #[derive(Debug)]
 struct Vp9Host {
     decoder: Box<dyn HostDecoder>,
-    rebuilder: vp9::rebuild::Rebuilder,
+    rebuilder: switch_vp9::rebuild::Rebuilder,
     /// Surfaces given to the decoder and not handed back yet.
     in_flight: HashSet<u64>,
 }
 
 /// Decoded frames by the CPU address of their luma plane: what nvdec "writes" and VIC reads. A
 /// device address can name another buffer on the next submit once the window is remapped.
-type Surfaces = HashMap<u64, Arc<vp9::Frame>>;
+type Surfaces = HashMap<u64, Arc<switch_vp9::Frame>>;
 
 /// A host's video decoder for one codec. Pictures go in by the surface nvdec writes and come
 /// back in any order, `None` for one it could not decode.
 pub trait HostDecoder: std::fmt::Debug {
     fn decode(&mut self, surface: u64, chunk: &[u8], key: bool);
-    fn take(&mut self) -> Vec<(u64, Option<vp9::Frame>)>;
+    fn take(&mut self) -> Vec<(u64, Option<switch_vp9::Frame>)>;
 }
 
 /// Makes a host decoder for one VP9 stream, `None` where the host cannot decode VP9.
@@ -679,7 +678,7 @@ impl MmChannel {
         let slots = [0, 1, 2, 3].map(|i| self.address(NVDEC_SET_PICTURE_LUMA_OFFSET + i, device));
 
         self.land_vp9(frames);
-        let picture = vp9::nvdec::PicSetup::parse(&setup);
+        let picture = switch_vp9::nvdec::PicSetup::parse(&setup);
         let key = picture.is_key_frame();
         if key {
             self.choose_vp9_route(frames, slots);
@@ -765,7 +764,7 @@ impl MmChannel {
     /// Rebuilds the frame for the host's decoder and hands it over; false if it cannot go there.
     fn send_vp9(
         &mut self,
-        mut picture: vp9::nvdec::PicSetup,
+        mut picture: switch_vp9::nvdec::PicSetup,
         bitstream: &[u8],
         probs: &[u8],
         slots: [u64; 4],
@@ -774,8 +773,8 @@ impl MmChannel {
         let Some(host) = &mut self.vp9_host else {
             return false;
         };
-        vp9::nvdec::read_segmentation_probs(&mut picture.seg, probs);
-        let fc = vp9::nvdec::parse_prob_table(probs);
+        switch_vp9::nvdec::read_segmentation_probs(&mut picture.seg, probs);
+        let fc = switch_vp9::nvdec::parse_prob_table(probs);
         let tiles = &bitstream[..(picture.bitstream_size as usize).min(bitstream.len())];
         frames.surfaces.remove(&slots[3]);
         match host.rebuilder.frame(&picture, &fc, tiles, slots) {
@@ -976,13 +975,13 @@ const VIC_PITCH_ALIGNMENT: usize = 64;
 
 /// The frame as two NV12 planes of `width`x`height`, bilinearly scaled when it is another size.
 fn nv12(
-    frame: &vp9::Frame,
+    frame: &switch_vp9::Frame,
     width: usize,
     height: usize,
     luma_pitch: usize,
     chroma_pitch: usize,
 ) -> (Vec<u8>, Vec<u8>) {
-    let sample = |plane: &vp9::Plane, x: f32, y: f32| -> u8 {
+    let sample = |plane: &switch_vp9::Plane, x: f32, y: f32| -> u8 {
         let x = x.clamp(0.0, (plane.width - 1) as f32);
         let y = y.clamp(0.0, (plane.height - 1) as f32);
         let (x0, y0) = (x as usize, y as usize);
@@ -996,7 +995,7 @@ fn nv12(
         let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
         (top * (1.0 - fy) + bottom * fy + 0.5) as u8
     };
-    let scaled = |plane: &vp9::Plane, x: usize, y: usize, w: usize, h: usize| -> u8 {
+    let scaled = |plane: &switch_vp9::Plane, x: usize, y: usize, w: usize, h: usize| -> u8 {
         if plane.width == w && plane.height == h {
             return plane.data[y * plane.stride + x];
         }
@@ -1085,7 +1084,7 @@ mod tests {
 
     #[test]
     fn nv12_packs_two_planes_with_the_requested_pitches() {
-        let mut frame = vp9::Frame::new(4, 2);
+        let mut frame = switch_vp9::Frame::new(4, 2);
         frame.planes[0].data[..4].copy_from_slice(&[10, 20, 30, 40]);
         frame.planes[0].data[frame.planes[0].stride..][..4].copy_from_slice(&[50, 60, 70, 80]);
         frame.planes[1].data[..2].copy_from_slice(&[1, 2]);
@@ -1098,7 +1097,7 @@ mod tests {
 
     #[test]
     fn nv12_scales_to_the_output_size() {
-        let mut frame = vp9::Frame::new(2, 2);
+        let mut frame = switch_vp9::Frame::new(2, 2);
         for y in 0..2 {
             frame.planes[0].data[y * frame.planes[0].stride..][..2].copy_from_slice(&[0, 100]);
         }
@@ -1218,7 +1217,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct Deferred {
         given: Shared<(u64, Vec<u8>, bool)>,
-        ready: Shared<(u64, Option<vp9::Frame>)>,
+        ready: Shared<(u64, Option<switch_vp9::Frame>)>,
     }
 
     impl HostDecoder for Deferred {
@@ -1228,7 +1227,7 @@ mod tests {
                 .push((surface, access_unit.to_vec(), key));
         }
 
-        fn take(&mut self) -> Vec<(u64, Option<vp9::Frame>)> {
+        fn take(&mut self) -> Vec<(u64, Option<switch_vp9::Frame>)> {
             std::mem::take(&mut self.ready.borrow_mut())
         }
     }
@@ -1365,7 +1364,7 @@ mod tests {
             submit_stream(&mut video, vic, &compose, memory, &mut host1x).0,
             Submitted::Waiting
         );
-        let mut frame = vp9::Frame::new(16, 32);
+        let mut frame = switch_vp9::Frame::new(16, 32);
         frame.planes[0].data[0] = 0x5a;
         ready.borrow_mut().push((u64::from(SURFACE), Some(frame)));
         let (submitted, fence) = submit_stream(&mut video, vic, &compose, memory, &mut host1x);
@@ -1410,7 +1409,7 @@ mod tests {
         // A 64x64 frame at quantizer 60 with 32x32 transforms; any tile data decodes in software.
         let tiles = [0u8; 64];
         mem.write_bytes(u64::from(BITSTREAM), &tiles).unwrap();
-        mem.write_bytes(u64::from(PROBS), &vp9::nvdec::default_prob_table())
+        mem.write_bytes(u64::from(PROBS), &switch_vp9::nvdec::default_prob_table())
             .unwrap();
         let decode = |video: &mut Video, host1x: &mut Host1x, flags: u32, refs: u32, target| {
             for (at, value) in [
@@ -1479,7 +1478,7 @@ mod tests {
             submit_stream(&mut video, vic, &compose, memory, &mut host1x).0,
             Submitted::Waiting
         );
-        let mut frame = vp9::Frame::new(64, 64);
+        let mut frame = switch_vp9::Frame::new(64, 64);
         frame.planes[0].data[0] = 0x5a;
         ready.borrow_mut().push((memory_of(0), Some(frame)));
         assert_eq!(
@@ -1540,7 +1539,7 @@ mod tests {
 
         // A 64x64 key frame the software decoder takes, into the buffer above 4 GiB.
         mem.write_bytes(u64::from(BITSTREAM), &[0; 64]).unwrap();
-        mem.write_bytes(u64::from(PROBS), &vp9::nvdec::default_prob_table())
+        mem.write_bytes(u64::from(PROBS), &switch_vp9::nvdec::default_prob_table())
             .unwrap();
         for (at, value) in [
             (0x30, 64),

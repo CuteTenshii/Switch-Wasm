@@ -1,11 +1,10 @@
 use super::*;
 use crate::gpu::engine::threed::DrawCall;
 use crate::gpu::syncpt::Host1x;
-use crate::gpu::testing::{
-    derivative_fragment_shader, solid_fragment_shader, write_vertex, Harness,
-};
+use crate::gpu::testing::{derivative_fragment_shader, write_vertex, Harness};
 use crate::gpu::vmm::{AddressSpace, SMALL_PAGE_SIZE};
 use crate::mem::Memory;
+use switch_shader::testing::solid_fragment_shader;
 
 mod attrib;
 mod draw;

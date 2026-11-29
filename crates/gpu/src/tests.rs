@@ -2948,7 +2948,8 @@ fn device_time_counts_passes_or_draws() {
 #[test]
 fn a_draw_folds_the_arrays_beside_one_a_compute_launch_wrote() {
     use switch_core::gpu::renderer::Renderer;
-    use switch_core::gpu::testing::{block, copy_program, write_launch, Harness};
+    use switch_core::gpu::testing::{copy_program, write_launch, Harness};
+    use switch_shader::testing::block;
 
     let Some((_serial, mut gpu)) = device() else {
         return;

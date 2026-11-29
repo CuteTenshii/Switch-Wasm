@@ -3,6 +3,7 @@
 mod cpu;
 
 use cpu::*;
+use switch_core::cpu::Cpu;
 use switch_core::npdm::AddressSpaceType;
 
 #[test]

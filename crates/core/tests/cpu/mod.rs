@@ -3,7 +3,7 @@
 //! Each test crate uses only part of this module, hence `dead_code`.
 #![allow(dead_code)]
 
-pub use switch_core::cpu::Cpu;
+use switch_core::cpu::Cpu;
 
 pub fn cpu_at(pc: u32) -> Cpu {
     let mut cpu = Cpu::new();

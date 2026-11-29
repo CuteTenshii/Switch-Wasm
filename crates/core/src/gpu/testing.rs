@@ -8,11 +8,7 @@ use crate::gpu::syncpt::Host1x;
 use crate::gpu::vmm::{AddressSpace, SMALL_PAGE_SIZE};
 use crate::mem::Memory;
 
-pub use switch_shader::testing::{
-    block, gather_compare_fragment_shader, gather_cube_compare_fragment_shader,
-    gather_cube_fragment_shader, gather_fragment_shader, gather_offset_fragment_shader,
-    gather_ptp_fragment_shader, solid_fragment_shader, word,
-};
+use switch_shader::testing::{block, solid_fragment_shader};
 
 /// `gl_Position = aPosition; vColor = aColor;`
 pub fn passthrough_vertex_shader() -> Vec<u8> {

@@ -3,6 +3,7 @@
 mod cpu;
 
 use cpu::*;
+use switch_core::cpu::Cpu;
 
 #[test]
 fn movz_movn_movk_build_64bit() {

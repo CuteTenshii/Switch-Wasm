@@ -3,6 +3,7 @@
 mod cpu;
 
 use cpu::*;
+use switch_core::cpu::Cpu;
 
 #[test]
 fn the_binder_transacts_on_the_command_a_pre_3_0_0_sdk_sends() {

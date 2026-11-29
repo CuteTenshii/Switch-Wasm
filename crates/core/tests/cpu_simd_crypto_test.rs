@@ -3,6 +3,7 @@
 mod cpu;
 
 use cpu::*;
+use switch_core::cpu::Cpu;
 
 #[test]
 fn crc32_accumulates_over_the_bytes_of_its_operand() {

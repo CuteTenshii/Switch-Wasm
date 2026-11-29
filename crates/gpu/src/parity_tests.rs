@@ -121,8 +121,8 @@ fn a_10_10_10_2_colour_reaches_the_same_pixels_on_both_renderers() {
 /// A colour through local memory (`st.64 l[RZ + 0x10]` and back) renders the same on both.
 #[test]
 fn a_colour_through_local_memory_reaches_the_same_pixels_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa::{self, MemSize};
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const ALWAYS: u64 = 7 << 16;
     const RZ: u64 = 0xff << 8;
@@ -185,8 +185,8 @@ fn a_colour_through_local_memory_reaches_the_same_pixels_on_both_renderers() {
 /// gives: each channel is 1.0 only when its `lea` produced the expected word.
 #[test]
 fn lea_computes_the_same_words_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa::{self, ICmp};
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     let mov32i = |dst: u64, imm: u32| 0x0100_0000_0000_0000 | (u64::from(imm) << 20) | PT | dst;
@@ -305,8 +305,8 @@ fn bind_global(h: &mut Harness, words: &[u32]) {
 /// device read the wrong record words, so none of its text showed.
 #[test]
 fn a_global_load_reads_where_the_address_points_after_its_offset_register_changes() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa::{self, MemSize};
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
@@ -388,7 +388,7 @@ fn a_global_load_reads_where_the_address_points_after_its_offset_register_change
 /// a buffer this way, and the device refused every draw of it.
 #[test]
 fn a_global_reduction_leaves_the_same_words_in_guest_memory_on_both_renderers() {
-    use switch_core::gpu::testing::block;
+    use switch_shader::testing::block;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
     let mov32i = |dst: u64, imm: u32| 0x0100_0000_0000_0000 | (u64::from(imm) << 20) | PT | dst;
@@ -504,7 +504,7 @@ fn global_words_after_both_aliased(
     size: u32,
     alias_at: u64,
 ) -> Vec<u32> {
-    use switch_core::gpu::testing::block;
+    use switch_shader::testing::block;
     let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
         0x4c10u64 << 48 | cout << 47 | cin << 43 | word << 20 | PT | RZ << 8 | dst
     };
@@ -686,8 +686,8 @@ fn a_buffer_a_draw_writes_and_reads_through_two_descriptors_runs_on_the_device()
 /// storage writable: Tears of the Kingdom's draws fell back on it.
 #[test]
 fn a_vertex_read_of_a_buffer_the_fragment_stage_writes_runs_on_the_device() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa::{self, MemSize};
+    use switch_shader::testing::block;
     use switch_shader::Op;
     let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
         0x4c10u64 << 48 | cout << 47 | cin << 43 | word << 20 | PT | RZ << 8 | dst
@@ -731,7 +731,7 @@ fn a_vertex_read_of_a_buffer_the_fragment_stage_writes_runs_on_the_device() {
         })
         .collect();
     // `oColor = vColor; buffer[0] = 0x55667788;`
-    let mut fragment = testing::solid_fragment_shader();
+    let mut fragment = switch_shader::testing::solid_fragment_shader();
     fragment.truncate(fragment.len() - 32);
     fragment.extend(block(
         (0xffe1ffef, 0x001f8000),
@@ -803,7 +803,7 @@ fn a_vertex_read_of_a_buffer_the_fragment_stage_writes_runs_on_the_device() {
 /// the pass.
 #[test]
 fn a_draw_reading_a_buffer_the_pass_writes_opens_a_pass_of_its_own() {
-    use switch_core::gpu::testing::block;
+    use switch_shader::testing::block;
     let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
         0x4c10u64 << 48 | cout << 47 | cin << 43 | word << 20 | PT | RZ << 8 | dst
     };
@@ -835,7 +835,7 @@ fn a_draw_reading_a_buffer_the_pass_writes_opens_a_pass_of_its_own() {
     })
     .collect();
     // The first draw's fragment program also writes `buffer[0]`; the second's only shades.
-    let mut writing = testing::solid_fragment_shader();
+    let mut writing = switch_shader::testing::solid_fragment_shader();
     writing.truncate(writing.len() - 32);
     writing.extend(block(
         (0xffe1ffef, 0x001f8000),
@@ -849,7 +849,7 @@ fn a_draw_reading_a_buffer_the_pass_writes_opens_a_pass_of_its_own() {
         (0x0007000f, 0xe3000000), // exit
         (0xff87000f, 0xe2400fff), // bra (padding, never reached)
     ));
-    let shading = testing::solid_fragment_shader();
+    let shading = switch_shader::testing::solid_fragment_shader();
     const SHADING_AT: u32 = 0x2800;
     // A quarter: off the halfway points between unorm steps, where devices may round either way.
     let quarter = 0.25f32.to_bits();
@@ -1110,8 +1110,8 @@ fn a_shuffling_fragment_shader_reads_the_same_neighbour_the_rasterizer_reads() {
 /// A `vote` counts the quad's four lanes on both renderers, ballot bits in lane order.
 #[test]
 fn a_quad_vote_gives_the_same_verdicts_and_ballot_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa::{self, ICmp, VoteMode};
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
@@ -1211,8 +1211,8 @@ fn a_quad_vote_gives_the_same_verdicts_and_ballot_on_both_renderers() {
 /// shuffles and votes do. Echoes of Wisdom's lit shader ORs light masks across lanes so.
 #[test]
 fn a_fragments_lane_registers_name_its_place_in_its_quad_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
@@ -1306,8 +1306,8 @@ fn a_fragments_lane_registers_name_its_place_in_its_quad_on_both_renderers() {
 /// Echoes of Wisdom flips its normals by it, so a zero there darkened every lit wall.
 #[test]
 fn a_fragment_reads_its_facing_the_same_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     let mov32i = |dst: u64, imm: u32| 0x0100_0000_0000_0000 | (u64::from(imm) << 20) | PT | dst;
@@ -1387,8 +1387,8 @@ fn a_fragment_reads_its_facing_the_same_on_both_renderers() {
 /// `p2r` and `cset` read predicates and flags the same way on both renderers.
 #[test]
 fn p2r_and_cset_give_the_same_words_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
@@ -1478,8 +1478,8 @@ fn p2r_and_cset_give_the_same_words_on_both_renderers() {
 /// `vmad` and `vsetp` pick, extend and compare bytes and halves the same way on both renderers.
 #[test]
 fn video_ops_give_the_same_words_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     // Eden's three bits from 36 (a) or 28 (b): the selector's low bit, then the width.
@@ -1601,8 +1601,8 @@ fn video_ops_give_the_same_words_on_both_renderers() {
 /// A funnel shift keeps the same word, clamps and fills the same way on both renderers.
 #[test]
 fn a_funnel_shift_gives_the_same_words_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const RZ: u64 = 0xff;
@@ -1690,8 +1690,8 @@ fn a_funnel_shift_gives_the_same_words_on_both_renderers() {
 /// Echoes of Wisdom's shaders use it, and the decoder refused it.
 #[test]
 fn a_reversing_bit_field_extract_gives_the_same_word_on_both_renderers() {
-    use switch_core::gpu::testing::block;
     use switch_shader::isa;
+    use switch_shader::testing::block;
     use switch_shader::Op;
     const PT: u64 = 7 << 16;
     const ONE: u32 = 0x3f80_0000;
@@ -1761,7 +1761,9 @@ fn a_gather_reads_the_texels_the_rasterizer_reads() {
             h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
             h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
         };
-        let new = move || Harness::with_fragment_shader(testing::gather_fragment_shader(component));
+        let new = move || {
+            Harness::with_fragment_shader(switch_shader::testing::gather_fragment_shader(component))
+        };
 
         // The reference must be the image's channel, or two empty renders would agree.
         let mut h = new();
@@ -1803,13 +1805,17 @@ fn a_register_gather_offset_reads_the_texels_the_rasterizer_reads() {
     };
     for component in [0, 1] {
         let plain = {
-            let mut h = Harness::with_fragment_shader(testing::gather_fragment_shader(component));
+            let mut h = Harness::with_fragment_shader(
+                switch_shader::testing::gather_fragment_shader(component),
+            );
             set_up(&mut h);
             h.draw_with(&mut Software).expect("the draw");
             h.target()
         };
         let new = move || {
-            Harness::with_fragment_shader(testing::gather_offset_fragment_shader(component))
+            Harness::with_fragment_shader(switch_shader::testing::gather_offset_fragment_shader(
+                component,
+            ))
         };
         let mut h = new();
         set_up(&mut h);
@@ -2063,7 +2069,7 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
     let forms: [(&str, Shader, SetUp, Option<Shader>); 7] = [
         (
             "shadow gather",
-            testing::gather_compare_fragment_shader,
+            switch_shader::testing::gather_compare_fragment_shader,
             |h| {
                 h.bindless_depth_texture();
                 colour_triangle(h, UV);
@@ -2072,16 +2078,16 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
         ),
         (
             "per-texel offsets",
-            || testing::gather_ptp_fragment_shader(1),
+            || switch_shader::testing::gather_ptp_fragment_shader(1),
             |h| {
                 h.bindless_texture();
                 colour_triangle(h, UV);
             },
-            Some(|| testing::gather_fragment_shader(1)),
+            Some(|| switch_shader::testing::gather_fragment_shader(1)),
         ),
         (
             "cube shadow gather",
-            testing::gather_cube_compare_fragment_shader,
+            switch_shader::testing::gather_cube_compare_fragment_shader,
             |h| {
                 h.bindless_depth_cube_texture();
                 colour_triangle(h, DIRECTION);
@@ -2090,7 +2096,7 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
         ),
         (
             "cube gather",
-            || testing::gather_cube_fragment_shader(2),
+            || switch_shader::testing::gather_cube_fragment_shader(2),
             |h| {
                 h.bindless_cube_texture();
                 colour_triangle(h, DIRECTION);
@@ -2099,16 +2105,16 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
         ),
         (
             "cube gather over a seam",
-            || testing::gather_cube_fragment_shader(2),
+            || switch_shader::testing::gather_cube_fragment_shader(2),
             |h| {
                 h.bindless_cube_texture();
                 colour_triangle(h, SEAM);
             },
-            Some(|| testing::gather_cube_fragment_shader(1)),
+            Some(|| switch_shader::testing::gather_cube_fragment_shader(1)),
         ),
         (
             "cube shadow gather over a seam",
-            testing::gather_cube_compare_fragment_shader,
+            switch_shader::testing::gather_cube_compare_fragment_shader,
             |h| {
                 h.bindless_depth_cube_texture();
                 colour_triangle(h, SEAM);
@@ -2157,7 +2163,9 @@ fn a_one_layer_image_sampled_as_a_cube_reads_its_layer_on_every_face() {
     ];
     type Shader = fn() -> Vec<u8>;
     let shaders: [(&str, Shader); 2] = [
-        ("cube", || testing::gather_cube_fragment_shader(2)),
+        ("cube", || {
+            switch_shader::testing::gather_cube_fragment_shader(2)
+        }),
         ("cube array", || {
             testing::gather_cube_array_fragment_shader(2, 1)
         }),
@@ -2311,9 +2319,11 @@ fn an_integer_image_gathers_and_offset_samples_the_words_the_rasterizer_reads() 
     };
     type Shader = fn() -> Vec<u8>;
     let shaders: [(&str, Shader); 3] = [
-        ("gather", || testing::gather_fragment_shader(1)),
+        ("gather", || {
+            switch_shader::testing::gather_fragment_shader(1)
+        }),
         ("register gather offset", || {
-            testing::gather_offset_fragment_shader(2)
+            switch_shader::testing::gather_offset_fragment_shader(2)
         }),
         ("constant sample offset", testing::offset_fragment_shader),
     ];
@@ -2357,8 +2367,8 @@ fn an_integer_image_reads_through_its_swizzle_on_both_renderers() {
     type Shader = fn() -> Vec<u8>;
     let shaders: [Shader; 4] = [
         testing::bindless_fragment_shader,
-        || testing::gather_fragment_shader(1),
-        || testing::gather_offset_fragment_shader(2),
+        || switch_shader::testing::gather_fragment_shader(1),
+        || switch_shader::testing::gather_offset_fragment_shader(2),
         testing::offset_fragment_shader,
     ];
     let mut h = Harness::with_fragment_shader(testing::bindless_fragment_shader());
@@ -3515,7 +3525,7 @@ fn a_texture_the_guest_writes_over_a_held_target_is_what_draws_and_memory_keep()
 /// once. Echoes of Wisdom samples 19 textures in one fragment shader; a browser gives 16.
 #[test]
 fn textures_past_the_sampler_limit_share_their_samplers() {
-    use switch_core::gpu::testing::block;
+    use switch_shader::testing::block;
     const SLOTS: std::ops::Range<u32> = 4..21;
     let Some((_serial, mut gpu)) = device() else {
         return;
@@ -5592,7 +5602,7 @@ fn an_r16_unorm_target_held_as_float_stores_what_the_rasterizer_does() {
         let identity = (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
         {
             let mut ctx = h.ctx();
-            for (i, chunk) in testing::solid_fragment_shader()
+            for (i, chunk) in switch_shader::testing::solid_fragment_shader()
                 .as_chunks::<4>()
                 .0
                 .iter()

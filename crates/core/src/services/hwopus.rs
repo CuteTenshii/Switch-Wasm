@@ -4,7 +4,6 @@
 
 use crate::cpu::Cpu;
 use crate::Result;
-use switch_opus as opus;
 
 /// Description 1001: unsupported sample rate.
 const OPUS_INVALID_SAMPLE_RATE: u32 = 111 | (1001 << 9);
@@ -46,8 +45,8 @@ pub(crate) struct HwOpus {
 }
 
 enum Decoder {
-    Single(Box<opus::Decoder>),
-    Multi(opus::MultiStreamDecoder),
+    Single(Box<switch_opus::Decoder>),
+    Multi(switch_opus::MultiStreamDecoder),
 }
 
 impl core::fmt::Debug for HwOpus {
@@ -216,7 +215,7 @@ impl Cpu {
         if let Err(error) = work_buffer_size(sample_rate, channels, large) {
             return self.write_ipc_response(tls, error, &[], &[], &[]);
         }
-        let Ok(decoder) = opus::Decoder::new(sample_rate, channels as usize) else {
+        let Ok(decoder) = switch_opus::Decoder::new(sample_rate, channels as usize) else {
             return self.write_ipc_response(tls, OPUS_INVALID_SAMPLE_RATE, &[], &[], &[]);
         };
         let key = self.reply_with_interface(tls, handle, "hwopus:decoder")?;
@@ -293,7 +292,7 @@ impl Cpu {
         if params.mapping.len() < params.channels as usize {
             return self.write_ipc_response(tls, OPUS_INVALID_CHANNEL_COUNT, &[], &[], &[]);
         }
-        let decoder = opus::MultiStreamDecoder::new(
+        let decoder = switch_opus::MultiStreamDecoder::new(
             params.sample_rate,
             params.channels as usize,
             params.total_streams as usize,
@@ -372,7 +371,7 @@ impl Cpu {
         };
         let samples = match decoded {
             Ok(samples) => samples,
-            Err(opus::Error::BufferTooSmall) => {
+            Err(switch_opus::Error::BufferTooSmall) => {
                 return self.write_ipc_response(tls, OPUS_BUFFER_TOO_SMALL, &[], &[], &[]);
             }
             Err(_) => return self.write_ipc_response(tls, OPUS_INVALID_PACKET, &[], &[], &[]),
