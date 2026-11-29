@@ -87,7 +87,7 @@ impl Npdm {
                 got: data.len(),
             });
         }
-        let magic = crate::nsp::read_u32(data, 0);
+        let magic = switch_formats::nsp::read_u32(data, 0);
         if magic != NPDM_MAGIC {
             return Err(Error::BadMagic {
                 what: "NPDM".into(),
@@ -102,28 +102,28 @@ impl Npdm {
         Ok(Npdm {
             is_64_bit: data[0x0C] & 1 != 0,
             address_space: AddressSpaceType::from_flags(data[0x0C]),
-            system_resource_size: crate::nsp::read_u32(data, 0x14),
+            system_resource_size: switch_formats::nsp::read_u32(data, 0x14),
             main_thread_priority: data[0x0E],
             main_thread_core: data[0x0F],
-            main_thread_stack_size: crate::nsp::read_u32(data, 0x1C),
+            main_thread_stack_size: switch_formats::nsp::read_u32(data, 0x1C),
             name: String::from_utf8_lossy(&name_bytes[..end]).into_owned(),
             core_mask: thread_info_core_mask(data).unwrap_or(APPLICATION_CORE_MASK),
         })
     }
 
     /// Whether an ExeFS's `main.npdm` declares AArch64; missing or unreadable means yes.
-    pub fn is_64_bit_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> bool {
+    pub fn is_64_bit_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> bool {
         Npdm::of(exefs, data).map(|n| n.is_64_bit).unwrap_or(true)
     }
 
     /// A missing or unreadable manifest means the 39-bit space.
-    pub fn address_space_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> AddressSpaceType {
+    pub fn address_space_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> AddressSpaceType {
         Npdm::of(exefs, data)
             .map(|n| n.address_space)
             .unwrap_or(AddressSpaceType::Bits39)
     }
 
-    pub fn of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> Option<Npdm> {
+    pub fn of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> Option<Npdm> {
         let file = exefs.find("main.npdm")?;
         let start = file.offset as usize;
         let end = start.checked_add(file.size as usize)?;
@@ -134,22 +134,22 @@ impl Npdm {
     }
 
     /// `None` when there is no parseable manifest.
-    pub fn main_thread_priority_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> Option<u8> {
+    pub fn main_thread_priority_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> Option<u8> {
         Npdm::of(exefs, data).map(|n| n.main_thread_priority)
     }
 
     /// `None` when there is no parseable manifest.
-    pub fn main_thread_core_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> Option<u8> {
+    pub fn main_thread_core_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> Option<u8> {
         Npdm::of(exefs, data).map(|n| n.main_thread_core)
     }
 
     /// `None` when there is no parseable manifest.
-    pub fn core_mask_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> Option<u64> {
+    pub fn core_mask_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> Option<u64> {
         Npdm::of(exefs, data).map(|n| n.core_mask)
     }
 
     /// 0 (the plain heap, as on hardware) when there is no readable manifest.
-    pub fn system_resource_size_of(exefs: &crate::nsp::Pfs0, data: &[u8]) -> u32 {
+    pub fn system_resource_size_of(exefs: &switch_formats::nsp::Pfs0, data: &[u8]) -> u32 {
         Npdm::of(exefs, data)
             .map(|n| n.system_resource_size)
             .unwrap_or(0)

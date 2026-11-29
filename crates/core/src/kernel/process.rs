@@ -73,7 +73,7 @@ pub(crate) struct Process {
     /// Registered NRRs, by address. Signatures are not checked.
     pub(crate) ro_registrations: BTreeMap<u64, u64>,
     /// Open SD directory handles to the entries not yet yielded.
-    pub(crate) fs_dirs: IdMap<u64, Vec<crate::vfs::DirEntry>>,
+    pub(crate) fs_dirs: IdMap<u64, Vec<switch_formats::vfs::DirEntry>>,
     /// Open `IFile` objects: domain object id to path.
     pub(crate) fs_files: IdMap<u64, String>,
     /// `am` `IStorage` contents, by object.
@@ -92,7 +92,7 @@ pub(crate) struct Process {
     pub(crate) fs_save_infos: IdMap<u64, VecDeque<[u8; crate::services::fs::SAVE_DATA_INFO_SIZE]>>,
     /// RomFS file index per storage (`None` key for the process's own RomFS);
     /// `None` value for unreadable tables.
-    pub(crate) romfs_indexes: BTreeMap<Option<u64>, Option<crate::romfs::RomFsIndex>>,
+    pub(crate) romfs_indexes: BTreeMap<Option<u64>, Option<switch_formats::romfs::RomFsIndex>>,
     /// Storages queued for `PopInData`.
     pub(crate) am_in_data: VecDeque<Vec<u8>>,
     /// What a directly run library applet pushed through `PushOutData`, for the host.
@@ -113,9 +113,9 @@ pub(crate) struct Process {
     pub(crate) am_keyboard: Option<am::PendingKeyboard>,
     /// The process's own RomFS (`OpenDataStorageByCurrentProcess`), read by range.
     /// `None` for homebrew, which reads RomFS from the SD card.
-    pub(crate) romfs: Option<Box<dyn crate::source::ByteSource>>,
+    pub(crate) romfs: Option<Box<dyn switch_formats::source::ByteSource>>,
     /// The title's `HtmlDocument` Manual RomFS, opened by a web applet.
-    pub(crate) manual_romfs: Option<Box<dyn crate::source::ByteSource>>,
+    pub(crate) manual_romfs: Option<Box<dyn switch_formats::source::ByteSource>>,
     /// Whether the shared buffer's pages are mapped at `SHARED_BUFFER_ADDR`.
     pub(crate) shared_buffer_mapped: bool,
     /// Bytes `svcSetHeapSize` last granted, which `svcQueryMemory` reports as heap.

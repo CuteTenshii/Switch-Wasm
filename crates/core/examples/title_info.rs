@@ -4,7 +4,8 @@
 mod common;
 
 use clap::Parser;
-use switch_core::source::{ByteSource, FileSource};
+use switch_core::source::FileSource;
+use switch_formats::source::ByteSource;
 
 #[derive(Parser)]
 struct Cli {

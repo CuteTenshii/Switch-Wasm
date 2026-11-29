@@ -106,7 +106,11 @@ impl Cpu {
             .map(|&(id, name)| {
                 archives
                     .get(&id)
-                    .and_then(|image| crate::romfs::RomFs::parse(image).ok()?.read_path(name))
+                    .and_then(|image| {
+                        switch_formats::romfs::RomFs::parse(image)
+                            .ok()?
+                            .read_path(name)
+                    })
                     .and_then(decode_bfttf)
             })
             .collect();

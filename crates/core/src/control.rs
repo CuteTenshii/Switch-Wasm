@@ -1,12 +1,12 @@
 //! A title's control data: the NACP (name, publisher, metadata) and icon, read
 //! from a Control NCA or a homebrew NRO's asset section.
 
-use crate::keys::KeySet;
-use crate::nca::{ContentType, Nca};
-use crate::nsp::Pfs0File;
-use crate::romfs::RomFs;
-use crate::source::{ByteSource, SliceSource, Window};
 use crate::Error;
+use switch_formats::keys::KeySet;
+use switch_formats::nca::{ContentType, Nca};
+use switch_formats::nsp::Pfs0File;
+use switch_formats::romfs::RomFs;
+use switch_formats::source::{ByteSource, SliceSource, Window};
 
 /// The NACP language slots, in the order their title entries appear.
 pub const LANGUAGES: [&str; 16] = [
@@ -253,13 +253,17 @@ impl Nacp {
                 &data[DISPLAY_VERSION_OFFSET..DISPLAY_VERSION_OFFSET + DISPLAY_VERSION_SIZE],
             ),
             isbn: nul_terminated(&data[ISBN_OFFSET..ISBN_OFFSET + ISBN_SIZE]),
-            is_demo: crate::nsp::read_u32(data, ATTRIBUTE_FLAG_OFFSET) & ATTRIBUTE_DEMO != 0,
+            is_demo: switch_formats::nsp::read_u32(data, ATTRIBUTE_FLAG_OFFSET) & ATTRIBUTE_DEMO
+                != 0,
             startup_user_account: StartupUserAccount::from_u8(data[STARTUP_USER_ACCOUNT_OFFSET]),
             screenshot: CaptureSupport::Screenshot(data[SCREENSHOT_OFFSET]),
             video_capture: CaptureSupport::Video(data[VIDEO_CAPTURE_OFFSET]),
             ratings,
-            add_on_content_base_id: crate::nsp::read_u64(data, ADD_ON_CONTENT_BASE_ID_OFFSET),
-            save_data_owner_id: crate::nsp::read_u64(data, SAVE_DATA_OWNER_ID_OFFSET),
+            add_on_content_base_id: switch_formats::nsp::read_u64(
+                data,
+                ADD_ON_CONTENT_BASE_ID_OFFSET,
+            ),
+            save_data_owner_id: switch_formats::nsp::read_u64(data, SAVE_DATA_OWNER_ID_OFFSET),
             user_account_save_data_size: read_i64(data, USER_ACCOUNT_SAVE_DATA_SIZE_OFFSET),
             user_account_save_data_journal_size: read_i64(
                 data,
@@ -459,7 +463,7 @@ pub fn find_control_nca<S: ByteSource>(
     src: &S,
     keys: &KeySet,
 ) -> Option<(usize, Nca)> {
-    crate::nca::find_nca_by_type(files, src, keys, ContentType::Control)
+    switch_formats::nca::find_nca_by_type(files, src, keys, ContentType::Control)
 }
 
 pub fn from_pfs0<S: ByteSource>(
@@ -504,7 +508,7 @@ fn nul_terminated(field: &[u8]) -> String {
 
 /// NACP sizes are signed; some titles ship negative values.
 fn read_i64(data: &[u8], at: usize) -> i64 {
-    crate::nsp::read_u64(data, at) as i64
+    switch_formats::nsp::read_u64(data, at) as i64
 }
 
 /// 0 when the NACP is too short to hold the field.

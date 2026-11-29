@@ -928,7 +928,7 @@ mod tests {
         let register = |cpu: &mut Cpu| {
             cpu.set_program_id(PROGRAM_ID);
             for id in content {
-                let src = crate::source::MemSource(vec![0u8; 0x20]);
+                let src = switch_formats::source::MemSource(vec![0u8; 0x20]);
                 assert_eq!(
                     cpu.add_add_on_content(id, Box::new(src)),
                     Some((id - PROGRAM_ID - 0x1000) as u32)
@@ -976,7 +976,7 @@ mod tests {
         // A DLC's id is its base title's plus an index below 0x800.
         let mut cpu = Cpu::new();
         cpu.set_program_id(0x0100_BEE0_17FC_0000);
-        let src = || Box::new(crate::source::MemSource(vec![0u8; 0x10]));
+        let src = || Box::new(switch_formats::source::MemSource(vec![0u8; 0x10]));
         assert_eq!(cpu.add_add_on_content(0x0100_0000_0000_1001, src()), None);
         assert_eq!(cpu.add_add_on_content(0x0100_BEE0_17FC_1801, src()), None);
         assert!(cpu.add_on_content().is_empty());

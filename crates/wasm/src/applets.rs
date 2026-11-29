@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use switch_core::cpu::Installed;
-use switch_core::nca::{ContentType, Nca};
-use switch_core::source::ByteSource;
+use switch_formats::nca::{ContentType, Nca};
+use switch_formats::source::ByteSource;
 
 use crate::{HostSource, Session};
 

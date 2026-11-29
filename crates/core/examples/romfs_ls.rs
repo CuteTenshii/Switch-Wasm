@@ -3,7 +3,7 @@
 mod common;
 
 use clap::Parser;
-use switch_core::source::ByteSource;
+use switch_formats::source::ByteSource;
 
 #[derive(Parser)]
 struct Cli {

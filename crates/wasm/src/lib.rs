@@ -61,8 +61,8 @@ mod users;
 #[cfg(target_arch = "wasm32")]
 use hostfiles::read as host_read;
 use switch_core::cpu::Cpu;
-use switch_core::nca::Nca;
-use switch_core::source::{ByteSource, Window};
+use switch_formats::nca::Nca;
+use switch_formats::source::{ByteSource, Window};
 
 /// Framebuffer base address, width, height and stride (RGBA, little-endian).
 pub use switch_core::{FB_BASE, FB_HEIGHT, FB_STRIDE, FB_WIDTH};
@@ -72,14 +72,14 @@ pub const INPUT_ADDR: u64 = switch_core::INPUT_ADDR;
 struct Session {
     /// The open container, read from the host by range.
     container: Option<HostSource>,
-    nsp_files: Vec<switch_core::nsp::Pfs0File>,
+    nsp_files: Vec<switch_formats::nsp::Pfs0File>,
     /// The open container's NCAs whose headers parse, with their index in `nsp_files`.
-    ncas: Vec<(usize, switch_core::nca::Nca)>,
+    ncas: Vec<(usize, switch_formats::nca::Nca)>,
     /// The update added for the open title, held as a host file until boot.
     update: Option<Update>,
     /// Add-on content, one entry per DLC archive, held as host files until boot.
     dlc: Vec<Dlc>,
-    keys: switch_core::keys::KeySet,
+    keys: switch_formats::keys::KeySet,
     /// Control data from the last Control NCA read, cached so the icon can be fetched separately.
     control: Option<switch_core::control::Control>,
     /// The icon of the last file `switch_peek_title` read, until `switch_peek_icon` takes it.
@@ -200,7 +200,7 @@ pub fn switch_init() {
             ncas: Vec::new(),
             update: None,
             dlc: Vec::new(),
-            keys: switch_core::keys::KeySet::default(),
+            keys: switch_formats::keys::KeySet::default(),
             control: None,
             peeked_icon: Vec::new(),
             container_nacp: None,

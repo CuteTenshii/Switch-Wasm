@@ -8,7 +8,7 @@ use std::rc::Rc;
 use js_sys::Promise;
 use switch_core::cpu::SaveKey;
 use switch_core::trace::Level;
-use switch_core::vfs::{Vfs, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE};
+use switch_formats::vfs::{Vfs, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use web_sys::{Blob, DomException, File, FileSystemDirectoryHandle, FileSystemFileHandle};

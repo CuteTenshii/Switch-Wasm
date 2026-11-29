@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 switch-core = { path = "../core" }
+switch-formats = { path = "../formats" }
 switch-vp9 = { path = "../vp9" }
 switch-relay-proto = { path = "../relay-proto" }
 

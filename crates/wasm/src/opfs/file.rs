@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use js_sys::Uint8Array;
-use switch_core::source::ByteSource;
-use switch_core::vfs::HostFile;
+use switch_formats::source::ByteSource;
+use switch_formats::vfs::HostFile;
 use wasm_bindgen::JsValue;
 use web_sys::{Blob, FileReaderSync, FileSystemFileHandle, FileSystemSyncAccessHandle};
 

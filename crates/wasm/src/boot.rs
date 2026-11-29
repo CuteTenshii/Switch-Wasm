@@ -1,10 +1,10 @@
 //! Loading and booting programs.
 
 use switch_core::cpu::Cpu;
-use switch_core::nca::Nca;
 use switch_core::nro::LoadedNro;
-use switch_core::source::{ByteSource, Window};
 use switch_core::trace::Level;
+use switch_formats::nca::Nca;
+use switch_formats::source::{ByteSource, Window};
 use wasm_bindgen::prelude::*;
 
 use crate::{container, nsp_file_source, session, Added, Dlc, Session};
@@ -88,7 +88,7 @@ pub fn switch_load_sd(path: &str) -> Result<f64, String> {
 /// the entry address. `nca_src` stays alive as the title's RomFS source. `added` holds the
 /// update, used only if it patches this title, and the DLC.
 pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
-    keys: &switch_core::keys::KeySet,
+    keys: &switch_formats::keys::KeySet,
     cpu: &mut Cpu,
     nca: Nca,
     nca_src: S,
@@ -144,7 +144,7 @@ pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
         // An update's RomFS is a patch, readable only over the base's.
         Some(u) => {
             let patched = u.program_window().and_then(|window| {
-                switch_core::bktr::patched_romfs_source(&u.nca, window, &nca, nca_src, keys)
+                switch_formats::bktr::patched_romfs_source(&u.nca, window, &nca, nca_src, keys)
             });
             match patched {
                 Ok(romfs) => cpu.set_romfs_source(Box::new(romfs)),
@@ -179,7 +179,7 @@ pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
 }
 
 /// Mount the added DLC whose ids belong to this title; report and skip the rest.
-fn mount_add_on_content(cpu: &mut Cpu, keys: &switch_core::keys::KeySet, dlc: &[Dlc]) {
+fn mount_add_on_content(cpu: &mut Cpu, keys: &switch_formats::keys::KeySet, dlc: &[Dlc]) {
     for entry in dlc {
         let romfs = entry.window().and_then(|window| {
             let nca = Nca::parse_source(&window, Some(keys))?;
@@ -238,7 +238,7 @@ pub fn switch_launch(index: Option<u32>) -> Result<f64, String> {
         None => s
             .ncas
             .iter()
-            .find(|(_, nca)| nca.content_type == switch_core::nca::ContentType::Program)
+            .find(|(_, nca)| nca.content_type == switch_formats::nca::ContentType::Program)
             .map(|(index, _)| *index)
             .ok_or("no Program NCA in this container (or its header couldn't be decrypted; load prod.keys)")?,
     };
@@ -254,7 +254,7 @@ pub fn switch_launch(index: Option<u32>) -> Result<f64, String> {
     );
     // Try the bundled ticket before external title.keys.
     let _ =
-        switch_core::ticket::load_bundled_title_key(&mut s.keys, &nca, &s.nsp_files, &container);
+        switch_formats::ticket::load_bundled_title_key(&mut s.keys, &nca, &s.nsp_files, &container);
     let entry = load_and_boot_nca(&s.keys, &mut s.cpu, nca, nca_src, added)?;
     mount_manual(s, &container);
     Ok(entry as f64)
@@ -274,7 +274,7 @@ fn apply_container_nacp(s: &mut Session) {
 /// Give the booted title the RomFS of its `HtmlDocument` NCA, which its web applets open.
 fn mount_manual(s: &mut crate::Session, container: &crate::HostSource) {
     let Some((index, nca)) =
-        switch_core::nca::find_html_document(&s.ncas, &s.nsp_files, container, &s.keys)
+        switch_formats::nca::find_html_document(&s.ncas, &s.nsp_files, container, &s.keys)
     else {
         return;
     };

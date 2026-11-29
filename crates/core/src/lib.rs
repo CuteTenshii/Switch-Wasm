@@ -77,9 +77,6 @@ pub mod trace;
 pub mod uuid;
 
 pub use error::{Error, Result};
-pub use switch_formats::{
-    bktr, bucket, compressed, crypto, keys, lz4, nca, nsp, romfs, sparse, ticket, vfs, xci,
-};
 
 /// A fixed RGBA framebuffer in guest memory, presented when nothing has drawn
 /// through the GPU. Not a console facility; for programs with no graphics stack.

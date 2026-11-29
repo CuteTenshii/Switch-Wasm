@@ -22,7 +22,7 @@ pub(crate) fn synthesize(data_id: u64) -> Option<(&'static str, Vec<u8>)> {
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    Some((archive.name, crate::romfs::build(&files).ok()?))
+    Some((archive.name, switch_formats::romfs::build(&files).ok()?))
 }
 
 /// 21.2.0 ships sets 0 to 17; a title asks for the set of its language.
@@ -103,7 +103,7 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::romfs::RomFs;
+    use switch_formats::romfs::RomFs;
 
     /// The payload of a gzip member written by [`gzip`], checked as zlib would.
     fn gunzip_stored(member: &[u8]) -> Vec<u8> {

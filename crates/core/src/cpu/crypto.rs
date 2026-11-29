@@ -1,12 +1,12 @@
 //! ARMv8 crypto extension: AES, SHA-1, SHA-256 and PMULL. AES reuses
-//! [`crate::crypto`]'s column-major state.
+//! [`switch_formats::crypto`]'s column-major state.
 
 use super::bits::shl128;
 use super::Cpu;
-use crate::crypto::{
+use crate::Result;
+use switch_formats::crypto::{
     inv_mix_columns, inv_shift_rows, inv_sub_bytes, mix_columns, shift_rows, sub_bytes,
 };
-use crate::Result;
 
 #[inline]
 fn elem32(v: u128, i: u32) -> u32 {

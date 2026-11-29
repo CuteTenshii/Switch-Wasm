@@ -1,7 +1,7 @@
 //! Firmware NCAs from the NAND.
 
 use switch_core::json;
-use switch_core::nca::Nca;
+use switch_formats::nca::Nca;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::session;
@@ -23,7 +23,7 @@ pub fn switch_nand_identify(content: &web_sys::Blob) -> String {
             return String::new();
         }
     };
-    use switch_core::nca::ContentType;
+    use switch_formats::nca::ContentType;
     let kind = match nca.content_type {
         ContentType::Program => 0,
         ContentType::Data | ContentType::PublicData => 1,
@@ -49,6 +49,6 @@ pub fn switch_nand_launch(content: &web_sys::Blob) -> Result<f64, String> {
         len: content.size() as u64,
     };
     let nca =
-        switch_core::nca::Nca::parse_source(&src, Some(&s.keys)).map_err(|e| e.to_string())?;
+        switch_formats::nca::Nca::parse_source(&src, Some(&s.keys)).map_err(|e| e.to_string())?;
     load_and_boot_nca(&s.keys, &mut s.cpu, nca, src, Added::default()).map(|entry| entry as f64)
 }

@@ -249,7 +249,7 @@ impl Cpu {
             if let Some(src) = self.data_archives.get(&CERT_STORE_DATA_ID) {
                 let mut image = vec![0u8; src.len() as usize];
                 if src.read_at(0, &mut image).is_ok() {
-                    if let Some(file) = crate::romfs::RomFs::parse(&image)
+                    if let Some(file) = switch_formats::romfs::RomFs::parse(&image)
                         .ok()
                         .and_then(|romfs| romfs.read_path(CERT_STORE_PATH))
                     {

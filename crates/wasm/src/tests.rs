@@ -8,7 +8,7 @@ use crate::debug::switch_set_trace_channels;
 use crate::log::switch_log_drain;
 use crate::storage::{switch_fs_create_dir, switch_fs_write};
 use crate::users::{switch_user_stage, switch_users_commit};
-use switch_core::vfs::{Change, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE};
+use switch_formats::vfs::{Change, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE};
 
 /// Serializes tests: the session table is not thread-safe under `cargo test`.
 static HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -451,7 +451,7 @@ fn a_container_is_read_through_the_host_without_being_staged() {
 /// A cleartext Program NCA header, too short to hold an ExeFS.
 fn program_nca_header() -> Vec<u8> {
     let mut header = vec![0u8; 0xC00];
-    header[0x200..0x204].copy_from_slice(&switch_core::nca::NCA_MAGIC.to_le_bytes());
+    header[0x200..0x204].copy_from_slice(&switch_formats::nca::NCA_MAGIC.to_le_bytes());
     header[0x210..0x218].copy_from_slice(&0x0100_0000_0000_1000u64.to_le_bytes());
     header
 }
@@ -477,16 +477,16 @@ fn a_launch_finds_the_program_the_open_scanned() {
 #[test]
 fn a_peek_says_what_a_file_holds_and_leaves_the_open_container_alone() {
     use switch_core::control::testing::nacp;
-    use switch_core::nca::testing::romfs_nca;
-    use switch_core::nca::{ContentType, ENCRYPTION_AES_CTR_EX, ENCRYPTION_NONE};
-    use switch_core::source::SliceSource;
+    use switch_formats::nca::testing::romfs_nca;
+    use switch_formats::nca::{ContentType, ENCRYPTION_AES_CTR_EX, ENCRYPTION_NONE};
+    use switch_formats::source::SliceSource;
 
     const BASE: u64 = 0x0100_BCE0_0059_8000;
     const ICON: &[u8] = b"\xFF\xD8\xFF\xE0jpeg";
     let _host = new_session();
     let key = [0x42u8; 32];
     session().keys.header_key = Some(key);
-    let romfs = |files: &[(&str, &[u8])]| switch_core::romfs::build(files).unwrap();
+    let romfs = |files: &[(&str, &[u8])]| switch_formats::romfs::build(files).unwrap();
     let control = |version: &str| {
         let nacp = nacp("Just Dance 2017", "Ubisoft", version);
         let image = romfs(&[("control.nacp", &nacp), ("icon_AmericanEnglish.dat", ICON)]);
@@ -559,8 +559,8 @@ fn a_peek_says_what_a_file_holds_and_leaves_the_open_container_alone() {
 /// A cartridge image opens through the same entry point as an `.nsp`.
 #[test]
 fn a_cartridge_image_opens_as_a_container() {
-    use switch_core::nsp::testing::partition_fs;
-    use switch_core::nsp::PartitionKind;
+    use switch_formats::nsp::testing::partition_fs;
+    use switch_formats::nsp::PartitionKind;
 
     let _host = new_session();
     let payload: Vec<u8> = (0..=255u8).cycle().take(2048).collect();
@@ -570,7 +570,8 @@ fn a_cartridge_image_opens_as_a_container() {
     );
     // The firmware partition's NCAs are not listed as the game's.
     let update = partition_fs(PartitionKind::Hfs0, &[("system.nca", b"firmware")]);
-    let image = switch_core::xci::testing::cartridge(&[("update", &update), ("secure", &secure)]);
+    let image =
+        switch_formats::xci::testing::cartridge(&[("update", &update), ("secure", &secure)]);
 
     let json = open_host_container(image, "game.xci").unwrap();
     assert!(json.contains(r#"{"name":"program.nca""#), "{json}");

@@ -84,12 +84,16 @@ impl Cpu {
     /// Set the decrypted RomFS that `OpenDataStorageByCurrentProcess` serves, for small images.
     /// See [`Cpu::set_romfs_source`].
     pub fn set_romfs(&mut self, data: Vec<u8>) {
-        self.process_mut().romfs = Some(Box::new(crate::source::MemSource(data)));
+        self.process_mut().romfs = Some(Box::new(switch_formats::source::MemSource(data)));
         self.process_mut().romfs_indexes.remove(&None);
     }
 
     /// Register a system data archive for `OpenDataStorageByDataId`.
-    pub fn add_data_archive(&mut self, data_id: u64, src: Box<dyn crate::source::ByteSource>) {
+    pub fn add_data_archive(
+        &mut self,
+        data_id: u64,
+        src: Box<dyn switch_formats::source::ByteSource>,
+    ) {
         self.data_archives.insert(data_id, src);
         self.process_mut().romfs_indexes.remove(&Some(data_id));
     }
@@ -113,7 +117,7 @@ impl Cpu {
     pub fn add_add_on_content(
         &mut self,
         content_id: u64,
-        src: Box<dyn crate::source::ByteSource>,
+        src: Box<dyn switch_formats::source::ByteSource>,
     ) -> Option<u32> {
         let index = content_id.checked_sub(self.add_on_content_base_id())?;
         if index > 0x7FF {
@@ -138,11 +142,13 @@ impl Cpu {
     }
 
     /// The save `key` names, created on first open as on a console.
-    pub fn save_data_mut(&mut self, key: SaveKey) -> &mut crate::vfs::Vfs {
-        self.saves.entry(key).or_insert_with(crate::vfs::Vfs::empty)
+    pub fn save_data_mut(&mut self, key: SaveKey) -> &mut switch_formats::vfs::Vfs {
+        self.saves
+            .entry(key)
+            .or_insert_with(switch_formats::vfs::Vfs::empty)
     }
 
-    pub fn save_data(&self, key: SaveKey) -> Option<&crate::vfs::Vfs> {
+    pub fn save_data(&self, key: SaveKey) -> Option<&switch_formats::vfs::Vfs> {
         self.saves.get(&key)
     }
 
@@ -195,13 +201,16 @@ impl Cpu {
         self.saves.keys().copied().collect()
     }
 
-    pub(crate) fn vfs_for(&mut self, mount: Mount) -> &mut crate::vfs::Vfs {
+    pub(crate) fn vfs_for(&mut self, mount: Mount) -> &mut switch_formats::vfs::Vfs {
         match mount {
-            Mount::Save(key) => self.saves.entry(key).or_insert_with(crate::vfs::Vfs::empty),
+            Mount::Save(key) => self
+                .saves
+                .entry(key)
+                .or_insert_with(switch_formats::vfs::Vfs::empty),
             Mount::Bis(partition) => self
                 .bis
                 .entry(partition)
-                .or_insert_with(crate::vfs::Vfs::empty),
+                .or_insert_with(switch_formats::vfs::Vfs::empty),
             Mount::Manual => &mut self.manual,
             Mount::Sd => &mut self.fs,
         }
@@ -211,11 +220,11 @@ impl Cpu {
     pub fn add_nand_content(
         &mut self,
         name: &str,
-        source: std::rc::Rc<dyn crate::source::ByteSource>,
+        source: std::rc::Rc<dyn switch_formats::source::ByteSource>,
     ) {
         self.bis
             .entry(super::fs::BIS_SYSTEM)
-            .or_insert_with(crate::vfs::Vfs::empty)
+            .or_insert_with(switch_formats::vfs::Vfs::empty)
             .mount_source(&format!("/Contents/registered/{name}"), source);
     }
 
@@ -264,12 +273,12 @@ impl Cpu {
     }
 
     /// The title's `HtmlDocument` RomFS, which its web applets open as its Manual.
-    pub fn set_manual_source(&mut self, src: Box<dyn crate::source::ByteSource>) {
+    pub fn set_manual_source(&mut self, src: Box<dyn switch_formats::source::ByteSource>) {
         self.process_mut().manual_romfs = Some(src);
     }
 
-    /// Same, backed by a decrypt-on-demand [`ByteSource`](crate::source::ByteSource).
-    pub fn set_romfs_source(&mut self, src: Box<dyn crate::source::ByteSource>) {
+    /// Same, backed by a decrypt-on-demand [`ByteSource`](switch_formats::source::ByteSource).
+    pub fn set_romfs_source(&mut self, src: Box<dyn switch_formats::source::ByteSource>) {
         self.process_mut().romfs = Some(src);
         self.process_mut().romfs_indexes.remove(&None);
     }

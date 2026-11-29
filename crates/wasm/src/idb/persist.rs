@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use switch_core::trace::Level;
-use switch_core::vfs::{Change, Vfs, ENTRY_TYPE_DIR};
+use switch_formats::vfs::{Change, Vfs, ENTRY_TYPE_DIR};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 

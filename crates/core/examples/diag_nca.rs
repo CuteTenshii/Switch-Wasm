@@ -5,7 +5,8 @@
 mod common;
 
 use clap::Parser;
-use switch_core::source::{ByteSource, FileSource};
+use switch_core::source::FileSource;
+use switch_formats::source::ByteSource;
 
 #[derive(Parser)]
 struct Cli {
@@ -28,7 +29,7 @@ fn main() {
         keys.effective_header_key().is_some()
     );
 
-    let nca = match switch_core::nca::Nca::parse_source(&src, Some(&keys)) {
+    let nca = match switch_formats::nca::Nca::parse_source(&src, Some(&keys)) {
         Ok(n) => n,
         Err(e) => {
             println!("parse_source FAILED: {e}");
@@ -97,7 +98,7 @@ fn main() {
         match nca.read_pfs0_section(&src, &keys, idx) {
             Ok(pfs0) => {
                 println!("read_pfs0_section OK: {} bytes", pfs0.len());
-                match switch_core::nsp::Pfs0::parse(&pfs0) {
+                match switch_formats::nsp::Pfs0::parse(&pfs0) {
                     Ok(p) => {
                         for f in &p.files {
                             println!("  exefs file: {} ({} bytes)", f.name, f.size);

@@ -29,8 +29,7 @@ the TypeScript frontend plus the Rust core compiled to `wasm32-unknown-unknown`.
   a `Cpu` only through the `Layout` the core builds (`Cpu::LAYOUT`) and reads
   code through `CodeSource`.
 - `crates/formats`: container formats (PFS0/NSP, XCI, NCA, RomFS, tickets,
-  keys) read through `ByteSource`; failures are `Err(String)`. The core
-  re-exports its modules, so `switch_core::nca` and the like still resolve.
+  keys) read through `ByteSource`; failures are `Err(String)`.
 - `crates/shader`: Maxwell shader decoding, the scalar interpreter the software
   renderer runs, and WGSL translation. It reaches guest memory only through
   sources the core passes in.

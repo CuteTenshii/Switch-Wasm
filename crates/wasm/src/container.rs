@@ -1,9 +1,9 @@
 //! Containers, updates, add-on content, control data and keys.
 
 use switch_core::json;
-use switch_core::nca::{ContentType, Nca};
-use switch_core::source::{ByteSource, Window};
 use switch_core::trace::Level;
+use switch_formats::nca::{ContentType, Nca};
+use switch_formats::source::{ByteSource, Window};
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -42,10 +42,10 @@ pub(crate) fn open_file(
     name: &str,
     promote: impl FnOnce() -> HostSource,
 ) -> Result<String, String> {
-    let files = switch_core::xci::read_container(&src)
+    let files = switch_formats::xci::read_container(&src)
         .map_err(|e| e.to_string())?
         .files;
-    let ncas = switch_core::nca::parse_ncas(&files, &src, &s.keys);
+    let ncas = switch_formats::nca::parse_ncas(&files, &src, &s.keys);
     if let Some(json) = hold_update(s, src, &files, &ncas, name) {
         return Ok(json);
     }
@@ -136,7 +136,7 @@ pub(crate) fn add_archive(s: &mut Session, src: HostSource) -> i32 {
 fn hold_update(
     s: &mut Session,
     src: HostSource,
-    files: &[switch_core::nsp::Pfs0File],
+    files: &[switch_formats::nsp::Pfs0File],
     ncas: &[(usize, Nca)],
     name: &str,
 ) -> Option<String> {
@@ -147,7 +147,7 @@ fn hold_update(
         return None;
     }
     // An update carries its own ticket.
-    let _ = switch_core::ticket::load_bundled_title_key(&mut s.keys, nca, files, &src);
+    let _ = switch_formats::ticket::load_bundled_title_key(&mut s.keys, nca, files, &src);
     let f = &files[*index];
     let program_id = nca.program_id;
     let version = display_version(files, ncas, &src, &s.keys);
@@ -174,10 +174,10 @@ fn hold_update(
 
 /// The NACP display version of the Control NCA among `ncas`, or empty.
 fn display_version<S: ByteSource>(
-    files: &[switch_core::nsp::Pfs0File],
+    files: &[switch_formats::nsp::Pfs0File],
     ncas: &[(usize, Nca)],
     src: &S,
-    keys: &switch_core::keys::KeySet,
+    keys: &switch_formats::keys::KeySet,
 ) -> String {
     read_control(files, ncas, src, keys)
         .map_or_else(String::new, |control| control.nacp.display_version)
@@ -185,10 +185,10 @@ fn display_version<S: ByteSource>(
 
 /// The control data of the Control NCA among `ncas`, if one reads.
 fn read_control<S: ByteSource>(
-    files: &[switch_core::nsp::Pfs0File],
+    files: &[switch_formats::nsp::Pfs0File],
     ncas: &[(usize, Nca)],
     src: &S,
-    keys: &switch_core::keys::KeySet,
+    keys: &switch_formats::keys::KeySet,
 ) -> Option<switch_core::control::Control> {
     let (index, _) = ncas
         .iter()
@@ -230,7 +230,7 @@ pub fn switch_peek_icon() -> Vec<u8> {
 /// neither a container nor an NRO, or holds none of these (as when no `prod.keys` are loaded).
 pub(crate) fn peek<S: ByteSource>(s: &mut Session, src: &S) -> Result<String, String> {
     s.peeked_icon.clear();
-    let files = match switch_core::xci::read_container(src) {
+    let files = match switch_formats::xci::read_container(src) {
         Ok(container) => container.files,
         Err(e) => {
             let control =
@@ -239,9 +239,9 @@ pub(crate) fn peek<S: ByteSource>(s: &mut Session, src: &S) -> Result<String, St
         }
     };
     let mut keys = s.keys.clone();
-    let ncas = switch_core::nca::parse_ncas(&files, src, &keys);
+    let ncas = switch_formats::nca::parse_ncas(&files, src, &keys);
     for (_, nca) in &ncas {
-        let _ = switch_core::ticket::load_bundled_title_key(&mut keys, nca, &files, src);
+        let _ = switch_formats::ticket::load_bundled_title_key(&mut keys, nca, &files, src);
     }
     if let Some((_, program)) = ncas
         .iter()
@@ -307,7 +307,7 @@ fn peeked_title(
 fn hold_dlc(
     s: &mut Session,
     src: HostSource,
-    files: &[switch_core::nsp::Pfs0File],
+    files: &[switch_formats::nsp::Pfs0File],
     ncas: &[(usize, Nca)],
     name: &str,
 ) -> Option<String> {
@@ -328,7 +328,7 @@ fn hold_dlc(
             continue;
         }
         // Each piece carries its own ticket.
-        let _ = switch_core::ticket::load_bundled_title_key(&mut s.keys, nca, files, &src);
+        let _ = switch_formats::ticket::load_bundled_title_key(&mut s.keys, nca, files, &src);
         if nca.romfs_section_index().is_none() {
             continue;
         }
@@ -440,7 +440,7 @@ pub async fn switch_load_control() -> Result<(), String> {
                 "no Control NCA in this container (or its header couldn't be decrypted; load prod.keys)",
             )?;
         let _ =
-            switch_core::ticket::load_bundled_title_key(&mut s.keys, nca, &s.nsp_files, &container);
+            switch_formats::ticket::load_bundled_title_key(&mut s.keys, nca, &s.nsp_files, &container);
         let file = nsp_file_source(s, *index as u32)?;
         switch_core::control::Control::from_source(file, &s.keys)
     }
@@ -525,16 +525,16 @@ pub fn switch_control_icon() -> Vec<u8> {
 pub fn switch_load_keys(prod: Option<Vec<u8>>, title: Option<Vec<u8>>) {
     let s = session();
     let parse = |text: Option<Vec<u8>>| {
-        switch_core::keys::parse_keys_file(&String::from_utf8_lossy(&text.unwrap_or_default()))
+        switch_formats::keys::parse_keys_file(&String::from_utf8_lossy(&text.unwrap_or_default()))
     };
     let prod_entries = parse(prod);
     let title_entries = parse(title);
-    let mut ks = switch_core::keys::keyset_from_prod(&prod_entries);
-    ks.title_keys = switch_core::keys::keyset_from_title(&title_entries);
+    let mut ks = switch_formats::keys::keyset_from_prod(&prod_entries);
+    ks.title_keys = switch_formats::keys::keyset_from_title(&title_entries);
     s.keys = ks;
     // The header key decides which NCAs parse.
     if let Some(container) = s.container {
-        s.ncas = switch_core::nca::parse_ncas(&s.nsp_files, &container, &s.keys);
+        s.ncas = switch_formats::nca::parse_ncas(&s.nsp_files, &container, &s.keys);
     }
     s.last_error.clear();
 }

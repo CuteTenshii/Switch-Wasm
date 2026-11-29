@@ -17,9 +17,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use switch_core::cpu::Cpu;
 use switch_core::gpu::Framebuffer;
-use switch_core::keys::KeySet;
-use switch_core::source::ByteSource;
 use switch_core::trace::Trace;
+use switch_formats::keys::KeySet;
+use switch_formats::source::ByteSource;
 
 /// The font `pl:u` serves when no firmware fonts are registered.
 const FALLBACK_FONT: &[u8] = include_bytes!("../../../../web/font.ttf");
@@ -358,13 +358,14 @@ pub fn keys(prod: impl AsRef<Path>, title: Option<impl AsRef<Path>>) -> KeySet {
             std::process::exit(1)
         }
     };
-    let mut set = switch_core::keys::keyset_from_prod(&switch_core::keys::parse_keys_file(&text));
+    let mut set =
+        switch_formats::keys::keyset_from_prod(&switch_formats::keys::parse_keys_file(&text));
     if let Some(title) = title {
         let title = title.as_ref();
         match fs::read_to_string(title) {
             Ok(text) => {
-                set.title_keys = switch_core::keys::keyset_from_title(
-                    &switch_core::keys::parse_keys_file(&text),
+                set.title_keys = switch_formats::keys::keyset_from_title(
+                    &switch_formats::keys::parse_keys_file(&text),
                 );
             }
             Err(e) => eprintln!(
@@ -547,14 +548,14 @@ impl Target {
 
     /// The target's RomFS and its metadata index, or exit. A bare NCA needs only a RomFS
     /// section, so a firmware data archive opens as well as a program.
-    pub fn romfs(&self) -> (Box<dyn ByteSource>, switch_core::romfs::RomFsIndex) {
+    pub fn romfs(&self) -> (Box<dyn ByteSource>, switch_formats::romfs::RomFsIndex) {
         let path = Path::new(&self.target);
         if !matches!(target_kind(path), Kind::Nca) {
             return self.open().romfs();
         }
         let src = open_source(path);
         let keys = self.keys();
-        let nca = switch_core::nca::Nca::parse_source(&src, Some(&keys))
+        let nca = switch_formats::nca::Nca::parse_source(&src, Some(&keys))
             .unwrap_or_else(|e| die(&format!("{} is not an NCA: {e}", path.display())));
         let Some(section) = nca.romfs_section_index() else {
             die("this NCA has no RomFS section")
@@ -862,10 +863,10 @@ pub fn register_firmware(cpu: &mut Cpu, keys: &KeySet) -> usize {
         let Ok(src) = switch_core::source::FileSource::open(&path) else {
             continue;
         };
-        let Ok(archive) = switch_core::nca::Nca::parse_source(&src, Some(keys)) else {
+        let Ok(archive) = switch_formats::nca::Nca::parse_source(&src, Some(keys)) else {
             continue;
         };
-        use switch_core::nca::ContentType;
+        use switch_formats::nca::ContentType;
         if archive.content_type == ContentType::Program {
             install_firmware_program(cpu, keys, &path, archive);
             continue;
@@ -888,7 +889,12 @@ pub fn register_firmware(cpu: &mut Cpu, keys: &KeySet) -> usize {
 }
 
 /// `switch_add_applet`'s install, over a file; a program that does not open is skipped.
-fn install_firmware_program(cpu: &mut Cpu, keys: &KeySet, path: &Path, nca: switch_core::nca::Nca) {
+fn install_firmware_program(
+    cpu: &mut Cpu,
+    keys: &KeySet,
+    path: &Path,
+    nca: switch_formats::nca::Nca,
+) {
     use std::rc::Rc;
     use switch_core::source::FileSource;
     let Some(exefs_index) = nca.exefs_section_index() else {
@@ -1498,7 +1504,7 @@ pub fn open_control(
             found: 0,
         }),
         Kind::Container => {
-            let pfs0 = switch_core::xci::read_container(&src)?;
+            let pfs0 = switch_formats::xci::read_container(&src)?;
             let Some((index, nca)) =
                 switch_core::control::find_control_nca(&pfs0.files, &src, keys)
             else {
@@ -1508,7 +1514,7 @@ pub fn open_control(
                 )));
             };
             if let Err(e) =
-                switch_core::ticket::load_bundled_title_key(keys, &nca, &pfs0.files, &src)
+                switch_formats::ticket::load_bundled_title_key(keys, &nca, &pfs0.files, &src)
             {
                 eprintln!("no title key for the Control NCA: {e}");
             }
@@ -1521,14 +1527,14 @@ pub fn open_control(
 /// A title's Program NCA, read by range. Nothing is held in memory: a booted ExeFS is
 /// freed once its modules are loaded.
 pub struct Title {
-    pub nca: switch_core::nca::Nca,
+    pub nca: switch_formats::nca::Nca,
     pub keys: KeySet,
     exefs_index: usize,
     /// The container and the Program NCA's extent; each reader opens its own handle.
     path: std::path::PathBuf,
     program: (u64, u64),
     /// The base game, when the NCA above belongs to an [`Update`].
-    base: Option<(std::path::PathBuf, (u64, u64), switch_core::nca::Nca)>,
+    base: Option<(std::path::PathBuf, (u64, u64), switch_formats::nca::Nca)>,
 }
 
 impl Title {
@@ -1577,9 +1583,9 @@ impl Title {
     ) -> Title {
         let path = container.as_ref().to_path_buf();
         let src = open_source(&path);
-        let size = switch_core::source::ByteSource::len(&src);
+        let size = switch_formats::source::ByteSource::len(&src);
         let keys = keys(prod, title);
-        let nca = switch_core::nca::Nca::parse_source(&src, Some(&keys))
+        let nca = switch_formats::nca::Nca::parse_source(&src, Some(&keys))
             .unwrap_or_else(|e| die(&format!("{} is not an NCA: {e}", path.display())));
         Title::finish(path, (0, size), nca, keys, None)
     }
@@ -1587,9 +1593,9 @@ impl Title {
     fn finish(
         path: std::path::PathBuf,
         program: (u64, u64),
-        nca: switch_core::nca::Nca,
+        nca: switch_formats::nca::Nca,
         keys: KeySet,
-        base: Option<(std::path::PathBuf, (u64, u64), switch_core::nca::Nca)>,
+        base: Option<(std::path::PathBuf, (u64, u64), switch_formats::nca::Nca)>,
     ) -> Title {
         let exefs_index = nca
             .exefs_section_index()
@@ -1605,13 +1611,13 @@ impl Title {
     }
 
     /// The ExeFS, decrypted and hash-verified, and its file table; or exit.
-    pub fn exefs(&self) -> (Vec<u8>, switch_core::nsp::Pfs0) {
+    pub fn exefs(&self) -> (Vec<u8>, switch_formats::nsp::Pfs0) {
         let window = program_window(&self.path, self.program.0, self.program.1);
         let exefs = self
             .nca
             .read_pfs0_section(window, &self.keys, self.exefs_index)
             .unwrap_or_else(|e| die(&format!("reading the ExeFS: {e}")));
-        let pfs0 = switch_core::nsp::Pfs0::parse(&exefs)
+        let pfs0 = switch_formats::nsp::Pfs0::parse(&exefs)
             .unwrap_or_else(|e| die(&format!("the ExeFS is not a PFS0: {e}")));
         (exefs, pfs0)
     }
@@ -1640,24 +1646,28 @@ impl Title {
             return;
         }
         let src = open_source(path);
-        let Ok(pfs0) = switch_core::xci::read_container(&src) else {
+        let Ok(pfs0) = switch_formats::xci::read_container(&src) else {
             return;
         };
-        let ncas = switch_core::nca::parse_ncas(&pfs0.files, &src, &self.keys);
+        let ncas = switch_formats::nca::parse_ncas(&pfs0.files, &src, &self.keys);
         let Some((index, nca)) =
-            switch_core::nca::find_html_document(&ncas, &pfs0.files, &src, &self.keys)
+            switch_formats::nca::find_html_document(&ncas, &pfs0.files, &src, &self.keys)
         else {
             return;
         };
         let file = &pfs0.files[*index];
-        let romfs =
-            switch_core::source::Window::new(open_source(path), file.offset, file.size, &file.name)
-                .and_then(|window| {
-                    let section = nca
-                        .romfs_section_index()
-                        .ok_or_else(|| "NCA: no RomFS in this Manual".to_string())?;
-                    nca.romfs_source(window, &self.keys, section)
-                });
+        let romfs = switch_formats::source::Window::new(
+            open_source(path),
+            file.offset,
+            file.size,
+            &file.name,
+        )
+        .and_then(|window| {
+            let section = nca
+                .romfs_section_index()
+                .ok_or_else(|| "NCA: no RomFS in this Manual".to_string())?;
+            nca.romfs_source(window, &self.keys, section)
+        });
         match romfs {
             Ok(romfs) => cpu.set_manual_source(Box::new(romfs)),
             Err(e) => eprintln!("this title's Manual could not be opened: {e}"),
@@ -1670,7 +1680,7 @@ impl Title {
         let window = program_window(&self.path, self.program.0, self.program.1);
         match &self.base {
             Some((base_path, base_program, base_nca)) => Some(
-                switch_core::bktr::patched_romfs_source(
+                switch_formats::bktr::patched_romfs_source(
                     &self.nca,
                     window,
                     base_nca,
@@ -1691,7 +1701,7 @@ impl Title {
     }
 
     /// Open this title's RomFS and read its metadata tables, or exit.
-    pub fn romfs(&self) -> (Box<dyn ByteSource>, switch_core::romfs::RomFsIndex) {
+    pub fn romfs(&self) -> (Box<dyn ByteSource>, switch_formats::romfs::RomFsIndex) {
         match self.romfs_source() {
             Some(Ok(source)) => index_romfs(source),
             Some(Err(e)) => die(&format!("this title's RomFS could not be opened: {e}")),
@@ -1757,7 +1767,7 @@ impl Title {
 /// An update container, named by `--update <path.nsp>`. Its RomFS reads over
 /// the base container's.
 struct Update {
-    nca: switch_core::nca::Nca,
+    nca: switch_formats::nca::Nca,
     path: std::path::PathBuf,
     program: (u64, u64),
 }
@@ -1784,7 +1794,7 @@ pub fn mount_add_on_content(cpu: &mut Cpu, keys: &KeySet) {
     for path in &flags().boot.dlc {
         let path = Path::new(path);
         let src = open_source(path);
-        let pfs0 = match switch_core::xci::read_container(&src) {
+        let pfs0 = match switch_formats::xci::read_container(&src) {
             Ok(pfs0) => pfs0,
             Err(e) => {
                 eprintln!("{} is not a container this reads: {e}", path.display());
@@ -1799,10 +1809,10 @@ pub fn mount_add_on_content(cpu: &mut Cpu, keys: &KeySet) {
             let Ok(window) = pfs0.file_source(&src, index) else {
                 continue;
             };
-            let Ok(nca) = switch_core::nca::Nca::parse_source(&window, Some(&keys)) else {
+            let Ok(nca) = switch_formats::nca::Nca::parse_source(&window, Some(&keys)) else {
                 continue;
             };
-            use switch_core::nca::ContentType;
+            use switch_formats::nca::ContentType;
             if !matches!(
                 nca.content_type,
                 ContentType::Data | ContentType::PublicData
@@ -1810,7 +1820,7 @@ pub fn mount_add_on_content(cpu: &mut Cpu, keys: &KeySet) {
                 continue;
             }
             if let Err(e) =
-                switch_core::ticket::load_bundled_title_key(&mut keys, &nca, &pfs0.files, &src)
+                switch_formats::ticket::load_bundled_title_key(&mut keys, &nca, &pfs0.files, &src)
             {
                 eprintln!("no title key for {}: {e}", file.name);
             }
@@ -1818,7 +1828,7 @@ pub fn mount_add_on_content(cpu: &mut Cpu, keys: &KeySet) {
                 continue;
             };
             // Its own handle: the CPU keeps every archive for the whole run.
-            let owned = match switch_core::source::Window::new(
+            let owned = match switch_formats::source::Window::new(
                 open_source(path),
                 file.offset,
                 file.size,
@@ -1852,9 +1862,9 @@ pub fn mount_add_on_content(cpu: &mut Cpu, keys: &KeySet) {
 
 /// The last Program NCA in a container (an update's target), its header, and
 /// any bundled ticket's title key added to `keys`.
-fn open_program(path: &Path, keys: &mut KeySet) -> ((u64, u64), switch_core::nca::Nca) {
+fn open_program(path: &Path, keys: &mut KeySet) -> ((u64, u64), switch_formats::nca::Nca) {
     let src = open_source(path);
-    let pfs0 = switch_core::xci::read_container(&src).unwrap_or_else(|e| {
+    let pfs0 = switch_formats::xci::read_container(&src).unwrap_or_else(|e| {
         die(&format!(
             "{} is not a container this reads: {e}",
             path.display()
@@ -1868,8 +1878,8 @@ fn open_program(path: &Path, keys: &mut KeySet) -> ((u64, u64), switch_core::nca
         let Ok(window) = pfs0.file_source(&src, index) else {
             continue;
         };
-        match switch_core::nca::Nca::parse_source(&window, Some(&*keys)) {
-            Ok(nca) if nca.content_type == switch_core::nca::ContentType::Program => {
+        match switch_formats::nca::Nca::parse_source(&window, Some(&*keys)) {
+            Ok(nca) if nca.content_type == switch_formats::nca::ContentType::Program => {
                 found = Some((index, file.offset, file.size));
             }
             _ => {}
@@ -1881,10 +1891,10 @@ fn open_program(path: &Path, keys: &mut KeySet) -> ((u64, u64), switch_core::nca
     let window = pfs0
         .file_source(&src, index)
         .unwrap_or_else(|e| die(&format!("window over the program nca: {e}")));
-    let nca = switch_core::nca::Nca::parse_source(&window, Some(&*keys))
+    let nca = switch_formats::nca::Nca::parse_source(&window, Some(&*keys))
         .unwrap_or_else(|e| die(&format!("parsing the program nca: {e}")));
     // Scene releases bundle the ticket next to the content.
-    if let Err(e) = switch_core::ticket::load_bundled_title_key(keys, &nca, &pfs0.files, &src) {
+    if let Err(e) = switch_formats::ticket::load_bundled_title_key(keys, &nca, &pfs0.files, &src) {
         eprintln!("no title key for {}: {e}", path.display());
     }
     ((offset, size), nca)
@@ -1893,8 +1903,8 @@ fn open_program(path: &Path, keys: &mut KeySet) -> ((u64, u64), switch_core::nca
 /// Read a RomFS's metadata tables, or exit.
 fn index_romfs(
     source: Box<dyn ByteSource>,
-) -> (Box<dyn ByteSource>, switch_core::romfs::RomFsIndex) {
-    match switch_core::romfs::RomFsIndex::read(&*source) {
+) -> (Box<dyn ByteSource>, switch_formats::romfs::RomFsIndex) {
+    match switch_formats::romfs::RomFsIndex::read(&*source) {
         Ok(index) => (source, index),
         Err(e) => die(&format!("the RomFS metadata could not be read: {e}")),
     }
@@ -1910,8 +1920,8 @@ fn program_window(
     path: &Path,
     offset: u64,
     size: u64,
-) -> switch_core::source::Window<switch_core::source::FileSource> {
-    switch_core::source::Window::new(open_source(path), offset, size, "program nca")
+) -> switch_formats::source::Window<switch_core::source::FileSource> {
+    switch_formats::source::Window::new(open_source(path), offset, size, "program nca")
         .unwrap_or_else(|e| die(&format!("window over the program nca: {e}")))
 }
 

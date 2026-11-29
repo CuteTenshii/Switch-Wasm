@@ -2,7 +2,7 @@
 //! store anything at all.
 
 use switch_core::cpu::SaveKey;
-use switch_core::vfs::{Vfs, ENTRY_TYPE_FILE};
+use switch_formats::vfs::{Vfs, ENTRY_TYPE_FILE};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::{session, Session, SyncCell};

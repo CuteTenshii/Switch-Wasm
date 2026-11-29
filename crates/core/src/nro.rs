@@ -29,9 +29,9 @@
 //! Offsets are relative to the asset header; absent parts are zeroed.
 
 use crate::mem::Memory;
-use crate::nsp::read_u32;
-use crate::source::ByteSource;
 use crate::{Error, Result};
+use switch_formats::nsp::read_u32;
+use switch_formats::source::ByteSource;
 
 pub const NRO0_MAGIC: u32 = 0x304f524e; // "NRO0"
 pub const NRO2_MAGIC: u32 = 0x32524f4e; // "NRO2"
@@ -211,28 +211,28 @@ impl NroHeader {
         }
         let magic_at = find_magic(data, NRO0_MAGIC).ok_or(Error::BadMagic {
             what: "NRO".into(),
-            found: crate::nsp::read_u32(data, 0),
+            found: switch_formats::nsp::read_u32(data, 0),
         })?;
         let h = magic_at;
-        let magic = crate::nsp::read_u32(data, h);
+        let magic = switch_formats::nsp::read_u32(data, h);
         if magic != NRO0_MAGIC {
             return Err(Error::BadMagic {
                 what: "NRO".into(),
                 found: magic,
             });
         }
-        let version = crate::nsp::read_u32(data, h + 0x04);
+        let version = switch_formats::nsp::read_u32(data, h + 0x04);
         if version > 2 {
             return Err(Error::Nro(format!("unsupported NRO version {}", version)));
         }
-        let text_offset = crate::nsp::read_u32(data, h + 0x10);
-        let text_size = crate::nsp::read_u32(data, h + 0x14);
-        let ro_offset = crate::nsp::read_u32(data, h + 0x18);
-        let ro_size = crate::nsp::read_u32(data, h + 0x1C);
-        let data_offset = crate::nsp::read_u32(data, h + 0x20);
-        let data_size = crate::nsp::read_u32(data, h + 0x24);
+        let text_offset = switch_formats::nsp::read_u32(data, h + 0x10);
+        let text_size = switch_formats::nsp::read_u32(data, h + 0x14);
+        let ro_offset = switch_formats::nsp::read_u32(data, h + 0x18);
+        let ro_size = switch_formats::nsp::read_u32(data, h + 0x1C);
+        let data_offset = switch_formats::nsp::read_u32(data, h + 0x20);
+        let data_size = switch_formats::nsp::read_u32(data, h + 0x24);
 
-        let nro_size = crate::nsp::read_u32(data, h + 0x08);
+        let nro_size = switch_formats::nsp::read_u32(data, h + 0x08);
         if nro_size as usize > data.len() {
             return Err(Error::Nro(format!(
                 "header claims {} bytes but file has {}",
@@ -260,14 +260,14 @@ impl NroHeader {
             magic_offset: h as u32,
             version,
             nro_size,
-            flags: crate::nsp::read_u32(data, h + 0x0C),
+            flags: switch_formats::nsp::read_u32(data, h + 0x0C),
             text_offset,
             text_size,
             ro_offset,
             ro_size,
             data_offset,
             data_size,
-            bss_size: crate::nsp::read_u32(data, h + 0x28),
+            bss_size: switch_formats::nsp::read_u32(data, h + 0x28),
         })
     }
 

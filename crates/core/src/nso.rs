@@ -5,8 +5,8 @@
 
 use crate::mem::Memory;
 use crate::nro::{Segment, NRO_BASE};
-use crate::nsp::read_u32;
 use crate::{Error, Result};
+use switch_formats::nsp::read_u32;
 
 pub const NSO0_MAGIC: u32 = 0x304f_534e; // "NSO0"
 pub const NSO_BASE: u32 = NRO_BASE;
@@ -177,7 +177,7 @@ fn extract_segment(
     }
     let raw = &data[start..end];
     if is_compressed {
-        crate::lz4::decompress_block(raw, seg.decompressed_size as usize)
+        switch_formats::lz4::decompress_block(raw, seg.decompressed_size as usize)
             .map_err(|e| Error::Nso(format!("{} LZ4 decompress failed: {}", name, e)))
     } else {
         Ok(raw.to_vec())

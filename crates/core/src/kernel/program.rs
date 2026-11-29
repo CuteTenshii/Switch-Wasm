@@ -4,12 +4,12 @@
 use std::rc::Rc;
 
 use crate::cpu::*;
-use crate::nca::Nca;
 use crate::npdm::{AddressSpaceType, Npdm};
-use crate::nsp::Pfs0;
-use crate::source::ByteSource;
 use crate::trace::Level;
 use crate::{Error, Result};
+use switch_formats::nca::Nca;
+use switch_formats::nsp::Pfs0;
+use switch_formats::source::ByteSource;
 
 /// ExeFS modules in load order.
 const MODULE_ORDER: &[&str] = &[

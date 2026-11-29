@@ -253,14 +253,14 @@ pub struct Machine {
     /// For the refresh that fires without a present.
     pub(crate) last_vsync_cycles: u64,
     /// System data archives by data id, as sources.
-    pub(crate) data_archives: IdMap<u64, Box<dyn crate::source::ByteSource>>,
+    pub(crate) data_archives: IdMap<u64, Box<dyn switch_formats::source::ByteSource>>,
     /// Save data, by save key.
-    pub(crate) saves: HashMap<SaveKey, crate::vfs::Vfs>,
+    pub(crate) saves: HashMap<SaveKey, switch_formats::vfs::Vfs>,
     /// `(size, journal size)` of each cache storage created this session.
     pub(crate) cache_storage_sizes: HashMap<SaveKey, (i64, i64)>,
-    pub(crate) bis: HashMap<u32, crate::vfs::Vfs>,
+    pub(crate) bis: HashMap<u32, switch_formats::vfs::Vfs>,
     /// What a web applet reads as its caller's Manual: the SD card's `/atmosphere/hbl_html`.
-    pub(crate) manual: crate::vfs::Vfs,
+    pub(crate) manual: switch_formats::vfs::Vfs,
     pub(crate) storage_usage: Option<StorageUsage>,
     pub(crate) storage_usage_wanted: bool,
     /// `SetGlobalAccessLogMode`'s value; round-trips because `nnSdk` reads it at startup.
@@ -385,7 +385,7 @@ pub struct Machine {
     pub(crate) battery_percent: u8,
     pub(crate) battery_charging: bool,
     /// The emulated SD card.
-    pub fs: crate::vfs::Vfs,
+    pub fs: switch_formats::vfs::Vfs,
     pub nv: crate::gpu::nvdrv::NvDrv,
     /// The window buffer queue frames are presented through.
     pub display: crate::display::BufferQueue,
@@ -574,7 +574,7 @@ impl Cpu {
                 saves: HashMap::new(),
                 cache_storage_sizes: HashMap::new(),
                 bis: HashMap::new(),
-                manual: crate::vfs::Vfs::empty(),
+                manual: switch_formats::vfs::Vfs::empty(),
                 storage_usage: None,
                 storage_usage_wanted: false,
                 fs_access_log_mode: 0,
@@ -643,7 +643,7 @@ impl Cpu {
                 net: netbridge::NetBridge::default(),
                 battery_percent: 100,
                 battery_charging: true,
-                fs: crate::vfs::Vfs::new(),
+                fs: switch_formats::vfs::Vfs::new(),
                 nv: crate::gpu::nvdrv::NvDrv::new(),
                 display: crate::display::BufferQueue::new(),
                 last_present_cycles: 0,

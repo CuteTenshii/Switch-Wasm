@@ -1,6 +1,6 @@
-//! [`switch_formats::source`], plus [`FileSource`] for reading containers off the host's disk.
+//! [`FileSource`], a [`ByteSource`] that reads containers off the host's disk.
 
-pub use switch_formats::source::*;
+use switch_formats::source::ByteSource;
 
 /// A source over a file on disk, reading only the requested ranges.
 #[derive(Debug)]

@@ -1,5 +1,5 @@
 //! `fsp-srv` and its objects: `IFileSystem`, `IFile`, `IDirectory`, `IStorage`
-//! and the save-data interfaces. Storage reads stream from a [`crate::source::ByteSource`].
+//! and the save-data interfaces. Storage reads stream from a [`switch_formats::source::ByteSource`].
 
 use crate::cpu::{Cpu, Mount, SaveKey};
 use crate::trace::{Level, Trace};
@@ -476,7 +476,10 @@ impl Cpu {
                                 "[fs] synthesized system data archive {name} ({data_id:016x})"
                             ),
                         );
-                        self.add_data_archive(data_id, Box::new(crate::source::MemSource(image)));
+                        self.add_data_archive(
+                            data_id,
+                            Box::new(switch_formats::source::MemSource(image)),
+                        );
                     }
                 }
                 if !self.data_archives.contains_key(&data_id) {
@@ -662,27 +665,29 @@ impl Cpu {
         }
     }
 
-    fn manual_from_romfs(src: &dyn crate::source::ByteSource) -> Option<crate::vfs::Vfs> {
-        let index = crate::romfs::RomFsIndex::read(src).ok()?;
-        let mut manual = crate::vfs::Vfs::empty();
+    fn manual_from_romfs(
+        src: &dyn switch_formats::source::ByteSource,
+    ) -> Option<switch_formats::vfs::Vfs> {
+        let index = switch_formats::romfs::RomFsIndex::read(src).ok()?;
+        let mut manual = switch_formats::vfs::Vfs::empty();
         for (start, end, path) in index.files() {
             manual.write_file(path, src.read_vec(start, end - start).ok()?);
         }
         Some(manual)
     }
 
-    fn manual_from_hbl_html(&self) -> Option<crate::vfs::Vfs> {
+    fn manual_from_hbl_html(&self) -> Option<switch_formats::vfs::Vfs> {
         const ROOT: &str = "/atmosphere/hbl_html";
-        if self.fs.entry_type(ROOT) != Some(crate::vfs::ENTRY_TYPE_DIR) {
+        if self.fs.entry_type(ROOT) != Some(switch_formats::vfs::ENTRY_TYPE_DIR) {
             return None;
         }
-        let mut manual = crate::vfs::Vfs::empty();
+        let mut manual = switch_formats::vfs::Vfs::empty();
         let mut pending = vec![ROOT.to_owned()];
         while let Some(dir) = pending.pop() {
             for entry in self.fs.read_dir(&dir).unwrap_or_default() {
                 let path = format!("{dir}/{}", entry.name);
                 let target = path.strip_prefix(ROOT).unwrap_or(&path);
-                if entry.kind == crate::vfs::ENTRY_TYPE_DIR {
+                if entry.kind == switch_formats::vfs::ENTRY_TYPE_DIR {
                     manual.create_dir(target);
                     pending.push(path);
                 } else {
@@ -1051,7 +1056,7 @@ impl Cpu {
         if !self.process().romfs_indexes.contains_key(&archive) {
             let index = self
                 .storage_source(archive)
-                .and_then(|src| crate::romfs::RomFsIndex::read(src).ok());
+                .and_then(|src| switch_formats::romfs::RomFsIndex::read(src).ok());
             self.process_mut().romfs_indexes.insert(archive, index);
         }
         let storage = storage_text(archive);
@@ -1074,14 +1079,17 @@ impl Cpu {
         }
     }
 
-    fn storage_source(&self, archive: Option<u64>) -> Option<&dyn crate::source::ByteSource> {
+    fn storage_source(
+        &self,
+        archive: Option<u64>,
+    ) -> Option<&dyn switch_formats::source::ByteSource> {
         match archive {
             Some(id) => self.data_archives.get(&id).map(|b| b.as_ref()),
             None => self.process().romfs.as_deref(),
         }
     }
 
-    /// `IFileSystem` over the SD card or a save in [`crate::vfs`].
+    /// `IFileSystem` over the SD card or a save in [`switch_formats::vfs`].
     pub(crate) fn fs_request(&mut self, tls: u64, cmd_id: Option<u32>, handle: u64) -> Result<()> {
         self.fs_traced(
             "fs",
@@ -1136,7 +1144,9 @@ impl Cpu {
             },
             // OpenFile(u32 mode) -> IFile
             Some(8) => {
-                if self.vfs_for(mount).entry_type(&path) != Some(crate::vfs::ENTRY_TYPE_FILE) {
+                if self.vfs_for(mount).entry_type(&path)
+                    != Some(switch_formats::vfs::ENTRY_TYPE_FILE)
+                {
                     return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
                 }
                 let key = self.reply_with_interface(tls, handle, "fsp-srv-fs-file")?;
@@ -1414,7 +1424,7 @@ mod tests {
         image.extend_from_slice(&dirs);
         image.extend_from_slice(&files);
         image.extend_from_slice(b"<p>");
-        cpu.set_manual_source(Box::new(crate::source::MemSource(image)));
+        cpu.set_manual_source(Box::new(switch_formats::source::MemSource(image)));
         let mut manual = [0u8; 16];
         manual[0] = 4;
         write_request(&mut cpu, 7, &manual);
@@ -1626,7 +1636,7 @@ mod tests {
         assert_eq!(
             cpu.save_data(crate::cpu::SaveKey::shared(SAVE_ID))
                 .and_then(|save| save.entry_type("/settings")),
-            Some(crate::vfs::ENTRY_TYPE_DIR),
+            Some(switch_formats::vfs::ENTRY_TYPE_DIR),
             "the directory should be in the save"
         );
         assert_eq!(
@@ -1644,7 +1654,7 @@ mod tests {
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "GetEntryType");
         assert_eq!(
             cpu.mem.read_u32(TLS + 0x20).unwrap(),
-            u32::from(crate::vfs::ENTRY_TYPE_DIR)
+            u32::from(switch_formats::vfs::ENTRY_TYPE_DIR)
         );
     }
 
@@ -1669,7 +1679,7 @@ mod tests {
         cpu.fs_request(TLS, Some(2), user).unwrap();
         assert_eq!(
             cpu.bis[&30].entry_type("/Album"),
-            Some(crate::vfs::ENTRY_TYPE_DIR)
+            Some(switch_formats::vfs::ENTRY_TYPE_DIR)
         );
         assert_eq!(
             cpu.bis.get(&31).and_then(|vfs| vfs.entry_type("/Album")),
@@ -1905,7 +1915,7 @@ mod tests {
         let cache = crate::cpu::SaveKey::cache_storage(program, 0);
         assert_eq!(
             cpu.save_data(cache).unwrap().entry_type("/blobs"),
-            Some(crate::vfs::ENTRY_TYPE_DIR)
+            Some(switch_formats::vfs::ENTRY_TYPE_DIR)
         );
         assert_eq!(
             cpu.save_data(crate::cpu::SaveKey::shared(program))
@@ -2212,7 +2222,7 @@ mod tests {
         let image = read_storage(&mut cpu, session.unwrap());
         let (_, expected) = super::super::system_archive::synthesize(NG_WORD2).unwrap();
         assert_eq!(image, expected);
-        let romfs = crate::romfs::RomFs::parse(&image).unwrap();
+        let romfs = switch_formats::romfs::RomFs::parse(&image).unwrap();
         assert_eq!(romfs.files().len(), 58);
 
         // Synthesized once: registered, so the second open finds it.
@@ -2233,7 +2243,7 @@ mod tests {
         cpu.mem.map_zero(TLS, 0x200).unwrap();
         cpu.add_data_archive(
             NG_WORD2,
-            Box::new(crate::source::MemSource(b"real".to_vec())),
+            Box::new(switch_formats::source::MemSource(b"real".to_vec())),
         );
         let (result, session) = open_data_storage(&mut cpu, NG_WORD2);
         assert_eq!(result, 0);
