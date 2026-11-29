@@ -9,7 +9,6 @@ use crate::trace::{enabled, Level, Trace};
 use crate::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use switch_h264 as h264;
 use switch_vp9 as vp9;
 
 /// host1x's own class, for syncpoint waits and loads.
@@ -853,9 +852,9 @@ impl MmChannel {
             let _ = mem.read_into(at, &mut buf);
             buf
         };
-        let picture = h264::Picture::parse(&read(
+        let picture = switch_h264::Picture::parse(&read(
             self.address(NVDEC_SET_DRV_PIC_SETUP_OFFSET, device),
-            h264::SETUP_BYTES,
+            switch_h264::SETUP_BYTES,
         ));
         let bitstream = read(
             self.address(NVDEC_SET_IN_BUF_BASE_OFFSET, device),
@@ -873,10 +872,10 @@ impl MmChannel {
                 );
             }
         };
-        let Some(unit) = h264::access_unit(&bitstream) else {
+        let Some(unit) = switch_h264::access_unit(&bitstream) else {
             return refused("no slice in its bitstream");
         };
-        let sets = match h264::parameter_sets(&picture, unit.pps_id) {
+        let sets = match switch_h264::parameter_sets(&picture, unit.pps_id) {
             Ok(sets) => sets,
             Err(why) => return refused(&why),
         };
