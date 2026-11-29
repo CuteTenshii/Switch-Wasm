@@ -433,6 +433,49 @@ fn a_vote_answers_from_the_lanes_that_reached_it() {
     assert!(warp[0].pred(2) && warp[2].pred(2));
 }
 
+/// Lanes that branched apart and stop at different votes vote apart, as hardware runs the
+/// paths one after the other: a leader elected from the ballot is then one of its own lanes.
+#[test]
+fn lanes_stopped_at_different_votes_each_count_only_their_own() {
+    let consts = no_consts();
+    let env = Env::new(&consts, &NoTextures);
+    let vote = Op::Vote {
+        dst: 1,
+        pred: 2,
+        src: Pred {
+            reg: 1,
+            negate: false,
+        },
+        mode: VoteMode::Any,
+    };
+    // `@!p0 bra` to the second vote, at 0x28 past the `sched` word at 0x20.
+    let program = prog_at(&[
+        (
+            Op::Bra { target: 0x28 },
+            Pred {
+                reg: 0,
+                negate: true,
+            },
+        ),
+        (vote, Pred::ALWAYS),
+        (Op::Exit, Pred::ALWAYS),
+        (vote, Pred::ALWAYS),
+        (Op::Exit, Pred::ALWAYS),
+    ]);
+    let mut warp: [Invocation; 4] = std::array::from_fn(|_| Invocation::new());
+    for (lane, invocation) in warp.iter_mut().enumerate() {
+        invocation.set_pred(0, lane < 2);
+        invocation.set_pred(1, true);
+        invocation.begin();
+        assert_eq!(invocation.resume(&program, &env).unwrap(), Halt::Warp);
+    }
+    resolve_warp(&mut warp);
+    assert_eq!(
+        warp.each_ref().map(|lane| lane.reg(1)),
+        [0b0011, 0b0011, 0b1100, 0b1100]
+    );
+}
+
 #[test]
 fn a_shuffle_outside_a_warp_is_an_error_rather_than_a_lane_reading_itself() {
     let consts = no_consts();

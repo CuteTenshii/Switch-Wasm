@@ -204,18 +204,6 @@ fn ffma32i_accumulates_into_its_destination() {
     );
 }
 
-/// A program at real byte offsets so branch targets resolve; slot 0 of each block is `sched`.
-fn prog_at(entries: &[(Op, Pred)]) -> Compiled {
-    let mut p = crate::Program::default();
-    let mut offset = crate::ENTRY_OFFSET;
-    for &(op, pred) in entries {
-        p.insns.push(Instruction { pred, op });
-        p.offsets.push(offset);
-        offset = crate::next_slot(offset);
-    }
-    Compiled::new(&p)
-}
-
 #[test]
 fn a_guard_predicate_skips_the_instruction() {
     // r1 = 1.0 always; r2 = 2.0 only if p0; r3 = 3.0 only if !p0.

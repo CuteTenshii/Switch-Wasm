@@ -391,6 +391,12 @@ impl Invocation {
         }
     }
 
+    /// The instruction last run or being run, as an index into the program: where an error
+    /// stopped it.
+    pub fn pc(&self) -> usize {
+        self.pc
+    }
+
     /// Back to the entry point, keeping registers.
     pub fn begin(&mut self) {
         self.pc = 0;

@@ -17,6 +17,18 @@ fn prog(ops: &[Op]) -> Compiled {
     }
     Compiled::new(&p)
 }
+/// A program at real byte offsets so branch targets resolve; slot 0 of each block is `sched`.
+fn prog_at(entries: &[(Op, Pred)]) -> Compiled {
+    let mut p = crate::Program::default();
+    let mut offset = crate::ENTRY_OFFSET;
+    for &(op, pred) in entries {
+        p.insns.push(Instruction { pred, op });
+        p.offsets.push(offset);
+        offset = crate::next_slot(offset);
+    }
+    Compiled::new(&p)
+}
+
 use std::cell::RefCell;
 
 /// Records what it was asked to sample and returns a fixed colour.

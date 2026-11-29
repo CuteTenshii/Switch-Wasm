@@ -7,19 +7,26 @@ pub const WARP_LANES: usize = 32;
 
 /// Complete every shuffle and vote a warp (in lane order) is suspended on, reading
 /// all sources before writing. A shuffle to a lane the clamp allows but the warp
-/// lacks reads the caller's own value. Votes count only lanes that reached them.
+/// lacks reads the caller's own value. Votes count only lanes that reached the same
+/// vote: lanes stopped at another are on another path, which hardware runs apart.
 pub fn resolve_warp(warp: &mut [Invocation]) {
     let requests: Vec<Option<Exchange>> = warp
         .iter_mut()
         .map(|invocation| invocation.exchange.take())
         .collect();
-    let (mut voters, mut ballot) = (0u32, 0u32);
-    for (lane, request) in requests.iter().enumerate() {
-        if let Some(Exchange::Vote(vote)) = request {
-            voters |= 1 << lane;
-            ballot |= u32::from(vote.holds) << lane;
+    // Each lane's voters and ballot: those of the lanes stopped at its instruction.
+    let tally = |lane: usize| {
+        let (mut voters, mut ballot) = (0u32, 0u32);
+        for (peer, request) in requests.iter().enumerate() {
+            if let Some(Exchange::Vote(vote)) = request {
+                if warp[peer].pc() == warp[lane].pc() {
+                    voters |= 1 << peer;
+                    ballot |= u32::from(vote.holds) << peer;
+                }
+            }
         }
-    }
+        (voters, ballot)
+    };
     let answers: Vec<Option<(u8, u8, u32, bool)>> = requests
         .iter()
         .enumerate()
@@ -34,6 +41,7 @@ pub fn resolve_warp(warp: &mut [Invocation]) {
                 Some((shuffle.dst, shuffle.pred, value, in_bounds))
             }
             Some(Exchange::Vote(vote)) => {
+                let (voters, ballot) = tally(lane);
                 let verdict = match vote.mode {
                     VoteMode::All => ballot == voters,
                     VoteMode::Any => ballot != 0,
