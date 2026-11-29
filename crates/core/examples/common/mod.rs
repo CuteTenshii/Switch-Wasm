@@ -1111,7 +1111,7 @@ pub fn write_ppm(path: impl AsRef<Path>, fb: &Framebuffer) -> usize {
     lit
 }
 
-pub fn report(cpu: &Cpu, run: &Run) {
+pub fn report(cpu: &mut Cpu, run: &Run) {
     if let Some(fault) = &run.fault {
         println!(
             "[fault] at step {} pc={:#x}: {fault}",
@@ -1123,6 +1123,10 @@ pub fn report(cpu: &Cpu, run: &Run) {
         "steps={} frames={} stats={:?}",
         run.steps, cpu.nv.gpu.frames, cpu.nv.gpu.stats
     );
+    // What the engines refused and why, as the page's activity report lists it.
+    for (kind, why, times) in cpu.nv.gpu.take_activity().take_refusals() {
+        println!("refused: {times} {kind:?}: {why}");
+    }
     if cpu.other_core_steps() > 0 {
         println!(
             "other cores retired {} of {} steps",

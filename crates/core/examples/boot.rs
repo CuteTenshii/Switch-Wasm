@@ -120,7 +120,7 @@ fn main() {
 
     let wall = started.elapsed();
     common::stop_cores(&mut cpu, cores);
-    common::report(&cpu, &run);
+    common::report(&mut cpu, &run);
     println!("ran for {:.1}s", wall.as_secs_f64());
     debug.report();
     debug.stop_state(&cpu);

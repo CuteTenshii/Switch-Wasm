@@ -319,7 +319,7 @@ fn main() {
     println!("[bt] {:#x} <- {:x?}", cpu.get_pc(), cpu.backtrace(12));
     print!("{}", cpu.thread_dump());
     common::stop_cores(&mut cpu, cores);
-    common::report(&cpu, &run);
+    common::report(&mut cpu, &run);
     debug.report();
     debug.stop_state(&cpu);
     // The browser's Rendering panel: device draws and fallbacks.
