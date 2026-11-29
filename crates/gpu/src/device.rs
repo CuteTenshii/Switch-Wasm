@@ -260,6 +260,15 @@ impl Gpu {
         self.interleave = interleave;
     }
 
+    /// The device was given WebGPU's subgroups behind wgpu's back, which cannot ask for them in
+    /// a browser: let shaders use them, and compute warp instructions too where the adapter's
+    /// subgroups are always 32 lanes.
+    pub fn grant_subgroups(&mut self) {
+        self.device_features |= wgpu::Features::SUBGROUP;
+        let info = self.adapter.get_info();
+        self.warp_subgroups = (info.subgroup_min_size, info.subgroup_max_size) == (32, 32);
+    }
+
     /// The `--web-limits` flag. See [`Gpu::web_limits`].
     pub fn set_web_limits(&mut self, web_limits: bool) {
         self.web_limits = web_limits;

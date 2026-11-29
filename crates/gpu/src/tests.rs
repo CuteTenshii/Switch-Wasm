@@ -2534,6 +2534,34 @@ fn a_compute_launch_shuffles_and_votes_across_its_warps_on_the_device() {
     assert_eq!(device.output(words as usize), expected);
 }
 
+/// A browser has no subgroups to run warp instructions on, so under `--web-limits` the native
+/// device refuses the same launch rather than running what the page cannot.
+#[test]
+fn web_limits_leave_warp_instructions_off_the_device() {
+    use switch_core::gpu::renderer::Renderer;
+    use switch_core::gpu::testing::{warp_program, ComputeHarness, WARP_THREADS};
+
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    if !gpu.features().contains(wgpu::Features::SUBGROUP) || subgroup_sizes(&gpu) != [32] {
+        return;
+    }
+    gpu.warp_subgroups = true;
+    gpu.set_web_limits(true);
+    let program = warp_program();
+    let mut h = ComputeHarness::new(&program, [1, 1, 1], [WARP_THREADS, 1, 1], WARP_THREADS * 3);
+    let engine = h.engine();
+    assert!(!gpu.dispatch(&engine, &mut h.ctx()).unwrap());
+    assert!(
+        gpu.compute_refusals
+            .keys()
+            .any(|why| why.contains("quad operation outside a fragment shader")),
+        "{:?}",
+        gpu.compute_refusals
+    );
+}
+
 /// What a compute launch only reads stays on the device for the next launch, until the guest
 /// writes over it.
 #[test]

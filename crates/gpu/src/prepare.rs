@@ -798,7 +798,10 @@ impl Gpu {
             subgroups: self.features().contains(wgpu::Features::SUBGROUP),
             // A browser wants the directive; naga rejects it.
             subgroup_enable: cfg!(target_arch = "wasm32"),
-            warp: compute && self.warp_subgroups,
+            // `features` leaves subgroups out under `--web-limits`, as a browser does.
+            warp: compute
+                && self.warp_subgroups
+                && self.features().contains(wgpu::Features::SUBGROUP),
         }
     }
 

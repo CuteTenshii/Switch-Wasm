@@ -19,6 +19,22 @@ const GPU_DEVICE_MSAA = false;
 // readback and corrupt pixels.
 const GPU_INTERLEAVE = false;
 
+// wgpu has no name for WebGPU's subgroups, so it never asks for them; compute kernels need
+// them for warp instructions (Pokémon Legends: Z-A culls with votes and shuffles). Ask on its
+// behalf and say so, for the core to use them.
+if (typeof GPUAdapter !== 'undefined') {
+  // The original method, called with the adapter as `this` below.
+  const requestDevice = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'requestDevice')
+    ?.value as (this: GPUAdapter, descriptor?: GPUDeviceDescriptor) => Promise<GPUDevice>;
+  GPUAdapter.prototype.requestDevice = function (this: GPUAdapter, descriptor?: GPUDeviceDescriptor) {
+    const granted = this.features.has('subgroups');
+    (globalThis as { switchSubgroupsGranted?: boolean }).switchSubgroupsGranted = granted;
+    if (!granted) return requestDevice.call(this, descriptor);
+    const requiredFeatures = [...(descriptor?.requiredFeatures ?? []), 'subgroups' as GPUFeatureName];
+    return requestDevice.call(this, { ...descriptor, requiredFeatures });
+  };
+}
+
 // Lost-device replacements before the rasterizer keeps the session.
 const GPU_REOPENS = 3;
 let gpuReopens = 0;

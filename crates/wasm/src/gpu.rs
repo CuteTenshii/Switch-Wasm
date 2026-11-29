@@ -75,6 +75,10 @@ pub async fn switch_gpu_open(device_msaa: bool, interleave: bool) -> String {
     // Hand over the instance and adapter; see `switch_gpu::Gpu::_instance`.
     let mut gpu = switch_gpu::Gpu::with_device(instance, adapter, device, queue);
     #[cfg(target_arch = "wasm32")]
+    if subgroups_granted() {
+        gpu.grant_subgroups();
+    }
+    #[cfg(target_arch = "wasm32")]
     if let Some(surface) = screen {
         gpu.set_screen(surface);
     }
@@ -82,4 +86,12 @@ pub async fn switch_gpu_open(device_msaa: bool, interleave: bool) -> String {
     gpu.set_interleave(interleave);
     crate::install_gpu(gpu);
     INSTALLED.to_string()
+}
+
+/// Whether the worker's `requestDevice` wrapper added WebGPU's subgroups to the device just
+/// made; see `web/worker/gpu.ts`.
+#[cfg(target_arch = "wasm32")]
+fn subgroups_granted() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"switchSubgroupsGranted".into())
+        .is_ok_and(|granted| granted.is_truthy())
 }

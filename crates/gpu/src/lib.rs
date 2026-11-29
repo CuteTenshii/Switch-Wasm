@@ -1348,15 +1348,29 @@ impl Renderer for Gpu {
         match attempt {
             Ok(()) => {
                 if self.drawn == 0 {
-                    let name = self.adapter.get_info().name;
-                    let adapter = if name.is_empty() {
+                    let info = self.adapter.get_info();
+                    let adapter = if info.name.is_empty() {
                         "an adapter the browser does not name".to_owned()
                     } else {
-                        format!("the adapter \"{name}\"")
+                        format!("the adapter \"{}\"", info.name)
+                    };
+                    let subgroups = if !self.features().contains(wgpu::Features::SUBGROUP) {
+                        "without subgroups".to_owned()
+                    } else {
+                        format!(
+                            "with {}-{} lane subgroups{}",
+                            info.subgroup_min_size,
+                            info.subgroup_max_size,
+                            if self.warp_subgroups {
+                                ", which run warp instructions"
+                            } else {
+                                ", too varied for warp instructions"
+                            }
+                        )
                     };
                     switch_core::trace::emit_at(
                         switch_core::trace::Level::Info,
-                        &format!("[gpu] the device is rendering, on {adapter}"),
+                        &format!("[gpu] the device is rendering, on {adapter} {subgroups}"),
                     );
                 }
                 self.drawn += 1;
