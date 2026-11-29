@@ -422,6 +422,8 @@ pub struct Engine3D {
     pub activity: crate::gpu::activity::GpuActivity,
     /// Texture barriers written so far; see [`Engine3D::texture_barriers`].
     texture_barriers: u64,
+    /// See [`Engine3D::state_serial`].
+    state_serial: u64,
 }
 
 impl Default for Engine3D {

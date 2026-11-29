@@ -9,9 +9,10 @@ use crate::{
     can_blend, dump_wgsl, fit_vertex_buffers, Bound, Feed, Gpu, PipelineKey, Prepared, Render,
     Shape, ABSENT_ATTRIBUTE, ATTRIBUTE_DEFAULTS, DEFAULT_ATTRIBUTE,
 };
-use switch_core::gpu::engine::threed::ShaderStage;
+use switch_core::gpu::engine::threed::{Engine3D, ShaderStage};
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::pipeline::{self as state};
+use switch_core::gpu::upload::read_vertex_array;
 use switch_shader::wgsl::{self, Stage};
 
 impl Gpu {
@@ -21,6 +22,7 @@ impl Gpu {
         p: &Prepared,
         ctx: &mut ExecCtx,
     ) -> std::result::Result<(), String> {
+        self.continuable = None;
         // No vertices, so nothing is uploaded and nothing is drawn.
         if p.count == 0 {
             return Ok(());
@@ -123,6 +125,8 @@ impl Gpu {
 
         // Vertex buffers the shader reads; the stride travels with each buffer.
         let mut feeds: Vec<Feed> = Vec::new();
+        // The array each feed reads, while feeds are not folded together.
+        let mut feed_arrays: Vec<Option<&state::VertexBuffer>> = Vec::new();
         for buffer in &p.state.vertex_buffers {
             let attributes: Vec<wgpu::VertexAttribute> = buffer
                 .attributes
@@ -175,6 +179,7 @@ impl Gpu {
                     stride: widened,
                     step,
                 });
+                feed_arrays.push(Some(buffer));
             }
         }
         // Unbound locations read a constant buffer of the two default vectors.
@@ -198,6 +203,7 @@ impl Gpu {
             })
             .collect();
         if !unfed.is_empty() {
+            feed_arrays.push(None);
             feeds.push(Feed {
                 bytes: std::borrow::Cow::Borrowed(&ATTRIBUTE_DEFAULTS),
                 origin: None,
@@ -212,6 +218,10 @@ impl Gpu {
             .iter()
             .map(|feed| self.vertex_patches(feed))
             .collect::<std::result::Result<_, String>>()?;
+        // Bound in the order fed, each an array's bytes as read, so an instance's element is
+        // what it reads from its arrays.
+        let in_place =
+            patches.iter().all(Vec::is_empty) && feeds.len() <= self.vertex_buffer_limit as usize;
         // Folding rearranges bytes on the CPU, so arrays with patches keep buffers of their own
         // and only the rest are folded into what the limit leaves.
         let (patched, plain): (Vec<_>, Vec<_>) = feeds
@@ -248,6 +258,20 @@ impl Gpu {
                 }
             })
             .collect();
+        let next_arrays: Option<Vec<(usize, state::VertexBuffer)>> = in_place
+            .then(|| {
+                bound
+                    .iter()
+                    .zip(&feed_arrays)
+                    .enumerate()
+                    .filter(|(_, (b, _))| b.step == wgpu::VertexStepMode::Instance)
+                    .map(|(slot, (b, array))| match (array, &b.element) {
+                        (Some(array), Some(_)) => Some((slot, (*array).clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .flatten();
         let (vs_group_layout, vs_group, vs_offsets, vs_constants) =
             timed!(self, bind, self.bind_group(p, ShaderStage::VertexB, 0, ctx))?;
         let (fs_group_layout, fs_group, fs_offsets, fs_constants) = timed!(
@@ -350,7 +374,10 @@ impl Gpu {
             .into_iter()
             .map(|sample_pass| self.pipeline(&recipe, sample_pass))
             .collect();
-        self.encode(p, recipe, &pipelines, &groups, &bound, ctx)
+        if self.encode(p, recipe, &pipelines, &groups, &bound, ctx)? {
+            self.continuable = next_arrays;
+        }
+        Ok(())
     }
 
     /// The pipeline `recipe` describes, drawing only `sample_pass` when given; built once.
@@ -438,6 +465,68 @@ impl Gpu {
     }
 
     /// Record and submit one draw against a built pipeline.
+    /// Widen the held-back draw by the guest's next instance of it, when only `gl_InstanceID` and
+    /// the instanced arrays' elements can differ: see [`NextInstance`]. `false` leaves the draw
+    /// to be prepared.
+    pub(super) fn draw_next_instance(&mut self, engine: &Engine3D, ctx: &ExecCtx) -> bool {
+        let Some(next) = self.next_instance.take() else {
+            return false;
+        };
+        let unchanged = next.as_id == ctx.as_id
+            && next.instance == engine.instance_id()
+            && next.serial == engine.state_serial()
+            && next.draw == engine.last_draw
+            && next.work == crate::other_work(ctx.stats)
+            && next.drawn == self.drawn
+            && self.space.retired_spans.is_empty()
+            && !ctx.mem.has_dirty_gpu();
+        if !unchanged {
+            return false;
+        }
+        let Some(pending) = self.pass.as_ref().and_then(|open| open.pending.as_ref()) else {
+            return false;
+        };
+        if pending.instances.end != next.instance || pending.instanced.len() != next.arrays.len() {
+            return false;
+        }
+        let mut elements = Vec::with_capacity(next.arrays.len());
+        for ((slot, buffer), (held_slot, len, _)) in next.arrays.iter().zip(&pending.instanced) {
+            let element = match read_vertex_array(engine, buffer, None, ctx) {
+                Ok(Some(upload)) if upload.bytes.len() == *len => upload.bytes,
+                _ => return false,
+            };
+            if slot != held_slot {
+                return false;
+            }
+            elements.push(element);
+        }
+        let pending = self
+            .pass
+            .as_mut()
+            .and_then(|open| open.pending.as_mut())
+            .expect("checked above");
+        pending.instances.end += 1;
+        for ((_, _, held), element) in pending.instanced.iter_mut().zip(elements) {
+            held.extend_from_slice(&element);
+        }
+        self.drawn += 1;
+        self.count_route(next.route);
+        self.later_instances += 1;
+        self.instances_merged += 1;
+        self.instances_continued += 1;
+        self.batched_draws += 1;
+        self.next_instance = Some(crate::NextInstance {
+            instance: next.instance.wrapping_add(1),
+            drawn: self.drawn,
+            ..next
+        });
+        if self.batched_draws >= crate::MAX_BATCHED_DRAWS {
+            self.submit_batch();
+        }
+        true
+    }
+
+    /// Record the draw, and say whether it was held back for the next instance to widen.
     fn encode(
         &mut self,
         p: &Prepared,
@@ -446,7 +535,7 @@ impl Gpu {
         groups: &Groups,
         bound: &[Bound],
         ctx: &mut ExecCtx,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<bool, String> {
         let shaders = (recipe.key.vs, recipe.key.fs);
         // Held across the frame.
         let colour_target = match p.color {
@@ -673,6 +762,7 @@ impl Gpu {
                 scratch: scratch.clone(),
             });
         }
+        let held_back;
         let timed = self.pass.as_ref().and_then(|open| open.timed);
         self.note_shaders(timed, || {
             format!("vs {:016x} fs {:016x}", shaders.0, shaders.1)
@@ -852,6 +942,7 @@ impl Gpu {
                     open.pending = Some(call);
                 }
             }
+            held_back = mergeable && !stores;
         }
         if stores {
             self.end_pass();
@@ -878,7 +969,7 @@ impl Gpu {
         if self.batched_draws >= crate::MAX_BATCHED_DRAWS {
             self.submit_batch();
         }
-        Ok(())
+        Ok(held_back)
     }
 
     /// The texture draws into a colour target larger than their depth surface render to, one per

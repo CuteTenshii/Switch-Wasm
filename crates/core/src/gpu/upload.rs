@@ -220,44 +220,7 @@ impl Uploads {
 
         let mut vertex = Vec::new();
         for buffer in &pipeline.vertex_buffers {
-            let array = engine.vertex_array(buffer.index);
-            // One instance per draw, so an instanced array reads one element.
-            let (first, count) = match buffer.step {
-                StepMode::Instance => (engine.instance_id(), 1),
-                StepMode::Vertex => match &index {
-                    // The indices stay as read; the vertices start where the lowest one points.
-                    Some(index) => (
-                        call.vertex_of(index.lowest),
-                        index.highest - index.lowest + 1,
-                    ),
-                    None => (call.first, call.count),
-                },
-            };
-            // A zero stride is one element every vertex reads; only an empty draw reads nothing.
-            if count == 0 {
-                continue;
-            }
-            let length = vertex_span(count, buffer);
-            let start = array.start + u64::from(first) * u64::from(buffer.stride);
-            // `limit` is the last valid byte; reads past it are zero, as on hardware.
-            let inside = match array.limit {
-                0 => length,
-                limit => (limit + 1).saturating_sub(start).min(length),
-            };
-            let mut bytes = if inside == 0 {
-                Vec::new()
-            } else {
-                read_range(ctx, start, inside, "vertex array")?
-            };
-            bytes.resize(length as usize, 0);
-            vertex.push(VertexUpload {
-                array: buffer.index,
-                addr: start,
-                inside,
-                first,
-                stride: buffer.stride,
-                bytes,
-            });
+            vertex.extend(read_vertex_array(engine, buffer, index.as_ref(), ctx)?);
         }
 
         let mut constants = Vec::new();
@@ -312,6 +275,54 @@ impl Uploads {
             textures,
         })
     }
+}
+
+/// The bytes of `buffer`'s array [`Engine3D::last_draw`] reads, given its indices; `None` for
+/// an empty draw. An instanced array reads only the current instance's element.
+pub fn read_vertex_array(
+    engine: &Engine3D,
+    buffer: &VertexBuffer,
+    index: Option<&IndexUpload>,
+    ctx: &ExecCtx,
+) -> Result<Option<VertexUpload>> {
+    let call = engine.last_draw;
+    let array = engine.vertex_array(buffer.index);
+    let (first, count) = match buffer.step {
+        StepMode::Instance => (engine.instance_id(), 1),
+        StepMode::Vertex => match index {
+            // The indices stay as read; the vertices start where the lowest one points.
+            Some(index) => (
+                call.vertex_of(index.lowest),
+                index.highest - index.lowest + 1,
+            ),
+            None => (call.first, call.count),
+        },
+    };
+    // A zero stride is one element every vertex reads; only an empty draw reads nothing.
+    if count == 0 {
+        return Ok(None);
+    }
+    let length = vertex_span(count, buffer);
+    let start = array.start + u64::from(first) * u64::from(buffer.stride);
+    // `limit` is the last valid byte; reads past it are zero, as on hardware.
+    let inside = match array.limit {
+        0 => length,
+        limit => (limit + 1).saturating_sub(start).min(length),
+    };
+    let mut bytes = if inside == 0 {
+        Vec::new()
+    } else {
+        read_range(ctx, start, inside, "vertex array")?
+    };
+    bytes.resize(length as usize, 0);
+    Ok(Some(VertexUpload {
+        array: buffer.index,
+        addr: start,
+        inside,
+        first,
+        stride: buffer.stride,
+        bytes,
+    }))
 }
 
 /// A surface a draw renders into.

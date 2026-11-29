@@ -43,7 +43,15 @@ impl Engine3D {
             bound_constbufs: [[None; CONSTBUF_BANKS]; BIND_SLOTS],
             activity: Default::default(),
             texture_barriers: 0,
+            state_serial: 0,
         }
+    }
+
+    /// Counts the writes that could change what a draw renders, other than the draw's own
+    /// methods: a register written with the value it holds, as instanced draws repeat, is not one.
+    /// Two draws with the same serial and [`Engine3D::last_draw`] differ only by instance.
+    pub fn state_serial(&self) -> u64 {
+        self.state_serial
     }
 
     /// How many texture barriers the guest has written. Until the next one, a draw sampling a
@@ -65,7 +73,9 @@ impl Engine3D {
         }
         let written = arg;
         let arg = self.shadow.filter(method, arg);
+        let held = self.regs.get(method);
         self.regs.set(method, arg);
+        self.state_serial += u64::from(changes_state(method, held != arg));
         match method {
             SHADOW_RAM_CONTROL => self.shadow.control = written,
             MME_INSTRUCTION_RAM_POINTER => self.macros.instruction_ram_pointer = arg,
@@ -423,5 +433,30 @@ impl Engine3D {
                 v.limit
             );
         }
+    }
+}
+
+/// Whether writing `method` may change what the next draw renders; `differs` is whether the
+/// register now holds another value. Plain registers only matter once they differ, the draw's own
+/// methods are compared through [`Engine3D::last_draw`], and the rest act on every write.
+fn changes_state(method: u32, differs: bool) -> bool {
+    match method {
+        VERTEX_BEGIN_GL | VERTEX_END_GL | DRAW_ARRAYS_COUNT | DRAW_ELEMENTS_COUNT => false,
+        DRAW_INDEX_BUFFER32_FIRST..=DRAW_INDEX_BUFFER8_FIRST => false,
+        SHADOW_RAM_CONTROL
+        | MME_INSTRUCTION_RAM_POINTER
+        | MME_INSTRUCTION_RAM_LOAD
+        | MME_START_ADDRESS_RAM_POINTER
+        | MME_START_ADDRESS_RAM_LOAD
+        | SYNCPT_ACTION
+        | CLEAR_BUFFERS
+        | REPORT_SEMAPHORE
+        | FIRMWARE_CALL..=FIRMWARE_CALL_LAST
+        | LOAD_CONSTBUF_OFFSET
+        | LOAD_CONSTBUF_DATA..=LOAD_CONSTBUF_DATA_LAST
+        | BIND..=BIND_LAST
+        | INLINE_FIRST..=INLINE_LAST => true,
+        _ if TEXTURE_BARRIERS.contains(&method) => true,
+        _ => differs,
     }
 }

@@ -1200,3 +1200,67 @@ fn with_the_viewport_scale_offset_off_positions_are_window_coordinates() {
     let identity = engine.viewport_transform();
     assert_eq!((identity.scale, identity.translate), ([1.0; 3], [0.0; 3]));
 }
+
+#[test]
+fn a_register_rewritten_with_the_value_it_holds_leaves_the_state_serial() {
+    let mut h = Harness::new(0x1000);
+    let mut engine = Engine3D::new();
+    let mut ctx = h.ctx();
+    engine.write(0x704, 16, true, &mut ctx).unwrap();
+    let serial = engine.state_serial();
+    engine.write(0x704, 16, true, &mut ctx).unwrap();
+    assert_eq!(engine.state_serial(), serial, "the same value again");
+    engine.write(0x704, 32, true, &mut ctx).unwrap();
+    assert_ne!(engine.state_serial(), serial, "another value");
+}
+
+#[test]
+fn the_methods_of_an_instanced_draw_leave_the_state_serial() {
+    let mut h = Harness::new(0x1000);
+    let mut engine = Engine3D::new();
+    let mut ctx = h.ctx();
+    let serial = engine.state_serial();
+    for begin in [
+        4,
+        4 | VERTEX_BEGIN_INSTANCE_NEXT,
+        4 | VERTEX_BEGIN_INSTANCE_NEXT,
+    ] {
+        engine
+            .write(VERTEX_BEGIN_GL, begin, true, &mut ctx)
+            .unwrap();
+        engine.write(DRAW_ARRAYS_COUNT, 3, true, &mut ctx).unwrap();
+        engine.write(VERTEX_END_GL, 0, true, &mut ctx).unwrap();
+    }
+    assert_eq!(engine.instance_id(), 2);
+    assert_eq!(engine.state_serial(), serial);
+}
+
+#[test]
+fn constant_data_streamed_in_changes_the_state_serial_even_when_it_repeats() {
+    let mut h = Harness::new(0x1000);
+    let base = h.base;
+    let mut engine = Engine3D::new();
+    let mut ctx = h.ctx();
+    engine
+        .write(CONSTBUF_SELECTOR_SIZE, 0x100, true, &mut ctx)
+        .unwrap();
+    engine
+        .write(CONSTBUF_SELECTOR_ADDR, (base >> 32) as u32, true, &mut ctx)
+        .unwrap();
+    engine
+        .write(CONSTBUF_SELECTOR_ADDR + 1, base as u32, true, &mut ctx)
+        .unwrap();
+    engine
+        .write(LOAD_CONSTBUF_OFFSET, 0, true, &mut ctx)
+        .unwrap();
+    engine.write(LOAD_CONSTBUF_DATA, 7, true, &mut ctx).unwrap();
+    let serial = engine.state_serial();
+    engine
+        .write(LOAD_CONSTBUF_OFFSET, 0, true, &mut ctx)
+        .unwrap();
+    assert_ne!(engine.state_serial(), serial, "the cursor moved");
+    let serial = engine.state_serial();
+    engine.write(LOAD_CONSTBUF_DATA, 7, true, &mut ctx).unwrap();
+    assert_ne!(engine.state_serial(), serial, "the same word written again");
+    assert_eq!(ctx.read_u32(base).unwrap(), 7);
+}

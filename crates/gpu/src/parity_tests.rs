@@ -3996,6 +3996,129 @@ fn instances_reading_an_instanced_array_share_a_draw_call_and_each_read_their_ow
     }
 }
 
+/// Write `method` through the engine, as a pushbuffer would.
+fn engine_write(h: &mut Harness, method: u32, arg: u32) {
+    let mut ctx = switch_core::gpu::exec::ExecCtx {
+        mem: &h.mem,
+        vmm: &h.vmm,
+        as_id: h.as_id,
+        host1x: &mut h.host1x,
+        stats: &mut h.stats,
+        trace: false,
+    };
+    h.engine
+        .write(method, arg, true, &mut ctx)
+        .expect("the method write");
+}
+
+const INSTANCE_COLOURS: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 1.0],
+    [0.0, 1.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0, 1.0],
+];
+
+#[test]
+fn instances_after_the_first_are_drawn_without_being_prepared_again() {
+    if device().is_none() {
+        return;
+    }
+    let (_serial, mut gpu) = device().expect("a device");
+    let draws = |h: &mut Harness, renderer: &mut dyn Renderer| {
+        h.depth_target(0x0207);
+        h.triangle([0.0, 0.0, 0.0, 1.0]);
+        h.instanced_colour(0, &INSTANCE_COLOURS);
+        for instance in 0..3 {
+            h.engine.set_instance_id(instance);
+            h.draw_with(renderer).expect("the instance");
+        }
+    };
+    let mut h = Harness::new();
+    draws(&mut h, &mut Software);
+    let want = h.target();
+    let mut h = Harness::new();
+    draws(&mut h, &mut gpu);
+    h.flush_with(&mut gpu);
+    let got = h.target();
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    assert_eq!(got, want, "the colour surface differs");
+    // Always lets the last instance win, so its own element is the one seen.
+    assert!(got.contains(&0xffff_0000), "the third instance's blue");
+    assert_eq!(gpu.instances_merged, 2);
+    assert_eq!(gpu.instances_continued, 2);
+}
+
+#[test]
+fn a_register_changed_between_instances_has_the_next_one_prepared_again() {
+    if device().is_none() {
+        return;
+    }
+    // Moving the instanced array a whole element on has the next instance read the element
+    // after its own, which a continued instance would miss.
+    let element = 16;
+    let (gpu, want, got) = two_instances(
+        |h| {
+            h.depth_target(0x0207);
+            h.triangle([0.0, 0.0, 0.0, 1.0]);
+            h.instanced_colour(0, &INSTANCE_COLOURS);
+        },
+        |h| {
+            let start = h.engine.vertex_array(1).start + element;
+            engine_write(h, 0x706, start as u32);
+        },
+    );
+    assert_eq!(got, want, "the colour surface differs");
+    assert!(
+        got.contains(&0xffff_0000),
+        "instance 1 read the third element"
+    );
+    assert_eq!(gpu.instances_continued, 0);
+}
+
+#[test]
+fn a_register_rewritten_with_its_value_between_instances_still_continues_the_draw() {
+    if device().is_none() {
+        return;
+    }
+    let (gpu, want, got) = two_instances(
+        |h| {
+            h.depth_target(0x0207);
+            h.triangle([0.0, 0.0, 0.0, 1.0]);
+            h.instanced_colour(0, &INSTANCE_COLOURS);
+        },
+        |h| {
+            let start = h.engine.vertex_array(1).start;
+            engine_write(h, 0x706, start as u32);
+        },
+    );
+    assert_eq!(got, want, "the colour surface differs");
+    assert!(
+        got.contains(&0xff00_ff00),
+        "instance 1 read its own element"
+    );
+    assert_eq!(gpu.instances_continued, 1);
+}
+
+#[test]
+fn guest_memory_written_between_instances_has_the_next_one_prepared_again() {
+    if device().is_none() {
+        return;
+    }
+    let (gpu, want, got) = two_instances(
+        |h| {
+            h.depth_target(0x0207);
+            h.triangle([0.0, 0.0, 0.0, 1.0]);
+            h.instanced_colour(0, &INSTANCE_COLOURS);
+        },
+        // The vertices every instance shares, moved off the upper left.
+        |h| {
+            h.write_vertex(0, [1.0, -1.0, 0.0, 1.0], [0.0; 4]);
+        },
+    );
+    assert_eq!(got, want, "the colour surface differs");
+    assert_eq!(gpu.instances_continued, 0);
+}
+
 #[test]
 fn an_instance_with_other_vertices_keeps_its_own_draw_call() {
     if device().is_none() {

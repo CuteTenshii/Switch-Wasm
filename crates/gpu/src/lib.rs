@@ -590,6 +590,33 @@ impl DrawCall {
     }
 }
 
+/// What the draw just recorded leaves for the guest's next instance of it: a draw whose engine
+/// state, call and guest memory are all as they were differs only by `gl_InstanceID` and its
+/// instanced arrays' elements, so it widens the held-back call without being prepared again.
+#[derive(Debug)]
+struct NextInstance {
+    as_id: u32,
+    /// [`Engine3D::state_serial`], and the other engines' work, as the draw left them.
+    serial: u64,
+    work: [u64; 4],
+    draw: switch_core::gpu::engine::threed::DrawCall,
+    /// The instance that continues the call, and [`Gpu::drawn`] once the draw was counted.
+    instance: u32,
+    drawn: u64,
+    route: Render,
+    arrays: Vec<(usize, switch_core::gpu::pipeline::VertexBuffer)>,
+}
+
+/// Work outside the 3D engine that may change what a draw reads.
+fn other_work(stats: &switch_core::gpu::exec::GpuStats) -> [u64; 4] {
+    [
+        stats.submissions,
+        stats.copies,
+        stats.dispatches,
+        stats.clears,
+    ]
+}
+
 /// The state a render pass was last given. Viewport and blend constant compare as floats, so a
 /// NaN only costs a call that was not needed.
 #[derive(Debug, Default)]
@@ -966,6 +993,12 @@ pub struct Gpu {
     /// before them instead of making their own.
     pub later_instances: u64,
     pub instances_merged: u64,
+    /// Merged instances drawn without preparing them again; see [`Gpu::draw_next_instance`].
+    pub instances_continued: u64,
+    /// The instanced arrays the draw just recorded reads, by vertex buffer slot, when the next
+    /// instance can be continued from them: see [`NextInstance`].
+    continuable: Option<Vec<(usize, switch_core::gpu::pipeline::VertexBuffer)>>,
+    next_instance: Option<NextInstance>,
     /// Bind group, buffer, pipeline, viewport, scissor and blend constant calls left out
     /// because the pass already had that state.
     pub pass_calls_skipped: u64,
@@ -1002,7 +1035,7 @@ impl Drop for Gpu {
         eprintln!(
             "[gpu] {} draws rendered, {} fell back, from {} pipelines and {} modules; {} joined \
              the pass before them, {} pass calls left out as already set; {} later instances, \
-             {} merged into the draw before",
+             {} merged into the draw before, {} of them without preparing them again",
             self.drawn,
             self.fallbacks,
             self.pipelines.len(),
@@ -1011,6 +1044,7 @@ impl Drop for Gpu {
             self.pass_calls_skipped,
             self.later_instances,
             self.instances_merged,
+            self.instances_continued,
         );
         if self.expanded + self.multisampled + self.per_pixel > 0 {
             eprintln!(
@@ -1275,6 +1309,17 @@ struct Prepared {
     images: Vec<DrawImage>,
 }
 
+impl Gpu {
+    fn count_route(&mut self, route: Render) {
+        match route {
+            Render::Direct => self.direct += 1,
+            Render::Expanded => self.expanded += 1,
+            Render::Companion(Shape::Multisampled(_)) => self.multisampled += 1,
+            Render::Companion(Shape::PerPixel) => self.per_pixel += 1,
+        }
+    }
+}
+
 /// Whether the rasterizer would only run the draw's vertex shader for what it stores.
 fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> bool {
     switch_core::gpu::raster::only_shades_vertices(engine, ctx).unwrap_or(false)
@@ -1329,6 +1374,9 @@ impl Renderer for Gpu {
             self.flush(ctx)?;
             return self.software.draw(engine, ctx);
         }
+        if self.draw_next_instance(engine, ctx) {
+            return Ok(());
+        }
         self.evict_written(ctx);
         self.texture_barriers = engine.texture_barriers();
         let mut route = None;
@@ -1374,12 +1422,18 @@ impl Renderer for Gpu {
                     );
                 }
                 self.drawn += 1;
-                match route {
-                    Some(Render::Direct) => self.direct += 1,
-                    Some(Render::Expanded) => self.expanded += 1,
-                    Some(Render::Companion(Shape::Multisampled(_))) => self.multisampled += 1,
-                    Some(Render::Companion(Shape::PerPixel)) => self.per_pixel += 1,
-                    None => {}
+                if let Some(route) = route {
+                    self.count_route(route);
+                    self.next_instance = self.continuable.take().map(|arrays| NextInstance {
+                        as_id: ctx.as_id,
+                        serial: engine.state_serial(),
+                        work: other_work(ctx.stats),
+                        draw: engine.last_draw,
+                        instance: engine.instance_id().wrapping_add(1),
+                        drawn: self.drawn,
+                        route,
+                        arrays,
+                    });
                 }
                 return Ok(());
             }
@@ -1657,6 +1711,7 @@ impl Renderer for Gpu {
             .field("passCallsSkipped", self.pass_calls_skipped)
             .field("laterInstances", self.later_instances)
             .field("instancesMerged", self.instances_merged)
+            .field("instancesContinued", self.instances_continued)
             .field("buffersUploaded", self.buffers_uploaded)
             .field("buffersReused", self.buffers_reused)
             .field("computeDispatched", self.compute_dispatched)
