@@ -552,6 +552,11 @@ fn a_warp_shuffle_is_a_quad_operation_where_the_device_has_them() {
     let layout = Layout::of(&translated, Stage::Fragment);
     let source = module(&translated, Stage::Fragment, &layout).unwrap();
     assert!(source.starts_with("enable subgroups;"), "{source}");
+    // Browsers reject quad ops in divergent code unless the module says otherwise.
+    assert!(
+        source.contains("diagnostic(off, subgroup_uniformity);"),
+        "{source}"
+    );
     assert!(!source.contains("dpdxFine"), "{source}");
     assert!(
         source.contains("quad_lane = (u32(input.position.y)"),

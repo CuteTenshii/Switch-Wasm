@@ -147,18 +147,15 @@ fn check_stage(translated: &Translation, stage: Stage, layout: &Layout) -> Resul
 
 /// Directives first, then the lane index.
 fn directives(out: &mut String, translated: &Translation, stage: Stage) {
-    if translated.warp.is_some() && translated.subgroup_enable {
-        out.push_str("enable subgroups;\n\n");
+    let device_quads = translated.quad_swap.is_some() && translated.subgroups;
+    if (translated.warp.is_some() || device_quads) && translated.subgroup_enable {
+        // Guest warp and quad ops run in divergent code, as the hardware allows.
+        out.push_str("enable subgroups;\n");
+        out.push_str("diagnostic(off, subgroup_uniformity);\n\n");
     }
-    if translated.quad_swap.is_some() {
-        if translated.subgroups {
-            if translated.subgroup_enable {
-                out.push_str("enable subgroups;\n\n");
-            }
-        } else {
-            // Derivatives sit inside the dispatch loop, so silence uniformity analysis.
-            out.push_str("diagnostic(off, derivative_uniformity);\n\n");
-        }
+    if translated.quad_swap.is_some() && !translated.subgroups {
+        // Derivatives sit inside the dispatch loop, so silence uniformity analysis.
+        out.push_str("diagnostic(off, derivative_uniformity);\n\n");
     }
     if in_quad(translated, stage) {
         out.push_str("var<private> quad_lane: u32;\n");
