@@ -295,10 +295,89 @@ fn is_terminator(op: Op) -> bool {
     )
 }
 
-/// Each instruction's possible predecessors. A `sync` or `brk` may take any later
-/// target its `ssy` or `pbk` could have pushed, which can only add paths: an extra
-/// path refuses a trace, never confirms a wrong one.
+/// Each instruction's possible predecessors: where the reconvergence stack can be followed,
+/// a `sync`, `brk` or `cont` goes only to the target on top of it, else to every target an
+/// `ssy`, `pbk` or `pcnt` could have pushed. An extra path refuses a trace, never confirms a
+/// wrong one.
 fn predecessors(program: &Compiled) -> Vec<Vec<usize>> {
+    followed_predecessors(program).unwrap_or_else(|| pushed_predecessors(program))
+}
+
+/// The most reconvergence stacks one instruction may be reached with before the walk gives up.
+const MAX_STACKS: usize = 16;
+/// The deepest reconvergence stack the walk follows.
+const MAX_STACK_DEPTH: usize = 16;
+
+/// [`predecessors`] from the reconvergence stacks each instruction can be reached with, kept
+/// as the interpreter keeps them: one stack of targets, pushed by `ssy`, `pbk` and `pcnt` and
+/// popped by `sync`, `brk` and `cont` alike. `None` where the stacks cannot be followed: an
+/// indirect branch with no decoded table, a pop of an empty stack, or more stacks than
+/// [`MAX_STACKS`].
+fn followed_predecessors(program: &Compiled) -> Option<Vec<Vec<usize>>> {
+    let len = program.len();
+    let mut stacks: Vec<BTreeSet<Vec<usize>>> = vec![BTreeSet::new(); len];
+    let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); len];
+    let mut pending = vec![(0usize, Vec::new())];
+    while let Some((at, stack)) = pending.pop() {
+        if at >= len || !stacks[at].insert(stack.clone()) {
+            continue;
+        }
+        if stacks[at].len() > MAX_STACKS {
+            return None;
+        }
+        let mut go = |to: usize, stack: Vec<usize>| {
+            if to < len {
+                before[to].insert(at);
+                pending.push((to, stack));
+            }
+        };
+        let target = match program.target(at) {
+            NO_TARGET => None,
+            target => Some(target as usize),
+        };
+        let falls_through = match program.op(at) {
+            Op::Exit => false,
+            Op::Bra { .. } => {
+                go(target?, stack.clone());
+                false
+            }
+            Op::Ssy { .. } | Op::Pbk { .. } | Op::Pcnt { .. } => {
+                if stack.len() >= MAX_STACK_DEPTH {
+                    return None;
+                }
+                let mut deeper = stack.clone();
+                deeper.push(target?);
+                go(at + 1, deeper);
+                continue;
+            }
+            Op::Sync | Op::Brk | Op::Cont => {
+                let (&to, rest) = stack.split_last()?;
+                go(to, rest.to_vec());
+                false
+            }
+            Op::Brx { .. } => {
+                for &to in program.indirect_targets(at)? {
+                    go(to as usize, stack.clone());
+                }
+                false
+            }
+            _ => true,
+        };
+        if falls_through || program.pred(at) != Pred::ALWAYS {
+            go(at + 1, stack);
+        }
+    }
+    Some(
+        before
+            .into_iter()
+            .map(|from| from.into_iter().collect())
+            .collect(),
+    )
+}
+
+/// [`predecessors`] without following the stack: a `sync` or `brk` may take any later target
+/// its `ssy` or `pbk` could have pushed.
+fn pushed_predecessors(program: &Compiled) -> Vec<Vec<usize>> {
     let len = program.len();
     let targets_of = |wanted: fn(Op) -> bool| -> Vec<usize> {
         (0..len)

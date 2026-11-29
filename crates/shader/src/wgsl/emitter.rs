@@ -9,6 +9,9 @@ use crate::isa::{
 use crate::texture::TextureSlot;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The most register copies a global address is followed back through.
+const MAX_COPIES: usize = 4;
+
 /// A constant bank read at an offset the program computes: all of it.
 pub(super) const ALL_OF_BANK: u32 = u32::MAX;
 
@@ -126,6 +129,77 @@ impl<'a> Emitter<'a> {
     pub(super) fn global_base(&self, at: usize, addr: u8) -> Option<(u8, u16)> {
         self.indexed_global_base(at, addr)
             .or_else(|| self.direct_global_base(at, addr))
+            .or_else(|| self.reaching_global_base(at, addr))
+    }
+
+    /// A descriptor plus an offset, each half written once on every path to the access, with
+    /// other writes of the pair in between on paths that never reach it, as Pokémon Legends:
+    /// Z-A's compute kernels build theirs:
+    ///
+    /// ```text
+    /// iadd.cc r6, r10, c0[0x320]
+    /// iadd.x  r7, RZ, c0[0x324]
+    /// ```
+    ///
+    /// The low half may also be scaled in, `iscadd.cc` or `lea`, and the high half written
+    /// apart from it: only the low word is read back, so the carry it took is not followed.
+    /// Either half may reach the access through register copies.
+    fn reaching_global_base(&self, at: usize, addr: u8) -> Option<(u8, u16)> {
+        let lo = self.writer_through_copies(at, addr)?;
+        let hi = self.writer_through_copies(at, addr.wrapping_add(1))?;
+        let (bank, offset) = match self.program.op(lo) {
+            Op::Iadd {
+                b: Operand::Const { bank, offset },
+                aneg: false,
+                bneg: false,
+                cout: true,
+                ..
+            }
+            | Op::Iscadd {
+                b: Operand::Const { bank, offset },
+                aneg: false,
+                bneg: false,
+                cout: true,
+                ..
+            }
+            | Op::Lea {
+                hi: None,
+                b: Operand::Const { bank, offset },
+                neg: false,
+                ..
+            } => (bank, offset),
+            _ => return None,
+        };
+        match self.program.op(hi) {
+            Op::Iadd {
+                a: RZ,
+                b:
+                    Operand::Const {
+                        bank: hi_bank,
+                        offset: hi_offset,
+                    },
+                aneg: false,
+                bneg: false,
+                cin: true,
+                ..
+            } if hi_bank == bank && hi_offset == offset.wrapping_add(4) => Some((bank, offset)),
+            _ => None,
+        }
+    }
+
+    /// The write `reg` holds at `at`, through up to [`MAX_COPIES`] register copies.
+    fn writer_through_copies(&self, at: usize, reg: u8) -> Option<usize> {
+        let mut writer = self.sole_writer(at, reg)?;
+        for _ in 0..MAX_COPIES {
+            match self.program.op(writer) {
+                Op::Mov {
+                    src: Operand::Reg(src),
+                    ..
+                } if src != RZ => writer = self.sole_writer(writer, src)?,
+                _ => return Some(writer),
+            }
+        }
+        None
     }
 
     /// A descriptor loaded whole into the address pair, read with no index:

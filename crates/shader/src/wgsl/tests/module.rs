@@ -1099,6 +1099,257 @@ fn two_handles_keyed_by_one_first_word_are_refused() {
     );
 }
 
+/// Pokémon Legends: Z-A's compute kernels set the address pair again in each `ssy` region;
+/// an earlier region's `sync` returns to its own target, not to the load after the next region.
+#[test]
+fn a_global_load_after_two_sync_regions_reads_the_descriptor_set_in_the_last() {
+    let mov = |dst, offset| Op::Mov {
+        dst,
+        src: Operand::Const { bank: 1, offset },
+    };
+    let ops = [
+        (Op::Ssy { target: at(4) }, ALWAYS),
+        (mov(0, 0x10), ALWAYS),
+        (mov(1, 0x14), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (Op::Ssy { target: at(8) }, ALWAYS),
+        (mov(0, 0x40), ALWAYS),
+        (mov(1, 0x44), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (
+            Op::Ldg {
+                dst: 2,
+                addr: 0,
+                offset: 0,
+                size: MemSize::B32,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ];
+    assert_eq!(
+        translate(&program(&ops)).unwrap().globals,
+        vec![Global {
+            bank: 1,
+            offset: 0x40,
+            written: false,
+            base: 0,
+        }]
+    );
+}
+
+/// A `cont` pops the stack as `sync` does, so a kernel with loops is followed too.
+#[test]
+fn a_global_load_after_a_continue_and_two_sync_regions_reads_the_last_descriptor() {
+    let mov = |dst, offset| Op::Mov {
+        dst,
+        src: Operand::Const { bank: 1, offset },
+    };
+    let ops = [
+        (Op::Pcnt { target: at(2) }, ALWAYS),
+        (Op::Cont, ALWAYS),
+        (Op::Ssy { target: at(6) }, ALWAYS),
+        (mov(0, 0x10), ALWAYS),
+        (mov(1, 0x14), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (Op::Ssy { target: at(10) }, ALWAYS),
+        (mov(0, 0x40), ALWAYS),
+        (mov(1, 0x44), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (
+            Op::Ldg {
+                dst: 2,
+                addr: 0,
+                offset: 0,
+                size: MemSize::B32,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ];
+    assert_eq!(
+        translate(&program(&ops)).unwrap().globals,
+        vec![Global {
+            bank: 1,
+            offset: 0x40,
+            written: false,
+            base: 0,
+        }]
+    );
+}
+
+/// A `brx` goes to the arms its table names with the stack as it was, so the regions after
+/// it are followed as they are without one.
+#[test]
+fn a_global_load_after_a_brx_and_two_sync_regions_reads_the_last_descriptor() {
+    let mov = |dst, offset| Op::Mov {
+        dst,
+        src: Operand::Const { bank: 1, offset },
+    };
+    let mut indirect = BTreeMap::new();
+    indirect.insert(at(0), vec![at(1), at(2)]);
+    let ops = [
+        (Op::Brx { base: 0, reg: 16 }, ALWAYS),
+        (Op::Nop, ALWAYS),
+        (Op::Ssy { target: at(6) }, ALWAYS),
+        (mov(0, 0x10), ALWAYS),
+        (mov(1, 0x14), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (Op::Ssy { target: at(10) }, ALWAYS),
+        (mov(0, 0x40), ALWAYS),
+        (mov(1, 0x44), ALWAYS),
+        (Op::Sync, ALWAYS),
+        (
+            Op::Ldg {
+                dst: 2,
+                addr: 0,
+                offset: 0,
+                size: MemSize::B32,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ];
+    assert_eq!(
+        translate(&build(&ops, indirect)).unwrap().globals,
+        vec![Global {
+            bank: 1,
+            offset: 0x40,
+            written: false,
+            base: 0,
+        }]
+    );
+}
+
+/// A descriptor plus an offset is traced along the paths that reach the load: a write of the
+/// address register on a path that exits first does not count against it.
+#[test]
+fn a_global_address_rewritten_only_on_a_path_that_exits_reads_its_descriptor() {
+    let ops = [
+        (
+            Op::Iadd {
+                dst: 0,
+                a: 2,
+                aneg: false,
+                b: Operand::Const {
+                    bank: 1,
+                    offset: 0x40,
+                },
+                bneg: false,
+                cin: false,
+                cout: true,
+            },
+            ALWAYS,
+        ),
+        (
+            Op::Iadd {
+                dst: 1,
+                a: RZ,
+                aneg: false,
+                b: Operand::Const {
+                    bank: 1,
+                    offset: 0x44,
+                },
+                bneg: false,
+                cin: true,
+                cout: false,
+            },
+            ALWAYS,
+        ),
+        (Op::Bra { target: at(5) }, IF_P0),
+        (
+            Op::Mov {
+                dst: 0,
+                src: Operand::Reg(3),
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+        (
+            Op::Ldg {
+                dst: 4,
+                addr: 0,
+                offset: 0,
+                size: MemSize::B32,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ];
+    assert_eq!(
+        translate(&program(&ops)).unwrap().globals,
+        vec![Global {
+            bank: 1,
+            offset: 0x40,
+            written: false,
+            base: 0,
+        }]
+    );
+}
+
+/// The low half scaled in by `lea` and the high half copied from where the carry was added,
+/// as Z-A's kernels address a table of 16-byte entries.
+#[test]
+fn a_global_address_scaled_by_lea_with_a_copied_high_half_reads_its_descriptor() {
+    let ops = [
+        (
+            Op::Iadd {
+                dst: 5,
+                a: RZ,
+                aneg: false,
+                b: Operand::Const {
+                    bank: 1,
+                    offset: 0x74,
+                },
+                bneg: false,
+                cin: true,
+                cout: false,
+            },
+            ALWAYS,
+        ),
+        (
+            Op::Lea {
+                dst: 0,
+                a: 2,
+                hi: None,
+                b: Operand::Const {
+                    bank: 1,
+                    offset: 0x70,
+                },
+                neg: false,
+                shift: 4,
+            },
+            ALWAYS,
+        ),
+        (
+            Op::Mov {
+                dst: 1,
+                src: Operand::Reg(5),
+            },
+            ALWAYS,
+        ),
+        (
+            Op::Ldg {
+                dst: 4,
+                addr: 0,
+                offset: 0,
+                size: MemSize::B128,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ];
+    assert_eq!(
+        translate(&program(&ops)).unwrap().globals,
+        vec![Global {
+            bank: 1,
+            offset: 0x70,
+            written: false,
+            base: 0,
+        }]
+    );
+}
+
 #[test]
 fn a_global_load_through_a_descriptor_loaded_whole_reads_that_descriptor() {
     let ldg = Op::Ldg {
