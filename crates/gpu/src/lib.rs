@@ -745,8 +745,10 @@ struct Input {
 /// 8 MiB the arena started over before any came round again.
 const CONSTANT_ARENA_BYTES: u64 = 64 << 20;
 
-/// Past this, every shared vertex and index buffer is dropped.
-const SHARED_BUFFER_BYTES: u64 = 64 << 20;
+/// Past this, every shared vertex and index buffer is dropped. It holds a frame's: Pokémon
+/// Legends: Z-A's draws fetch about 150 MiB of them a frame, and at 64 MiB every frame
+/// uploaded them anew.
+const SHARED_BUFFER_BYTES: u64 = 256 << 20;
 
 /// Past this, every kept input of the address space is dropped.
 const INPUT_CACHE_BYTES: u64 = 256 << 20;
