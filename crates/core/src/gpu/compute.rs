@@ -105,13 +105,31 @@ pub fn dispatch(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
             for x in 0..qmd.cta_raster[0] {
                 shared.borrow_mut().fill(0);
                 env.special.ctaid = [x, y, z];
-                threads.run_cta(&program, &mut env, &qmd)?;
+                threads
+                    .run_cta(&program, &mut env, &qmd)
+                    .map_err(|e| match e {
+                        Error::Gpu(why) => {
+                            Error::Gpu(format!("{why} in the kernel at {program_addr:#x}"))
+                        }
+                        other => other,
+                    })?;
             }
         }
     }
 
     let mut ctx = memory.ctx.borrow_mut();
     release(&qmd, &mut ctx)
+}
+
+/// `error` with the instruction a thread stopped at, so a refused launch names where.
+fn at_instruction(error: switch_shader::Error, program: &Compiled, pc: usize) -> Error {
+    match Error::from(error) {
+        Error::Gpu(why) => Error::Gpu(format!(
+            "{why}, at instruction {pc} ({:#x})",
+            program.offset(pc)
+        )),
+        other => other,
+    }
 }
 
 enum Threads {
@@ -141,7 +159,9 @@ impl Threads {
                 for thread in 0..qmd.threads_per_cta() {
                     env.special.tid = tid(thread, qmd);
                     invocation.reset();
-                    invocation.execute(program, env)?;
+                    invocation
+                        .execute(program, env)
+                        .map_err(|e| at_instruction(e, program, invocation.pc()))?;
                 }
                 Ok(())
             }
@@ -161,7 +181,10 @@ impl Threads {
                         }
                         env.special.lane = thread as u32 % WARP_LANES as u32;
                         env.special.tid = tid(thread as u32, qmd);
-                        match invocation.resume(program, env)? {
+                        let halt = invocation
+                            .resume(program, env)
+                            .map_err(|e| at_instruction(e, program, invocation.pc()))?;
+                        match halt {
                             Halt::Exited => waiting[thread] = false,
                             Halt::Barrier => arrived = true,
                             Halt::Warp => exchanging = true,
