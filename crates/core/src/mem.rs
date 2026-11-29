@@ -1634,6 +1634,18 @@ impl Memory {
         let keep = (!mask).to_le_bytes();
         let set = (value & mask).to_le_bytes();
         let unit = unit as usize;
+        // Bytes that already hold the value are left alone, so nothing watching the page hears of a
+        // write: a backend clearing the same stencil every frame would otherwise drop its caches.
+        let unchanged = self.page_ref(Self::page_index(addr))?[off..off + span]
+            .chunks_exact(unit)
+            .all(|slot| {
+                slot.iter()
+                    .zip(keep.iter().zip(&set))
+                    .all(|(&byte, (&keep, &set))| (byte & keep) | set == byte)
+            });
+        if unchanged {
+            return Ok(());
+        }
         let page = self.page_mut(Self::page_index(addr))?;
         let run = &mut page[off..off + span];
         // A unit at a time in its own width, not bytewise.
@@ -2336,6 +2348,23 @@ mod tests {
         mem.mark_gpu_page(0x1000);
         mem.write_u32(0x1000, 3).unwrap();
         assert_eq!(mem.dirty_gpu_pages().len(), 1);
+    }
+
+    /// A masked fill that leaves every byte as it was is no write to anyone watching.
+    #[test]
+    fn a_merge_that_changes_nothing_leaves_a_watched_page_clean() {
+        let mem = Memory::new();
+        mem.map_zero(0x1000, 0x1000).unwrap();
+        mem.write_u32(0x1000, 0xaabb_cc07).unwrap();
+        mem.mark_gpu_page(0x1000);
+        // The low byte of the first word is 0x07 already; the rest are zero.
+        mem.merge_le(0x1000, 4, 0x07, 0xff, 1).unwrap();
+        mem.merge_le(0x1004, 4, 0, 0xff, 8).unwrap();
+        assert!(!mem.has_dirty_gpu());
+        mem.merge_le(0x1000, 4, 0x08, 0xff, 2).unwrap();
+        assert!(mem.has_dirty_gpu());
+        assert_eq!(mem.read_u32(0x1000).unwrap(), 0xaabb_cc08);
+        assert_eq!(mem.read_u32(0x1004).unwrap(), 0x08);
     }
 
     /// Pages only the GPU backend watches are none of the translator's business.

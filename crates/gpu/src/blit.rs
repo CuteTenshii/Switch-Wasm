@@ -364,14 +364,22 @@ impl Gpu {
         if self.in_flight_overlaps(&span(source)) || self.in_flight_overlaps(&span(target)) {
             return None;
         }
-        let (_, src_bytes) = swizzled_bytes(&blit.src, ctx)?;
-        let picked = picked_stencil(blit, &src_bytes)?;
-        let (dst_cpu, mut dst_bytes) = swizzled_bytes(&blit.dst, ctx)?;
-        if !place_stencil(blit, &picked, &mut dst_bytes) {
-            return None;
-        }
-        self.writing_guest_memory(ctx, |_, ctx| ctx.write_span(dst_cpu, &dst_bytes))
+        let picked = picked_stencil(blit, ctx)?;
+        let placed = placed_stencil(blit, ctx)?;
+        // Only bytes that change are written, so a blit repeated every frame dirties nothing.
+        let changed: Vec<(u64, u8)> = placed
+            .into_iter()
+            .zip(picked)
+            .filter(|&(at, byte)| ctx.mem.read_u8(at).ok() != Some(byte))
+            .collect();
+        if !changed.is_empty() {
+            self.writing_guest_memory(ctx, |_, ctx| {
+                changed
+                    .iter()
+                    .try_for_each(|&(at, byte)| ctx.mem.write_u8(at, byte))
+            })
             .ok()?;
+        }
 
         let pipeline = self.blit_depth_pipeline();
         let parameters = self.buffer(
@@ -487,8 +495,7 @@ impl Gpu {
     /// destination rectangle. Reading the whole source for them was 13% of Pokémon Legends:
     /// Z-A's frames, most of whose moves take a few texels of a 1920x1080 depth surface.
     fn picked_stencil_texture(&mut self, blit: &Blit, ctx: &ExecCtx) -> Option<wgpu::Texture> {
-        let (_, src_bytes) = swizzled_bytes(&blit.src, ctx)?;
-        let picked = picked_stencil(blit, &src_bytes)?;
+        let picked = picked_stencil(blit, ctx)?;
         let (_, _, width, height) = blit.dst_rect;
         let size = wgpu::Extent3d {
             width,
@@ -617,50 +624,49 @@ fn blit_parameters(blit: &Blit, source: &Target, tail: [u32; 2]) -> Vec<u8> {
     bytes
 }
 
-/// A surface's bytes as it lies in guest memory, and their CPU address, when one mapping
-/// holds them all.
-fn swizzled_bytes(surface: &Surface, ctx: &ExecCtx) -> Option<(u64, Vec<u8>)> {
-    let len = surface.size();
-    let cpu = ctx.span(surface.addr, u64::from(len))?;
-    let mut bytes = vec![0u8; len as usize];
-    ctx.read_span(cpu, &mut bytes).ok()?;
-    Some((cpu, bytes))
+/// The CPU address a surface starts at, when one mapping holds all of it.
+fn surface_cpu(surface: &Surface, ctx: &ExecCtx) -> Option<u64> {
+    ctx.span(surface.addr, u64::from(surface.size()))
 }
 
-/// The row and column offsets of each texel of `blit`'s destination rectangle in `surface`,
-/// whose texel is picked from `pick`'s coordinates; the source as the engine samples it, the
-/// destination where it writes.
-fn offsets(
+/// The CPU address of each texel of `blit`'s destination rectangle in `surface`, row by row,
+/// whose texel is picked from `pick`'s coordinates: the source as the engine samples it, the
+/// destination where it writes. `None` when one lies outside the surface.
+fn texel_addresses(
     surface: &Surface,
-    bpp: u32,
     pick: impl Fn(u32, bool) -> u32,
     (width, height): (u32, u32),
-) -> (Vec<usize>, Vec<usize>) {
-    let rows = (0..height)
+    ctx: &ExecCtx,
+) -> Option<Vec<u64>> {
+    let cpu = surface_cpu(surface, ctx)?;
+    let bpp = surface.format.bytes_per_pixel;
+    let rows: Vec<u64> = (0..height)
         .map(|y| {
             surface
                 .layout
-                .row_offset(pick(y, false), surface.width_bytes()) as usize
+                .row_offset(pick(y, false), surface.width_bytes())
+                .into()
         })
         .collect();
-    let columns = (0..width)
-        .map(|x| surface.layout.column_offset(pick(x, true) * bpp) as usize)
+    let columns: Vec<u64> = (0..width)
+        .map(|x| surface.layout.column_offset(pick(x, true) * bpp).into())
         .collect();
-    (rows, columns)
-}
-
-/// Whether every texel the offsets name lies within `len` bytes.
-fn within((rows, columns): &(Vec<usize>, Vec<usize>), len: usize) -> bool {
-    let furthest = |of: &[usize]| of.iter().copied().max().unwrap_or(0);
-    furthest(rows) + furthest(columns) < len
+    let furthest = |of: &[u64]| of.iter().copied().max().unwrap_or(0);
+    if furthest(&rows) + furthest(&columns) >= u64::from(surface.size()) {
+        return None;
+    }
+    Some(
+        rows.iter()
+            .flat_map(|row| columns.iter().map(move |column| cpu + row + column))
+            .collect(),
+    )
 }
 
 /// The stencil byte, the first of an `S8D24` word, of each word `blit` moves, row by row over
-/// its destination rectangle, picking source texels as the engine does. `None` when a word lies
-/// outside `src_bytes`, the source's swizzled bytes.
-fn picked_stencil(blit: &Blit, src_bytes: &[u8]) -> Option<Vec<u8>> {
+/// its destination rectangle, picking source texels as the engine does. Only those bytes are
+/// read: a blit of a few texels out of a full-screen surface is common.
+fn picked_stencil(blit: &Blit, ctx: &ExecCtx) -> Option<Vec<u8>> {
     let src = &blit.src;
-    let (_, _, width, height) = blit.dst_rect;
     let pick = |at: u32, column: bool| {
         let (origin, step, size) = if column {
             (blit.src_origin.0, blit.step.0, src.width)
@@ -669,36 +675,19 @@ fn picked_stencil(blit: &Blit, src_bytes: &[u8]) -> Option<Vec<u8>> {
         };
         ((origin + step * f64::from(at)).max(0.0) as u32).min(size.saturating_sub(1))
     };
-    let picked = offsets(src, src.format.bytes_per_pixel, pick, (width, height));
-    if !within(&picked, src_bytes.len()) {
-        return None;
-    }
-    let (rows, columns) = picked;
-    Some(
-        rows.iter()
-            .flat_map(|row| columns.iter().map(move |column| src_bytes[row + column]))
-            .collect(),
-    )
+    let (_, _, width, height) = blit.dst_rect;
+    texel_addresses(src, pick, (width, height), ctx)?
+        .into_iter()
+        .map(|at| ctx.mem.read_u8(at).ok())
+        .collect()
 }
 
-/// Write `picked`, from [`picked_stencil`], over the stencil bytes of `blit`'s destination
-/// rectangle in `dst_bytes`, the destination's swizzled bytes. False, having written nothing,
-/// when a word lies outside them.
-fn place_stencil(blit: &Blit, picked: &[u8], dst_bytes: &mut [u8]) -> bool {
-    let dst = &blit.dst;
+/// Where [`picked_stencil`]'s bytes go: the stencil byte of each texel of `blit`'s destination
+/// rectangle, in the same order.
+fn placed_stencil(blit: &Blit, ctx: &ExecCtx) -> Option<Vec<u64>> {
     let (x0, y0, width, height) = blit.dst_rect;
     let at = |at: u32, column: bool| if column { x0 + at } else { y0 + at };
-    let placed = offsets(dst, dst.format.bytes_per_pixel, at, (width, height));
-    if !within(&placed, dst_bytes.len()) {
-        return false;
-    }
-    let (rows, columns) = placed;
-    for (row, picked) in rows.iter().zip(picked.chunks_exact(width as usize)) {
-        for (column, &byte) in columns.iter().zip(picked) {
-            dst_bytes[row + column] = byte;
-        }
-    }
-    true
+    texel_addresses(&blit.dst, at, (width, height), ctx)
 }
 
 /// Whether the engine runs `blit` as a move of whole words into `target`, which holds bytes.

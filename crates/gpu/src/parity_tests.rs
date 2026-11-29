@@ -5086,6 +5086,18 @@ fn depth_words_moved_at_half_size_agree_with_the_engine(into_depth: bool) {
         in_flight,
         "the move asked for nothing back"
     );
+    if into_depth {
+        // The same move again finds its stencil in place and writes nothing over it, so
+        // nothing watching the copy's pages hears of a write.
+        let at = h.base + COPY;
+        let copy = h.ctx().span(at, 1).expect("the copy is mapped");
+        h.mem.mark_code_page(copy);
+        assert_eq!(gpu.blit_on_device(&blit, &mut h.ctx()), BlitRoute::Done);
+        assert!(
+            !h.mem.has_dirty_code(0),
+            "the repeated move wrote guest memory"
+        );
+    }
     h.flush_with(&mut gpu);
     assert_eq!(copy_words(&mut h), expected);
 }
