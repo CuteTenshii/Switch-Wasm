@@ -23,6 +23,9 @@ struct Counters {
     clears_elided: u64,
     copies: u64,
     dispatches: u64,
+    pushbuffer_syncs: u64,
+    parks: u64,
+    indirect_draws: u64,
     fs_failures: u64,
     audio: AudioActivity,
     /// `HidNpadStyleTag` bits: what the title accepts (0 before it says) and the pad's style.
@@ -40,6 +43,9 @@ impl Counters {
             clears_elided: gpu.stats.clears_elided,
             copies: gpu.stats.copies,
             dispatches: gpu.stats.dispatches,
+            pushbuffer_syncs: gpu.stats.pushbuffer_syncs,
+            parks: gpu.stats.parks,
+            indirect_draws: gpu.stats.indirect_draws,
             fs_failures: cpu.fs_activity.failures,
             audio: cpu.audio_activity(),
             input: cpu.npad_styles(),
@@ -272,6 +278,9 @@ fn gpu(before: &Counters, now: &Counters, seconds: f64, surfaces: Vec<(Kind, Tal
     let elided = delta(now.clears_elided, before.clears_elided);
     let copies = delta(now.copies, before.copies);
     let dispatches = delta(now.dispatches, before.dispatches);
+    let synced = delta(now.pushbuffer_syncs, before.pushbuffer_syncs);
+    let parks = delta(now.parks, before.parks);
+    let indirect = delta(now.indirect_draws, before.indirect_draws);
     let rate = if seconds > 0.0 {
         format!(" ({:.1}/s)", frames as f64 / seconds)
     } else {
@@ -290,6 +299,12 @@ fn gpu(before: &Counters, now: &Counters, seconds: f64, surfaces: Vec<(Kind, Tal
         (clears > 0).then(|| count(clears, "clear") + &elided),
         (copies > 0).then(|| count_as(copies, "copy", "copies")),
         (dispatches > 0).then(|| count_as(dispatches, "compute dispatch", "compute dispatches")),
+        (indirect > 0).then(|| count(indirect, "indirect draw") + " from held arguments"),
+        // Each waited for the device to hand back what it held, a round trip a frame pays.
+        (synced > 0)
+            .then(|| count_as(synced, "pushbuffer entry", "pushbuffer entries") + " synced first"),
+        // A submission waiting on the device holds up the thread that made it.
+        (parks > 0).then(|| count(parks, "submission") + " waited for readbacks"),
     ]);
     if !line.is_empty() {
         let level = if skipped > 0 {

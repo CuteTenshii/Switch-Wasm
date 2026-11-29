@@ -297,6 +297,15 @@ impl Engine3D {
         })
     }
 
+    /// See [`Renderer::holds_newer`].
+    pub fn renderer_holds_newer(
+        &mut self,
+        ranges: &[std::ops::Range<u64>],
+        ctx: &mut ExecCtx,
+    ) -> bool {
+        self.with_renderer(ctx, |renderer, _, ctx| renderer.holds_newer(ranges, ctx))
+    }
+
     /// See [`Renderer::blit`].
     pub fn blit_on_renderer(
         &mut self,

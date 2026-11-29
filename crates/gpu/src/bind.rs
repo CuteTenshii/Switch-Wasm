@@ -2047,7 +2047,7 @@ impl Gpu {
     }
 
     /// Put guest memory on the device for atomics to work on, owed back at the next flush.
-    fn hold_global(&mut self, address: u64, bytes: &[u8]) -> wgpu::Buffer {
+    pub(super) fn hold_global(&mut self, address: u64, bytes: &[u8]) -> wgpu::Buffer {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("written global"),
             size: bytes.len() as u64,

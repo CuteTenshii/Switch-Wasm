@@ -454,6 +454,7 @@ fn an_indexed_draw_reads_its_vertices_through_the_index_buffer() {
         indexed: true,
         index_format: 1,
         base_vertex: 0,
+        indirect: false,
     };
 
     let mut host1x = Host1x::new();
@@ -522,6 +523,7 @@ fn a_base_vertex_moves_every_index_along_the_vertex_buffer() {
         indexed: true,
         index_format: 1,
         base_vertex: 3,
+        indirect: false,
     };
 
     let mut host1x = Host1x::new();
@@ -685,6 +687,7 @@ fn a_points_draw_lands_what_its_vertex_shader_stores() {
         indexed: false,
         index_format: 0,
         base_vertex: 0,
+        indirect: false,
     };
     {
         let ctx = ExecCtx {

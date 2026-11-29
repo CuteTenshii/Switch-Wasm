@@ -133,6 +133,25 @@ impl MacroEngine {
         self.pending
     }
 
+    /// An FNV-1a hash of the `len` instruction words from `slot`'s entry, which names the
+    /// program a title loaded there.
+    pub fn program_hash(&self, slot: u32, len: usize) -> Option<u64> {
+        let start = *self.start_addresses.get(slot as usize)? as usize;
+        let words = self.instruction_ram.get(start..start.checked_add(len)?)?;
+        Some(fnv1a(words))
+    }
+
+    /// The arguments collected for the pending macro so far.
+    pub fn pending_args(&self) -> &[u32] {
+        &self.args
+    }
+
+    /// Drop the pending macro without running it, for a caller that did its work instead.
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
+        self.args.clear();
+    }
+
     pub fn run<H: MacroHost + ?Sized>(&mut self, host: &mut H) -> Result<()> {
         let slot = match self.pending.take() {
             Some(slot) => slot,
@@ -406,6 +425,16 @@ impl MacroState<'_> {
 /// The sign-extended 18-bit immediate in bits 14..31.
 fn imm(word: u32) -> i32 {
     (word as i32) >> 14
+}
+
+/// FNV-1a over the words' little-endian bytes.
+fn fnv1a(words: &[u32]) -> u64 {
+    words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 pub fn disasm(word: u32) -> String {

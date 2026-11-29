@@ -5,18 +5,20 @@ use super::{
     CLEAR_BUFFERS, COLOR_MASK, COLOR_MASK_ALL, COLOR_TARGETS, CONSTBUF_BANKS,
     CONSTBUF_SELECTOR_ADDR, CONSTBUF_SELECTOR_SIZE, DRAW_ARRAYS_COUNT, DRAW_ELEMENTS_COUNT,
     DRAW_INDEX_BUFFER32_FIRST, DRAW_INDEX_BUFFER8_FIRST, FIRMWARE_CALL, FIRMWARE_CALL_LAST,
-    GLOBAL_BASE_VERTEX_INDEX, INLINE_FIRST, INLINE_LAST, LOAD_CONSTBUF_DATA,
+    GLOBAL_BASE_INSTANCE_INDEX, GLOBAL_BASE_VERTEX_INDEX, INDEXED_INDIRECT_MACROS, INDEX_ARRAY_END,
+    INDIRECT_BASE_CONSTANTS, INDIRECT_INSTANCE_MASK, INLINE_FIRST, INLINE_LAST, LOAD_CONSTBUF_DATA,
     LOAD_CONSTBUF_DATA_LAST, LOAD_CONSTBUF_OFFSET, MME_FIRMWARE_ARGS, MME_INSTRUCTION_RAM_LOAD,
     MME_INSTRUCTION_RAM_POINTER, MME_START_ADDRESS_RAM_LOAD, MME_START_ADDRESS_RAM_POINTER,
     PRIMITIVE_TOPOLOGY_CONTROL, REPORT_SEMAPHORE, REPORT_SEMAPHORE_OFFSET,
     REPORT_SEMAPHORE_PAYLOAD, SET_PRIMITIVE_TOPOLOGY, SHADOW_RAM_CONTROL, SYNCPT_ACTION,
-    TEXTURE_BARRIERS, VERTEX_BEGIN_GL, VERTEX_BEGIN_INSTANCE_NEXT, VERTEX_END_GL,
+    TEXTURE_BARRIERS, VERTEX_BEGIN_GL, VERTEX_BEGIN_INSTANCE_NEXT, VERTEX_END_GL, VERTEX_ID_BASE,
     VIEWPORT_SCALE_OFFSET,
 };
 use crate::gpu::engine::{field, Registers, REGISTER_COUNT};
 use crate::gpu::exec::ExecCtx;
 use crate::gpu::macro_engine::{MacroEngine, MacroHost, MacroWrite, MACRO_METHODS_START};
 use crate::gpu::renderer::Software;
+use crate::gpu::upload::indirect_span;
 use crate::{Error, Result};
 
 impl Engine3D {
@@ -36,6 +38,7 @@ impl Engine3D {
             instance_id: 0,
             traced_regs: None,
             macros: MacroEngine::new(),
+            indexed_indirect_macros: INDEXED_INDIRECT_MACROS.to_vec(),
             inline: crate::gpu::engine::inline::EngineInline::new(),
             last_draw: DrawCall::default(),
             depth_fill: std::cell::RefCell::new(None),
@@ -241,6 +244,7 @@ impl Engine3D {
             indexed: false,
             index_format: 0,
             base_vertex: 0,
+            indirect: false,
         };
         ctx.stats.draws += 1;
         self.trace_reg_diff();
@@ -256,11 +260,89 @@ impl Engine3D {
             indexed: true,
             index_format: self.regs.get(0x5F6),
             base_vertex: self.regs.get(GLOBAL_BASE_VERTEX_INDEX) as i32,
+            indirect: false,
         };
         ctx.stats.draws += 1;
         self.trace_reg_diff();
         self.rasterize_or_log(ctx);
         Ok(())
+    }
+
+    /// The pending macro is a known indexed indirect draw whose five arguments are the words at
+    /// GPU address `args`, which the backend holds newer than guest memory: the backend draws
+    /// from them where they are, and the engine is left as the macro leaves it. Whether it
+    /// drew; if not, nothing changed and the caller brings the words back for the macro.
+    pub fn draw_held_indirect(&mut self, args: u64, ctx: &mut ExecCtx) -> Result<bool> {
+        let Some(slot) = self.macros.pending_slot() else {
+            return Ok(false);
+        };
+        let known = self
+            .indexed_indirect_macros
+            .iter()
+            .any(|&(len, hash)| self.macros.program_hash(slot, len) == Some(hash));
+        // Only the primitive arrives before the five; a mask dropping instances stays the macro's.
+        if !known
+            || self.macros.pending_args().len() != 1
+            || self.regs.get(INDIRECT_INSTANCE_MASK) != u32::MAX
+        {
+            return Ok(false);
+        }
+        let begin = self.macros.pending_args()[0];
+        let constants = self.regs.iova(CONSTBUF_SELECTOR_ADDR) + u64::from(INDIRECT_BASE_CONSTANTS);
+        // The first index and count are the backend's: every index the buffer holds may be read.
+        let index_format = self.regs.get(0x5F6);
+        let width = match index_format {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => return Ok(false),
+        };
+        let start = self.index_array_start();
+        let Some(span) = indirect_span(start, self.regs.iova(INDEX_ARRAY_END), ctx) else {
+            return Ok(false);
+        };
+        let Some(count) = u32::try_from(span / width).ok().filter(|&count| count > 0) else {
+            return Ok(false);
+        };
+        let before = (
+            self.last_draw,
+            self.instance_id,
+            self.regs.get(VERTEX_BEGIN_GL),
+        );
+        self.regs.set(VERTEX_BEGIN_GL, begin);
+        self.instance_id = 0;
+        self.last_draw = DrawCall {
+            primitive: field(begin, 0, 15),
+            first: 0,
+            count,
+            indexed: true,
+            index_format,
+            base_vertex: 0,
+            indirect: true,
+        };
+        let drew = self.with_renderer(ctx, |renderer, engine, ctx| {
+            renderer.draw_indexed_indirect(engine, args, constants, ctx)
+        })?;
+        if !drew {
+            (self.last_draw, self.instance_id) = (before.0, before.1);
+            self.regs.set(VERTEX_BEGIN_GL, before.2);
+            return Ok(false);
+        }
+        ctx.stats.draws += 1;
+        ctx.stats.macros += 1;
+        self.macros.discard_pending();
+        // What the macro leaves behind once its draws are done.
+        for method in [
+            VERTEX_ID_BASE,
+            GLOBAL_BASE_VERTEX_INDEX,
+            GLOBAL_BASE_INSTANCE_INDEX,
+        ] {
+            self.write(method, 0, true, ctx)?;
+        }
+        self.write(LOAD_CONSTBUF_OFFSET, INDIRECT_BASE_CONSTANTS, true, ctx)?;
+        self.write(LOAD_CONSTBUF_DATA, 0, false, ctx)?;
+        self.write(LOAD_CONSTBUF_DATA + 1, 0, true, ctx)?;
+        Ok(true)
     }
 
     /// One of the one-word indexed draws over the index buffer `SET_INDEX_BUFFER_*` describes.
@@ -275,6 +357,7 @@ impl Engine3D {
             indexed: true,
             index_format: self.regs.get(0x5F6),
             base_vertex: self.regs.get(GLOBAL_BASE_VERTEX_INDEX) as i32,
+            indirect: false,
         };
         ctx.stats.draws += 1;
         self.trace_reg_diff();

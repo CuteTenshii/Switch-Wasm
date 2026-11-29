@@ -315,7 +315,25 @@ impl Gpu {
         self.space.texture_cache = cache;
         self.space.held = held;
         self.texture_hits += hits;
-        let uploads = uploads.map_err(|e| format!("{e:?}"))?;
+        let mut uploads = uploads.map_err(|e| format!("{e:?}"))?;
+        // An indirect draw's pools are bounded by their mapping alone; what shaders wrote past
+        // them on the device is no part of them.
+        if self.indirect.is_some() {
+            if let Some((addr, len)) = uploads.indirect_index.as_mut() {
+                *len = self.unheld_run(*addr, *len);
+            }
+            for vertex in uploads.vertex.iter_mut().filter(|v| v.bytes.is_empty()) {
+                vertex.inside = self.unheld_run(vertex.addr, vertex.inside);
+            }
+            let emptied = uploads.indirect_index.is_some_and(|(_, len)| len == 0)
+                || uploads
+                    .vertex
+                    .iter()
+                    .any(|v| v.bytes.is_empty() && v.inside == 0);
+            if emptied {
+                return Err("an indirect draw's pool starts in memory shaders wrote".into());
+            }
+        }
         for upload in &uploads.textures {
             self.hold_at_sampled_size(upload, ctx)
                 .map_err(|e| format!("{e:?}"))?;
@@ -330,7 +348,10 @@ impl Gpu {
                 _ => 4,
             };
             let start = engine.index_array_start() + u64::from(call.first) * width;
-            let indices = start..start + u64::from(call.count) * width;
+            let indices = match uploads.indirect_index {
+                Some((addr, len)) => addr..addr + len,
+                None => start..start + u64::from(call.count) * width,
+            };
             if !self.no_global_in(std::slice::from_ref(&indices)) {
                 return Err("reads indices a compute launch wrote on the device".into());
             }
@@ -344,7 +365,20 @@ impl Gpu {
                 };
                 // `pack_banks` keeps whole words.
                 let len = constants.bytes.len() as u64 & !3;
-                self.patches_over(addr..addr + len, "constants")
+                let mut patches = self.patches_over(addr..addr + len, "constants")?;
+                // An indirect draw's base vertex and instance, which its macro leaves for the
+                // shaders in this bank, are the device's to fill in.
+                if let Some(args) = &self.indirect {
+                    if addr <= args.constants && args.constants + 8 <= addr + len {
+                        patches.push(crate::Patch {
+                            source: args.held.clone(),
+                            from: args.offset + 12,
+                            to: args.constants - addr,
+                            len: 8,
+                        });
+                    }
+                }
+                Ok(patches)
             })
             .collect::<std::result::Result<Vec<_>, String>>()?;
         self.uploaded.add_but_textures(&uploads);

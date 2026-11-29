@@ -654,6 +654,7 @@ fn draw_arrays_records_the_call() {
             indexed: false,
             index_format: 0,
             base_vertex: 0,
+            indirect: false,
         }
     );
     assert_eq!(h.stats.draws, 1);

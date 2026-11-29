@@ -2784,6 +2784,56 @@ fn a_draw_reads_constants_a_compute_launch_wrote_on_the_device() {
     assert_eq!(h.target(), expected);
 }
 
+/// Words a compute launch wrote on the device are newer than guest memory until synced, as a
+/// pushbuffer of indirect draw arguments the channel is about to read needs to know.
+#[test]
+fn words_a_compute_launch_wrote_are_held_newer_until_synced() {
+    use switch_core::gpu::renderer::{Flush, Renderer};
+    use switch_core::gpu::testing::{copy_program, write_launch, Harness};
+
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    const WORDS: u32 = 4;
+    let mut h = Harness::new();
+    let (written, staged, launch) = (h.base + 0x1500, h.base + 0x1000, h.base + 0x800);
+    let mut ctx = h.ctx();
+    for i in 0..WORDS {
+        ctx.write_u32(staged + u64::from(i) * 4, 0x100 + i).unwrap();
+    }
+    let engine = write_launch(
+        &mut ctx,
+        launch,
+        &copy_program(),
+        [1, 1, 1],
+        [WORDS, 1, 1],
+        &[
+            (0x40, written as u32),
+            (0x44, (written >> 32) as u32),
+            (0x48, WORDS * 4),
+            (0x60, staged as u32),
+            (0x64, (staged >> 32) as u32),
+            (0x68, WORDS * 4),
+        ],
+    );
+    assert!(gpu.dispatch(&engine, &mut ctx).unwrap());
+    let range = written..written + u64::from(WORDS) * 4;
+    assert!(gpu.holds_newer(std::slice::from_ref(&range), &mut ctx));
+    assert!(
+        !gpu.holds_newer(std::slice::from_ref(&(launch..launch + 4)), &mut ctx),
+        "nothing else is held"
+    );
+    let mut synced = gpu
+        .sync_ranges(std::slice::from_ref(&range), &[], &mut ctx)
+        .unwrap();
+    while synced == Flush::Pending {
+        synced = gpu
+            .sync_ranges(std::slice::from_ref(&range), &[], &mut ctx)
+            .unwrap();
+    }
+    assert_eq!(ctx.read_u32(written + 4).unwrap(), 0x101);
+}
+
 /// An indexed constant read past the end of its bank is zero on the device, though the next
 /// bank sits right behind it in the buffer the device reads.
 #[test]

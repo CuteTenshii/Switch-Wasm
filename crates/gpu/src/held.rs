@@ -1274,7 +1274,66 @@ impl Gpu {
             }
             self.ask_for_globals_where(|span| touches(span, read) || touches(span, written));
         });
-        self.wait_and_land(ctx)
+        self.land_needed(ctx, |span| touches(span, read) || touches(span, written))
+    }
+
+    /// [`Gpu::wait_and_land`] for a sync of some ranges: land what is ready, oldest first up to
+    /// the first still mapping, and wait only while a readback in flight touches what `needed`
+    /// names. Readbacks asked for other reasons, such as a scan-out, no longer hold it up.
+    fn land_needed(
+        &mut self,
+        ctx: &mut ExecCtx,
+        needed: impl Fn(&std::ops::Range<u64>) -> bool,
+    ) -> Result<Flush> {
+        if self.space.pending.is_empty() {
+            return Ok(Flush::Done);
+        }
+        let _ = timed!(self, flush_wait, {
+            if self.defer_readbacks {
+                self.device.poll(wgpu::PollType::Poll)
+            } else {
+                self.device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(5)),
+                })
+            }
+        });
+        use std::sync::atomic::Ordering;
+        // In order, so an older readback of the same memory never lands over a newer one.
+        let ready = self
+            .space
+            .pending
+            .iter()
+            .take_while(|p| p.state.load(Ordering::Acquire) != MAP_WAITING)
+            .count();
+        let landing: Vec<Pending> = self.space.pending.drain(..ready).collect();
+        timed!(self, flush_land, {
+            for pending in landing {
+                if pending.state.load(Ordering::Acquire) == MAP_FAILED {
+                    pending.destroy();
+                    return Err(Error::Gpu(match self.device_error() {
+                        Some(e) => format!("the readback was not mapped: {e}"),
+                        None => "the readback was not mapped".into(),
+                    }));
+                }
+                self.land(&pending, ctx)?;
+            }
+        });
+        let still_needed = self.space.pending.iter().any(|pending| {
+            let span = match pending.target() {
+                Some(target) => surface_span(target),
+                None => pending
+                    .global_span()
+                    .expect("a readback of a surface or a global"),
+            };
+            needed(&span)
+        });
+        if still_needed {
+            // A readback outlived its flush. See [`Gpu::deferred_readbacks`].
+            self.deferred_readbacks = true;
+            return Ok(Flush::Pending);
+        }
+        Ok(Flush::Done)
     }
 
     /// Wait for the readbacks asked for and put them in guest memory.

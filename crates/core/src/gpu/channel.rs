@@ -10,6 +10,7 @@ use crate::gpu::engine::{
     field, Registers, CLASS_2D, CLASS_3D, CLASS_COMPUTE, CLASS_COPY, CLASS_GPFIFO, CLASS_INLINE,
 };
 use crate::gpu::exec::ExecCtx;
+use crate::gpu::macro_engine::MACRO_METHODS_START;
 use crate::gpu::renderer::{BlitRoute, Flush};
 use crate::gpu::syncpt::NvFence;
 use crate::{Error, Result};
@@ -24,6 +25,8 @@ pub const SUBCHANNEL_GPFIFO: usize = 6;
 
 /// Maximum pushbuffer length (in dwords) the GPFIFO entry can express.
 const MAX_PUSHBUFFER_WORDS: u32 = 0x1F_FFFF;
+/// Index count, instance count, first index, base vertex and base instance.
+const INDIRECT_ARGUMENTS: u32 = 5;
 
 /// Methods below this are host methods on every subchannel.
 const HOST_METHOD_COUNT: u32 = 0x40;
@@ -181,6 +184,8 @@ enum Resume {
     },
     /// The software dispatch of the compute launch already recorded.
     SoftwareCompute,
+    /// A GPFIFO entry whose words the device still held, read again once they are back.
+    Entry(u64),
 }
 
 /// How far a submission got.
@@ -239,6 +244,7 @@ impl Channel {
                 last_call,
             } => self.method(subchannel, method, arg, last_call, ctx),
             Resume::SoftwareCompute => self.software_compute(ctx),
+            Resume::Entry(entry) => self.run_gpfifo_entry(entry, ctx),
         };
         match first {
             Err(Error::GpuSyncPending) => {
@@ -250,7 +256,7 @@ impl Channel {
         }
         match self.run_words(parked.words, parked.next, ctx) {
             Err(Error::GpuSyncPending) => {
-                self.park(parked.entries, parked.fence);
+                self.park(parked.entries, parked.fence, ctx);
                 return Ok(Submitted::Parked);
             }
             other => other?,
@@ -272,7 +278,7 @@ impl Channel {
         for (i, &entry) in entries.iter().enumerate() {
             match self.run_gpfifo_entry(entry, ctx) {
                 Err(Error::GpuSyncPending) => {
-                    self.park(entries[i + 1..].to_vec(), fence);
+                    self.park(entries[i + 1..].to_vec(), fence, ctx);
                     return Ok(Submitted::Parked);
                 }
                 other => other?,
@@ -284,7 +290,8 @@ impl Channel {
         Ok(Submitted::Done)
     }
 
-    fn park(&mut self, entries: Vec<u64>, fence: NvFence) {
+    fn park(&mut self, entries: Vec<u64>, fence: NvFence, ctx: &mut ExecCtx) {
+        ctx.stats.parks += 1;
         let (words, next) = self.stopped_at.take().unwrap_or_default();
         let resume = self
             .resume
@@ -307,6 +314,36 @@ impl Channel {
         }
         if ctx.trace {
             crate::traceln!("[gpu] pushbuffer {:#x} ({} words)", address, words);
+        }
+        // An indirect draw's arguments may be words a compute launch wrote on the device.
+        let span = address..address + u64::from(words) * 4;
+        if self
+            .three_d
+            .renderer_holds_newer(std::slice::from_ref(&span), ctx)
+        {
+            // The whole rest of a 3D macro's arguments: one the engine knows draws from them
+            // where the backend holds them, and the entry is spent without reading them back.
+            let macro_arguments = self.pfifo.remaining == words
+                && self.pfifo.method >= MACRO_METHODS_START
+                && (self.pfifo.method - MACRO_METHODS_START) & 1 == 1
+                && self.pfifo.non_incrementing
+                && self.subchannel_class.get(self.pfifo.subchannel as usize) == Some(&CLASS_3D);
+            if macro_arguments
+                && words == INDIRECT_ARGUMENTS
+                && self.three_d.draw_held_indirect(address, ctx)?
+            {
+                self.pfifo.remaining = 0;
+                ctx.stats.indirect_draws += 1;
+                return Ok(());
+            }
+            ctx.stats.pushbuffer_syncs += 1;
+            let synced =
+                self.three_d
+                    .sync_renderer_ranges(std::slice::from_ref(&span), &[], ctx)?;
+            if synced == Flush::Pending {
+                self.resume = Some(Resume::Entry(entry));
+                return Err(Error::GpuSyncPending);
+            }
         }
         let mut pushbuffer = vec![0u8; words as usize * 4];
         ctx.vmm
@@ -495,14 +532,19 @@ impl Channel {
                 if method == crate::gpu::engine::copy::LAUNCH_DMA {
                     self.copy.regs.set(method, arg);
                     // Titles upload constants and textures this way, hundreds of copies a frame.
-                    let current = self
-                        .copy
-                        .touched_ranges(arg)
-                        .is_some_and(|ranges| self.three_d.guest_memory_is_current(&ranges, ctx));
-                    if !current {
-                        let flushed = self.three_d.flush_renderer(ctx)?;
-                        self.wait_for(flushed, subchannel, method, arg, last_call)?;
-                    }
+                    // Only what the copy reads and writes has to come back first: a full flush
+                    // would also wait for readbacks asked for other reasons.
+                    let synced = match self.copy.touched_ranges(arg) {
+                        Some(ranges) if self.three_d.guest_memory_is_current(&ranges, ctx) => {
+                            Flush::Done
+                        }
+                        Some([read, written]) => {
+                            self.three_d
+                                .sync_renderer_ranges(&[read], &[written], ctx)?
+                        }
+                        None => self.three_d.flush_renderer(ctx)?,
+                    };
+                    self.wait_for(synced, subchannel, method, arg, last_call)?;
                 }
                 self.copy.write(method, arg, ctx)
             }
@@ -619,9 +661,11 @@ impl Channel {
 mod tests {
     use super::*;
     use crate::gpu::exec::GpuStats;
+    use crate::gpu::renderer::Renderer;
     use crate::gpu::syncpt::Host1x;
     use crate::gpu::vmm::{AddressSpace, SMALL_PAGE_SIZE};
     use crate::mem::Memory;
+    use std::ops::Range;
 
     struct Harness {
         mem: Memory,
@@ -943,6 +987,237 @@ mod tests {
         let mut ctx = h.ctx();
         chan.run_pushbuffer(&pb, &mut ctx).unwrap();
         assert_eq!(h.mem.read_u32(0x3000_0000).unwrap(), 0xCAFE_F00D);
+    }
+
+    /// A backend holding the pushbuffer's memory on the device: the words in guest memory are
+    /// stale until the second sync, which lands `fresh` there.
+    #[derive(Debug)]
+    struct HoldsPushbuffer {
+        fresh: Vec<u8>,
+        syncs: u32,
+    }
+
+    impl Renderer for HoldsPushbuffer {
+        fn draw(&mut self, _: &Engine3D, _: &mut ExecCtx) -> Result<()> {
+            Ok(())
+        }
+
+        fn holds_newer(&mut self, _: &[Range<u64>], _: &mut ExecCtx) -> bool {
+            self.syncs < 2
+        }
+
+        fn clear_color(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: u32,
+            _: u32,
+            _: [bool; 4],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_depth_stencil(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn sync_ranges(
+            &mut self,
+            read: &[Range<u64>],
+            _: &[Range<u64>],
+            ctx: &mut ExecCtx,
+        ) -> Result<Flush> {
+            self.syncs += 1;
+            if self.syncs == 1 {
+                return Ok(Flush::Pending);
+            }
+            ctx.write_run(read[0].start, &self.fresh)?;
+            Ok(Flush::Done)
+        }
+    }
+
+    /// Nintendo's indirect draws read their arguments from words a compute launch wrote, which
+    /// a backend may still hold: the entry waits for them instead of running stale ones.
+    #[test]
+    fn a_gpfifo_entry_the_backend_holds_runs_once_its_words_are_back() {
+        let mut h = Harness::new();
+        let base = h.base;
+        let words = |value| pushbuffer(&[header(3, 1, 0, 0), CLASS_3D, header(4, value, 0, 0x360)]);
+        let (stale, fresh) = (words(0x11), words(0x55));
+        h.ctx().write_run(base, &stale).unwrap();
+        let entry = (base & 0xFF_FFFF_FFFC) | ((stale.len() / 4) as u64) << 42;
+
+        let mut chan = Channel::new(1, 8);
+        chan.three_d
+            .set_renderer(Box::new(HoldsPushbuffer { fresh, syncs: 0 }));
+        let fence = NvFence { id: 8, value: 5 };
+        let mut ctx = h.ctx();
+        assert_eq!(
+            chan.submit(&[entry], fence, &mut ctx).unwrap(),
+            Submitted::Parked
+        );
+        assert_eq!(
+            chan.three_d.regs.get(0x360),
+            0,
+            "nothing ran from the stale words"
+        );
+        assert_eq!(chan.resume(&mut ctx).unwrap(), Submitted::Done);
+        assert_eq!(chan.three_d.regs.get(0x360), 0x55);
+        assert_eq!(h.host1x.read(8).unwrap(), 5);
+    }
+
+    /// What an indirect-drawing backend was asked for: the arguments' and constants' GPU
+    /// addresses and the primitive.
+    type IndirectDraws = std::rc::Rc<std::cell::RefCell<Vec<(u64, u64, u32)>>>;
+
+    /// Holds `held` newer than guest memory, and draws indirect from it when asked.
+    #[derive(Debug)]
+    struct DrawsIndirect {
+        held: Range<u64>,
+        draws: IndirectDraws,
+        syncs: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Renderer for DrawsIndirect {
+        fn draw(&mut self, _: &Engine3D, _: &mut ExecCtx) -> Result<()> {
+            Ok(())
+        }
+
+        fn holds_newer(&mut self, ranges: &[Range<u64>], _: &mut ExecCtx) -> bool {
+            self.syncs.get() == 0
+                && ranges
+                    .iter()
+                    .any(|r| r.start < self.held.end && self.held.start < r.end)
+        }
+
+        fn draw_indexed_indirect(
+            &mut self,
+            engine: &Engine3D,
+            args: u64,
+            constants: u64,
+            _: &mut ExecCtx,
+        ) -> Result<bool> {
+            self.draws
+                .borrow_mut()
+                .push((args, constants, engine.last_draw.primitive));
+            Ok(true)
+        }
+
+        fn clear_color(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: u32,
+            _: u32,
+            _: [bool; 4],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_depth_stencil(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn sync_ranges(
+            &mut self,
+            _: &[Range<u64>],
+            _: &[Range<u64>],
+            _: &mut ExecCtx,
+        ) -> Result<Flush> {
+            self.syncs.set(self.syncs.get() + 1);
+            Ok(Flush::Done)
+        }
+    }
+
+    /// Submit a call of macro 0, a two-word program of its own, whose primitive arrives in one
+    /// entry and whose five indirect arguments are a second entry the backend holds. With
+    /// `known`, the engine counts the program among its indirect draw macros.
+    fn held_indirect_call(known: bool) -> (Channel, Harness, IndirectDraws, u32, u64, u64) {
+        let mut h = Harness::new();
+        let base = h.base;
+        let (args, constants) = (base + 0x100, base + 0x200);
+        let call = pushbuffer(&[header(3, 1, 0, 0), CLASS_3D, header(5, 6, 0, 0xE00), 4]);
+        h.ctx().write_run(base, &call).unwrap();
+        h.ctx()
+            .write_run(args, &pushbuffer(&[36, 2, 3, 0, 0]))
+            .unwrap();
+        // Left there by an earlier call, for this one to clear.
+        h.ctx().write_u32(constants + 0x640, 7).unwrap();
+        h.ctx().write_u32(constants + 0x644, 9).unwrap();
+        let entry = |at: u64, words: usize| (at & 0xFF_FFFF_FFFC) | (words as u64) << 42;
+        let entries = [entry(base, call.len() / 4), entry(args, 5)];
+
+        let mut chan = Channel::new(1, 8);
+        let engine = &mut chan.three_d;
+        // An exit and its delay slot: the call's own program, if it runs.
+        engine.macros.push_instruction(0x0000_0091);
+        engine.macros.push_instruction(0x0000_0011);
+        engine.macros.push_start_address(0);
+        if known {
+            let hash = engine.macros.program_hash(0, 2).unwrap();
+            engine.indexed_indirect_macros.push((2, hash));
+        }
+        engine.regs.set(0xD1B, u32::MAX);
+        // 16-bit indices from `base + 0x300`, to the top of the address space as Nintendo's
+        // drivers leave it.
+        let indices = base + 0x300;
+        engine.regs.set(0x5F2, (indices >> 32) as u32);
+        engine.regs.set(0x5F3, indices as u32);
+        engine.regs.set(0x5F4, 0xFF);
+        engine.regs.set(0x5F5, u32::MAX);
+        engine.regs.set(0x5F6, 1);
+        engine.regs.set(0x8E0, 0x1000);
+        engine.regs.set(0x8E1, (constants >> 32) as u32);
+        engine.regs.set(0x8E2, constants as u32);
+        engine.regs.set(0x50D, 3);
+        let draws = IndirectDraws::default();
+        let syncs = std::rc::Rc::new(std::cell::Cell::new(0));
+        engine.set_renderer(Box::new(DrawsIndirect {
+            held: args..args + 20,
+            draws: draws.clone(),
+            syncs: syncs.clone(),
+        }));
+        let fence = NvFence { id: 8, value: 5 };
+        let mut ctx = h.ctx();
+        assert_eq!(
+            chan.submit(&entries, fence, &mut ctx).unwrap(),
+            Submitted::Done
+        );
+        let synced = syncs.get();
+        (chan, h, draws, synced, args, constants)
+    }
+
+    #[test]
+    fn a_known_indirect_macro_draws_from_the_arguments_the_backend_holds() {
+        let (chan, mut h, draws, syncs, args, constants) = held_indirect_call(true);
+        assert_eq!(*draws.borrow(), [(args, constants + 0x640, 4)]);
+        assert_eq!(syncs, 0, "the arguments stayed on the backend");
+        assert_eq!(chan.three_d.regs.get(0x50D), 0, "the base vertex is reset");
+        let ctx = h.ctx();
+        assert_eq!(ctx.read_u32(constants + 0x640).unwrap(), 0);
+        assert_eq!(ctx.read_u32(constants + 0x644).unwrap(), 0);
+        assert_eq!(chan.three_d.macros.pending_slot(), None);
+    }
+
+    #[test]
+    fn an_unknown_macro_has_its_held_arguments_brought_back_and_runs() {
+        let (chan, _h, draws, syncs, _, _) = held_indirect_call(false);
+        assert!(draws.borrow().is_empty());
+        assert_eq!(syncs, 1, "the arguments were synced");
+        assert_eq!(chan.three_d.regs.get(0x50D), 3, "the program sets nothing");
+        assert_eq!(chan.three_d.macros.pending_slot(), None, "the macro ran");
     }
 
     #[test]

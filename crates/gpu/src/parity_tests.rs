@@ -4511,6 +4511,136 @@ fn a_clear_writes_what_the_rasterizer_would_have_written() {
     }
 }
 
+/// Draw a triangle indexed through three 16-bit indices, either directly or, with `held`,
+/// indirect from arguments held on the device over stale guest words that would draw nothing.
+fn indexed_triangle(gpu: Option<&mut super::Gpu>, held: Option<[u32; 5]>) -> (Vec<u32>, bool) {
+    indexed_triangle_to(gpu, held, None)
+}
+
+/// [`indexed_triangle`] with the index buffer's last byte at `last`, or just after the three.
+fn indexed_triangle_to(
+    gpu: Option<&mut super::Gpu>,
+    held: Option<[u32; 5]>,
+    last: Option<u64>,
+) -> (Vec<u32>, bool) {
+    use switch_core::gpu::engine::threed::DrawCall;
+    let mut h = Harness::new();
+    h.depth_target(0x0207);
+    h.triangle([1.0, 0.0, 0.0, 1.0]);
+    let indices = h.base + 0x3000;
+    let (args, constants) = (h.base + 0x3400, h.base + 0x3800);
+    {
+        let mut ctx = h.ctx();
+        for (i, index) in [0u16, 1, 2].into_iter().enumerate() {
+            ctx.write_run(indices + i as u64 * 2, &index.to_le_bytes())
+                .unwrap();
+        }
+        ctx.write_run(args, &[0; 20]).unwrap();
+    }
+    let end = last.unwrap_or(indices + 5);
+    for (reg, value) in [
+        (0x5F2, (indices >> 32) as u32),
+        (0x5F3, indices as u32),
+        (0x5F4, (end >> 32) as u32),
+        (0x5F5, end as u32),
+        (0x5F6, 1),
+    ] {
+        h.engine.regs.set(reg, value);
+    }
+    // An indirect draw's count spans what the engine says may hold indices.
+    let count = match last {
+        Some(_) => {
+            let span = switch_core::gpu::upload::indirect_span(indices, end, &h.ctx())
+                .expect("the index buffer is mapped");
+            (span / 2) as u32
+        }
+        None => 3,
+    };
+    h.engine.last_draw = DrawCall {
+        primitive: 4,
+        first: 0,
+        count,
+        indexed: true,
+        index_format: 1,
+        base_vertex: 0,
+        indirect: held.is_some(),
+    };
+    let drew = match (gpu, held) {
+        (Some(gpu), Some(words)) => {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            gpu.enter_space(h.as_id);
+            gpu.hold_global(args, &bytes);
+            let mut ctx = switch_core::gpu::exec::ExecCtx {
+                mem: &h.mem,
+                vmm: &h.vmm,
+                as_id: h.as_id,
+                host1x: &mut h.host1x,
+                stats: &mut h.stats,
+                trace: false,
+            };
+            let drew = gpu
+                .draw_indexed_indirect(&h.engine, args, constants, &mut ctx)
+                .unwrap();
+            h.flush_with(gpu);
+            drew
+        }
+        (Some(gpu), None) => {
+            h.draw_with(gpu).unwrap();
+            h.flush_with(gpu);
+            true
+        }
+        (None, _) => {
+            h.draw_with(&mut Software).unwrap();
+            true
+        }
+    };
+    (h.target(), drew)
+}
+
+#[test]
+fn an_indirect_draw_from_held_arguments_draws_what_the_direct_draw_does() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let (want, _) = indexed_triangle(None, None);
+    let (got, drew) = indexed_triangle(Some(&mut gpu), Some([3, 1, 0, 0, 0]));
+    assert!(drew, "declined: {:?}", gpu.reasons);
+    assert_eq!(gpu.indirect_draws, 1);
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the draw");
+    assert!(want.contains(&0xff00_00ff), "the reference draws red");
+    assert_eq!(got, want, "the colour surface differs");
+}
+
+#[test]
+fn an_indirect_draw_whose_index_pool_reaches_its_held_arguments_still_draws() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let (want, _) = indexed_triangle(None, None);
+    // Nintendo's drivers leave the last index byte at the top of the address space, so the
+    // pool runs on into the buffer holding the arguments.
+    let (got, drew) =
+        indexed_triangle_to(Some(&mut gpu), Some([3, 1, 0, 0, 0]), Some(0xFF_FFFF_FFFF));
+    assert!(drew, "declined: {:?}", gpu.reasons);
+    assert_eq!(got, want, "the colour surface differs");
+}
+
+#[test]
+fn an_indirect_draw_counts_its_indices_from_the_held_arguments() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    // No indices drawn: what the held words say, not the whole buffer the upload covers.
+    let (got, drew) = indexed_triangle(Some(&mut gpu), Some([0, 1, 0, 0, 0]));
+    assert!(drew, "declined: {:?}", gpu.reasons);
+    assert!(
+        !got.contains(&0xff00_00ff),
+        "it drew indices the arguments did not count"
+    );
+}
+
 /// After a frame that leaves both targets held, clear the colour target whole, and the depth
 /// target when `depth` is set, then draw a triangle into them, on both renderers.
 fn clear_then_draw(depth: bool) -> (super::Gpu, Vec<u32>, Vec<u32>) {

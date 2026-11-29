@@ -63,6 +63,8 @@ impl Gpu {
             instances_continued: 0,
             continuable: None,
             next_instance: None,
+            indirect: None,
+            indirect_draws: 0,
             constant_staging: Vec::new(),
             constants_flushed: 0,
             last_constants: [None; 2],

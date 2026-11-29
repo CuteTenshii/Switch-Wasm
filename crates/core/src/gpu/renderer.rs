@@ -101,6 +101,29 @@ pub trait Renderer: std::fmt::Debug {
         false
     }
 
+    /// Whether the backend holds data newer than guest memory in any of these GPU ranges, so
+    /// an engine reading them from guest memory has to [`Renderer::sync_ranges`] them first.
+    fn holds_newer(&mut self, ranges: &[Range<u64>], ctx: &mut ExecCtx) -> bool {
+        let _ = (ranges, ctx);
+        false
+    }
+
+    /// Draw `engine.last_draw` indexed and instanced from five words the backend holds at GPU
+    /// address `args`: index count, instance count, first index, base vertex and base instance,
+    /// as Nintendo's indirect draws lay them out. While it draws, the constant buffer word at
+    /// `constants` holds the base vertex and the one after it the base instance. Whether it
+    /// drew; otherwise the caller brings the words back and runs the macro that reads them.
+    fn draw_indexed_indirect(
+        &mut self,
+        engine: &Engine3D,
+        args: u64,
+        constants: u64,
+        ctx: &mut ExecCtx,
+    ) -> Result<bool> {
+        let _ = (engine, args, constants, ctx);
+        Ok(false)
+    }
+
     /// Make guest memory agree with whatever the backend is holding. Draws
     /// must not block on readback; this is where waiting is allowed.
     fn flush(&mut self, ctx: &mut ExecCtx) -> Result<Flush> {

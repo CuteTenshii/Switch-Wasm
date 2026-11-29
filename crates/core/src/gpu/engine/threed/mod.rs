@@ -38,6 +38,8 @@ const OGL_SET_FRONT_FACE: u32 = 0x647;
 const OGL_SET_CULL_FACE: u32 = 0x648;
 // NV9097_SET_INDEX_BUFFER_A (method 0x17c8).
 const INDEX_ARRAY_START: u32 = 0x5F2;
+/// The index buffer's last byte, as a GPU address.
+const INDEX_ARRAY_END: u32 = 0x5F4;
 const DRAW_ARRAYS_COUNT: u32 = 0x35E;
 const CLEAR_COLOR: u32 = 0x360;
 const CLEAR_DEPTH: u32 = 0x364;
@@ -81,6 +83,19 @@ const CONSTBUF_SELECTOR_ADDR: u32 = 0x8E1;
 const LOAD_CONSTBUF_OFFSET: u32 = 0x8E3;
 const LOAD_CONSTBUF_DATA: u32 = 0x8E4;
 const LOAD_CONSTBUF_DATA_LAST: u32 = 0x8F3;
+
+/// The indexed indirect draw macro Pokémon Legends: Z-A loads: it masks the instance count
+/// with [`INDIRECT_INSTANCE_MASK`], writes the base vertex and instance to
+/// [`INDIRECT_BASE_CONSTANTS`] of the selected constant buffer, draws, and clears them.
+const INDEXED_INDIRECT_MACROS: &[(usize, u64)] = &[(31, 0x3907_82da_e873_75ff)];
+/// The macro scratch register those macros mask the instance count with.
+const INDIRECT_INSTANCE_MASK: u32 = 0xD1B;
+/// Where in the selected constant buffer those macros leave the base vertex and instance.
+const INDIRECT_BASE_CONSTANTS: u32 = 0x640;
+/// `SET_VERTEX_ID_BASE` (method 0x1118), which those macros set to the base vertex.
+const VERTEX_ID_BASE: u32 = 0x446;
+/// `SET_GLOBAL_BASE_INSTANCE_INDEX` (method 0x1438).
+const GLOBAL_BASE_INSTANCE_INDEX: u32 = 0x50E;
 
 // Falcon firmware method-call interface; see `firmware_call`.
 const FIRMWARE_CALL: u32 = 0x8C0;
@@ -321,6 +336,10 @@ pub struct DrawCall {
     pub index_format: u32,
     /// Added to each index of an indexed draw to find its vertex; zero otherwise.
     pub base_vertex: i32,
+    /// An indirect draw: its count, first index, base vertex and instances are words the
+    /// backend holds, so `first` and `count` span the whole index buffer and vertex arrays are
+    /// read whole, to their limits.
+    pub indirect: bool,
 }
 
 impl DrawCall {
@@ -408,6 +427,9 @@ pub struct Engine3D {
     instance_id: u32,
     traced_regs: Option<Vec<u32>>,
     pub macros: MacroEngine,
+    /// Macro programs, by length in words and [`MacroEngine::program_hash`], that draw from
+    /// five indirect arguments; see [`Engine3D::draw_held_indirect`].
+    pub indexed_indirect_macros: Vec<(usize, u64)>,
     /// Inline-to-memory unit; lives here so macro writes reach it too.
     pub inline: crate::gpu::engine::inline::EngineInline,
     /// The last draw the engine was asked to perform.

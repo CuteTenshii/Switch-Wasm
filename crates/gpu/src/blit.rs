@@ -140,6 +140,36 @@ impl Gpu {
     }
 
     /// Whether `ranges` miss every buffer shaders wrote on the device, held or on its way back.
+    /// The held buffer the five indirect draw arguments at `args` lie wholly within, and their
+    /// byte offset in it; one on its way back is not held.
+    pub(super) fn held_arguments(&self, args: u64) -> Option<(wgpu::Buffer, u64)> {
+        let end = args.checked_add(20)?;
+        self.space.globals.iter().find_map(|(&at, global)| {
+            let inside = at <= args && end <= at + global.original.len() as u64;
+            (inside && (args - at).is_multiple_of(4)).then(|| (global.buffer.clone(), args - at))
+        })
+    }
+
+    /// How much of the `len` bytes from `addr` comes before memory shaders wrote on the
+    /// device, held or on its way back; none when `addr` lies in such memory.
+    pub(super) fn unheld_run(&self, addr: u64, len: u64) -> u64 {
+        let held = self
+            .space
+            .globals
+            .iter()
+            .map(|(&at, global)| at..at + global.original.len() as u64);
+        let returning = self.space.pending.iter().filter_map(|p| p.global_span());
+        held.chain(returning).fold(len, |run, span| {
+            if span.contains(&addr) {
+                0
+            } else if span.start > addr {
+                run.min(span.start - addr)
+            } else {
+                run
+            }
+        })
+    }
+
     pub(super) fn no_global_in(&self, ranges: &[Range<u64>]) -> bool {
         let clear = |span: Range<u64>| !ranges.iter().any(|range| overlap(&span, range));
         self.space

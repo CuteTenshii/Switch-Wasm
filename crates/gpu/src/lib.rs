@@ -284,6 +284,8 @@ type VertexBufferKey = (u32, bool, Vec<AttributeKey>);
 
 struct Bound {
     buffer: wgpu::Buffer,
+    /// Where in `buffer` its elements start: non-zero only in an indirect draw's pool.
+    offset: u64,
     /// Device copies over `buffer` of what compute launches wrote, in order, before the draw.
     patches: Vec<Patch>,
     attributes: Vec<wgpu::VertexAttribute>,
@@ -417,6 +419,15 @@ struct Patch {
     from: u64,
     to: u64,
     len: u64,
+}
+
+/// Where an indirect draw's five arguments are held: `held` at byte `offset`. Its base vertex
+/// and instance go to GPU address `constants` too, for the shaders.
+#[derive(Debug, Clone)]
+struct IndirectArgs {
+    held: wgpu::Buffer,
+    offset: u64,
+    constants: u64,
 }
 
 /// A vertex buffer's bytes and layout, before it is created as a [`Bound`].
@@ -557,6 +568,9 @@ struct DrawCall {
     instanced: Vec<(usize, usize, Vec<u8>)>,
     /// What its pipeline was built from, kept while it reads instanced arrays.
     recipe: Option<Box<render::Recipe>>,
+    /// The device buffer its index count, instances, first index and base vertex are read from,
+    /// for an indirect draw; see [`Gpu::indirect`].
+    indirect: Option<wgpu::Buffer>,
 }
 
 /// Past this many bytes of unread elements before a held-back draw's first instance, the next
@@ -570,6 +584,10 @@ fn instance_stride(len: usize) -> u64 {
 
 impl DrawCall {
     fn record(&self, pass: &mut wgpu::RenderPass<'static>) {
+        if let Some(arguments) = &self.indirect {
+            pass.draw_indexed_indirect(arguments, 0);
+            return;
+        }
         match self.base_vertex {
             // The vertex buffer starts at the draw's lowest index.
             Some(base) => pass.draw_indexed(0..self.count, base, self.instances.clone()),
@@ -590,6 +608,8 @@ impl DrawCall {
                 },
             );
         same_arrays
+            && self.indirect.is_none()
+            && next.indirect.is_none()
             && self.count == next.count
             && self.base_vertex == next.base_vertex
             && next.instances.start == self.instances.end
@@ -726,9 +746,9 @@ struct Space {
     /// Textures made from held surfaces alone, kept until one of those surfaces is written.
     held_copies: std::collections::HashMap<HeldCopyKey, HeldCopy>,
     /// What compute launches only read, by address and length, kept until the guest writes it.
-    inputs: std::collections::HashMap<(u64, u64), Input>,
+    inputs: std::collections::HashMap<InputKey, Input>,
     /// Which kept inputs a guest page holds bytes for.
-    input_pages: std::collections::HashMap<u32, Vec<(u64, u64)>>,
+    input_pages: std::collections::HashMap<u32, Vec<InputKey>>,
     input_bytes: u64,
 }
 
@@ -738,6 +758,9 @@ struct Retired {
     held: Held,
     presented: u64,
 }
+
+/// A kept input's GPU address, length and buffer usage.
+type InputKey = (u64, u64, wgpu::BufferUsages);
 
 /// A device copy of guest memory a compute launch reads and never writes.
 #[derive(Debug)]
@@ -756,6 +779,10 @@ const CONSTANT_ARENA_BYTES: u64 = 64 << 20;
 /// Legends: Z-A's draws fetch about 150 MiB of them a frame, and at 64 MiB every frame
 /// uploaded them anew.
 const SHARED_BUFFER_BYTES: u64 = 256 << 20;
+
+/// Indirect draws keep their mesh pools in windows of twice this, starting on a multiple of it,
+/// so a draw has at least this much past its start.
+const POOL_ALIGN: u64 = 16 << 20;
 
 /// Past this, every kept input of the address space is dropped.
 const INPUT_CACHE_BYTES: u64 = 256 << 20;
@@ -1014,6 +1041,11 @@ pub struct Gpu {
     /// instance can be continued from them: see [`NextInstance`].
     continuable: Option<Vec<(usize, switch_core::gpu::pipeline::VertexBuffer)>>,
     next_instance: Option<NextInstance>,
+    /// The held arguments of the indirect draw being prepared; see
+    /// [`Renderer::draw_indexed_indirect`].
+    indirect: Option<IndirectArgs>,
+    /// Indirect draws made from arguments held on the device.
+    pub indirect_draws: u64,
     /// Bind group, buffer, pipeline, viewport, scissor and blend constant calls left out
     /// because the pass already had that state.
     pub pass_calls_skipped: u64,
@@ -1577,6 +1609,62 @@ impl Renderer for Gpu {
             BlitRoute::Flush if in_guest_memory => BlitRoute::GuestMemory,
             route => route,
         })
+    }
+
+    fn holds_newer(&mut self, ranges: &[std::ops::Range<u64>], ctx: &mut ExecCtx) -> bool {
+        self.enter_space(ctx.as_id);
+        !self.give_up() && !self.touches_nothing_held(ranges)
+    }
+
+    fn draw_indexed_indirect(
+        &mut self,
+        engine: &Engine3D,
+        args: u64,
+        constants: u64,
+        ctx: &mut ExecCtx,
+    ) -> Result<bool> {
+        self.enter_space(ctx.as_id);
+        // Software frames and `--only` draw on the rasterizer, which needs the words back.
+        if self.give_up() || self.software_frame || self.only.is_some() {
+            return Ok(false);
+        }
+        let Some((held, offset)) = self.held_arguments(args) else {
+            return Ok(false);
+        };
+        self.next_instance = None;
+        self.evict_written(ctx);
+        self.texture_barriers = engine.texture_barriers();
+        self.indirect = Some(IndirectArgs {
+            held,
+            offset,
+            constants,
+        });
+        let attempt = self
+            .prepare(engine, &*ctx)
+            .and_then(|prepared| self.render(&prepared, ctx));
+        self.indirect = None;
+        self.continuable = None;
+        self.constants_unrecorded = false;
+        self.remember_textures(ctx);
+        self.release_scratch();
+        match attempt {
+            Ok(()) => {
+                self.drawn += 1;
+                self.indirect_draws += 1;
+                Ok(true)
+            }
+            Err(why) => {
+                let why = format!("an indirect draw reads its arguments back: {why}");
+                if !self.reasons.contains(&why) {
+                    switch_core::trace::emit_at(
+                        switch_core::trace::Level::Warn,
+                        &format!("[gpu] {why}"),
+                    );
+                    self.reasons.push(why);
+                }
+                Ok(false)
+            }
+        }
     }
 
     fn guest_memory_is_current(

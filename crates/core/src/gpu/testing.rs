@@ -594,6 +594,7 @@ impl Harness {
             indexed: false,
             index_format: 0,
             base_vertex: 0,
+            indirect: false,
         };
         Harness {
             mem,

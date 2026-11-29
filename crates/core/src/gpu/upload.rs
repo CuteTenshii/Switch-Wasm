@@ -164,6 +164,9 @@ pub enum Cached {
 pub struct Uploads {
     pub vertex: Vec<VertexUpload>,
     pub index: Option<IndexUpload>,
+    /// An indirect draw's indices, as a GPU address and length left in guest memory: `index`
+    /// then names only their format.
+    pub indirect_index: Option<(u64, u64)>,
     pub constants: Vec<ConstantUpload>,
     pub textures: Vec<TextureUpload>,
 }
@@ -206,7 +209,27 @@ impl Uploads {
         cached: &mut dyn FnMut(&TextureKey) -> Cached,
     ) -> Result<Uploads> {
         let call = engine.last_draw;
-        let index = if call.indexed {
+        let mut indirect_index = None;
+        let index = if call.indexed && call.indirect {
+            // Left in guest memory for the backend to keep: only the device knows which are read.
+            let (width, format) = match call.index_format {
+                1 => (2u64, IndexFormat::Uint16),
+                2 => (4, IndexFormat::Uint32),
+                _ => {
+                    return Err(Error::Gpu(
+                        "an indirect draw reads 8-bit indices, which are widened".into(),
+                    ))
+                }
+            };
+            let start = engine.index_array_start() + u64::from(call.first) * width;
+            indirect_index = Some((start, u64::from(call.count) * width));
+            Some(IndexUpload {
+                format,
+                bytes: Vec::new(),
+                lowest: 0,
+                highest: 0,
+            })
+        } else if call.indexed {
             Some(read_indices(
                 ctx,
                 engine.index_array_start(),
@@ -271,10 +294,25 @@ impl Uploads {
         Ok(Uploads {
             vertex,
             index,
+            indirect_index,
             constants,
             textures,
         })
     }
+}
+
+/// The bytes an indirect draw may read from `start`, whose words only the device knows: to
+/// `last`, the buffer's last byte, when that is set and within [`MAX_UPLOAD`], else what the
+/// mapping holding `start` has past it, up to that cap. Nintendo's drivers leave the last byte
+/// at the top of the address space.
+pub fn indirect_span(start: u64, last: u64, ctx: &ExecCtx) -> Option<u64> {
+    let mapped = ctx.vmm.translate(start).map(|(_, left)| left)?;
+    let stated = last
+        .checked_sub(start)
+        .map(|span| span + 1)
+        .filter(|&span| span <= MAX_UPLOAD);
+    let span = stated.unwrap_or(mapped).min(mapped).min(MAX_UPLOAD);
+    (span > 0).then_some(span)
 }
 
 /// The bytes of `buffer`'s array [`Engine3D::last_draw`] reads, given its indices; `None` for
@@ -288,7 +326,27 @@ pub fn read_vertex_array(
     let call = engine.last_draw;
     let array = engine.vertex_array(buffer.index);
     let (first, count) = match buffer.step {
+        // Each instance's element is uploaded on its own, which an indirect count rules out.
+        StepMode::Instance if call.indirect => {
+            return Err(Error::Gpu(
+                "an indirect draw reads an instanced vertex array".into(),
+            ))
+        }
         StepMode::Instance => (engine.instance_id(), 1),
+        // Left in guest memory for the backend to keep, whole: the base vertex is the device's.
+        StepMode::Vertex if call.indirect => {
+            let span = indirect_span(array.start, array.limit, ctx).ok_or_else(|| {
+                Error::Gpu("an indirect draw reads an unmapped vertex array".into())
+            })?;
+            return Ok(Some(VertexUpload {
+                array: buffer.index,
+                addr: array.start,
+                inside: span,
+                first: 0,
+                stride: buffer.stride,
+                bytes: Vec::new(),
+            }));
+        }
         StepMode::Vertex => match index {
             // The indices stay as read; the vertices start where the lowest one points.
             Some(index) => (
@@ -2064,6 +2122,7 @@ mod tests {
                 lowest: 0,
                 highest: 3,
             }),
+            indirect_index: None,
             constants: vec![ConstantUpload {
                 stage: ShaderStage::VertexB,
                 bank: 1,

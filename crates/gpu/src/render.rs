@@ -230,6 +230,12 @@ impl Gpu {
             .partition(|(_, patches)| !patches.is_empty());
         let room = (self.vertex_buffer_limit as usize).saturating_sub(patched.len());
         let plain: Vec<_> = plain.into_iter().map(|(feed, _)| feed).collect();
+        // An indirect draw's arrays stay in guest memory, which folding would rearrange.
+        if self.indirect.is_some()
+            && (!patched.is_empty() || plain.len() > self.vertex_buffer_limit as usize)
+        {
+            return Err("an indirect draw's vertex arrays cannot be bound as they are".into());
+        }
         let folded = fit_vertex_buffers(plain, room as u32);
         if patched.len() + folded.len() > self.vertex_buffer_limit as usize {
             return Err("folds a vertex array a compute launch wrote on the device".into());
@@ -240,24 +246,41 @@ impl Gpu {
         let bound: Vec<Bound> = feeds
             .map(|(f, patches)| {
                 // The patches are copied into it, so it is this draw's alone.
-                let buffer = if patches.is_empty() {
-                    self.shared_buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX)
+                let (buffer, offset) = if self.indirect.is_some() && f.bytes.is_empty() {
+                    // An indirect draw's array, left in guest memory: kept in its pool's window.
+                    let Some((addr, _)) =
+                        f.origin.filter(|_| f.step == wgpu::VertexStepMode::Vertex)
+                    else {
+                        return Err("an indirect draw reads a vertex array it cannot keep".into());
+                    };
+                    let (pool, offset) = self.kept_window(addr, wgpu::BufferUsages::VERTEX, ctx)?;
+                    if !offset.is_multiple_of(4) {
+                        return Err("an indirect draw's vertex array is not word aligned".into());
+                    }
+                    (pool, offset)
+                } else if patches.is_empty() {
+                    let buffer = self.shared_buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX);
+                    (buffer, 0)
                 } else {
-                    self.buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX)
+                    (
+                        self.buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX),
+                        0,
+                    )
                 };
                 // Kept so the next instances can be laid out beside it; see `Gpu::emit_pending`.
                 let element = (f.step == wgpu::VertexStepMode::Instance && patches.is_empty())
                     .then(|| f.bytes.to_vec());
-                Bound {
+                Ok(Bound {
                     buffer,
+                    offset,
                     patches,
                     attributes: f.attributes,
                     stride: f.stride,
                     step: f.step,
                     element,
-                }
+                })
             })
-            .collect();
+            .collect::<std::result::Result<_, String>>()?;
         let next_arrays: Option<Vec<(usize, state::VertexBuffer)>> = in_place
             .then(|| {
                 bound
@@ -594,14 +617,26 @@ impl Gpu {
                 self.shared_buffer("assembled", bytes, wgpu::BufferUsages::INDEX),
                 wgpu::IndexFormat::Uint32,
                 *base,
+                0,
             )),
-            None => p.uploads.index.as_ref().map(|index| {
-                (
+            None => match (p.uploads.index.as_ref(), p.uploads.indirect_index) {
+                // An indirect draw's indices, left in guest memory: kept in their pool's window.
+                (Some(index), Some((addr, _))) => {
+                    let format = index_format(index.format);
+                    let (pool, offset) = self.kept_window(addr, wgpu::BufferUsages::INDEX, ctx)?;
+                    if !offset.is_multiple_of(format.byte_size() as u64) {
+                        return Err("an indirect draw's indices are not aligned".into());
+                    }
+                    Some((pool, format, 0, offset))
+                }
+                (Some(index), None) => Some((
                     self.shared_buffer("index", &index.bytes, wgpu::BufferUsages::INDEX),
                     index_format(index.format),
                     -(index.lowest as i32),
-                )
-            }),
+                    0,
+                )),
+                (None, _) => None,
+            },
         };
 
         // Copies cannot be recorded inside a pass, so a draw needing one opens its own.
@@ -615,6 +650,22 @@ impl Gpu {
             .collect();
         // A pass is one usage scope, and an image stored to is in no other use within its own.
         let stores = !p.images.is_empty();
+        // Copied out before the pass, which cannot copy, with the first instance zeroed: the
+        // guest's shaders add the base instance themselves, from the constant the macro left.
+        let indirect = self.indirect.clone().map(|args| {
+            let arguments = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("indirect arguments"),
+                size: 20,
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.scratch.push(Scratch::Buffer(arguments.clone()));
+            let mut encoder = self.take_batch();
+            encoder.copy_buffer_to_buffer(&args.held, args.offset, &arguments, 0, 16);
+            encoder.clear_buffer(&arguments, 16, Some(4));
+            self.restore_batch(encoder);
+            arguments
+        });
         let split = if self.draws_alone() {
             Some("timed per draw".to_string())
         } else if patched {
@@ -803,7 +854,9 @@ impl Gpu {
                 .flatten()
                 .any(|t| t.blend.is_some());
             let blend_constant = blends.then_some(p.state.blend_constant);
-            let index_buffer = index.as_ref().map(|(buffer, format, _)| (buffer, *format));
+            let index_buffer = index
+                .as_ref()
+                .map(|(buffer, format, _, offset)| (buffer, *format, *offset));
             // One pipeline, or one per sample with the geometry moved onto it.
             let passes: Vec<(&wgpu::RenderPipeline, [f32; 6])> = pipelines
                 .iter()
@@ -828,16 +881,17 @@ impl Gpu {
             // One instance, numbered so `instance_index` matches `gl_InstanceID`.
             let mut call = crate::DrawCall {
                 count: p.count,
-                base_vertex: index.as_ref().map(|(_, _, base)| *base),
+                base_vertex: index.as_ref().map(|(_, _, base, _)| *base),
                 instances: p.instance..p.instance + 1,
                 instanced: Vec::new(),
                 recipe: None,
+                indirect: indirect.clone(),
             };
             // The next instance of the draw before, in the state it left, widens that draw, its
             // instanced arrays' elements laid out after the earlier instances'.
             let max_stride = u64::from(self.device_limits.max_vertex_buffer_array_stride);
             let mut instanced = Vec::new();
-            let mut mergeable = passes.len() == 1;
+            let mut mergeable = passes.len() == 1 && indirect.is_none();
             for (slot, b) in bound.iter().enumerate() {
                 if b.step != wgpu::VertexStepMode::Instance {
                     continue;
@@ -867,7 +921,7 @@ impl Gpu {
                             }),
                             scissor,
                             blend_constant,
-                            index_buffer,
+                            index_buffer.map(|(buffer, format, _)| (buffer, format)),
                             passes[0],
                         )
                 });
@@ -913,7 +967,11 @@ impl Gpu {
                     if set.vertex.len() <= slot {
                         set.vertex.resize(slot + 1, None);
                     }
-                    if fresh(set.vertex[slot].as_ref() != Some(&b.buffer)) {
+                    // Bound at an offset, it is set every time and named for no later draw.
+                    if b.offset != 0 {
+                        pass.set_vertex_buffer(slot as u32, b.buffer.slice(b.offset..));
+                        set.vertex[slot] = None;
+                    } else if fresh(set.vertex[slot].as_ref() != Some(&b.buffer)) {
                         pass.set_vertex_buffer(slot as u32, b.buffer.slice(..));
                         set.vertex[slot] = Some(b.buffer.clone());
                     }
@@ -934,9 +992,12 @@ impl Gpu {
                         set.blend_constant = Some(constant);
                     }
                 }
-                if let Some((buffer, format)) = index_buffer {
+                if let Some((buffer, format, offset)) = index_buffer {
                     let now = Some((buffer.clone(), format));
-                    if fresh(set.index != now) {
+                    if offset != 0 {
+                        pass.set_index_buffer(buffer.slice(offset..), format);
+                        set.index = None;
+                    } else if fresh(set.index != now) {
                         pass.set_index_buffer(buffer.slice(..), format);
                         set.index = now;
                     }

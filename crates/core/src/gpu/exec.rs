@@ -30,6 +30,13 @@ pub struct GpuStats {
     pub dispatches_skipped: u64,
     /// Draws the rasterizer refused, usually due to an undecodable shader.
     pub draws_skipped: u64,
+    /// Pushbuffer entries whose words the backend held newer than guest memory, synced
+    /// before they ran.
+    pub pushbuffer_syncs: u64,
+    /// Submissions that stopped to wait for the backend to hand guest memory back.
+    pub parks: u64,
+    /// Indirect draws the backend made from arguments it held, without bringing them back.
+    pub indirect_draws: u64,
 }
 
 pub struct ExecCtx<'a> {

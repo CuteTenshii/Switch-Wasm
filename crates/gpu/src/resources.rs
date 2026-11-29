@@ -3,8 +3,8 @@
 use crate::bind::{bytes_fingerprint, same_bytes};
 use crate::readback::Scratch;
 use crate::{
-    Gpu, Input, CONSTANT_ARENA_BYTES, INPUT_CACHE_BYTES, PAGE_BITS, SHARED_BUFFER_BYTES,
-    TEXTURE_CACHE_BYTES,
+    Gpu, Input, InputKey, CONSTANT_ARENA_BYTES, INPUT_CACHE_BYTES, PAGE_BITS, POOL_ALIGN,
+    SHARED_BUFFER_BYTES, TEXTURE_CACHE_BYTES,
 };
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::renderer::Software;
@@ -249,12 +249,65 @@ impl Gpu {
         len: usize,
         ctx: &ExecCtx,
     ) -> std::result::Result<wgpu::Buffer, String> {
-        let key = (addr, len as u64);
-        let pages = guest_pages(ctx, addr, len as u64);
+        let (buffer, kept) = self.kept_input(addr, len as u64, wgpu::BufferUsages::STORAGE, ctx)?;
+        match kept {
+            true => self.inputs_reused += 1,
+            false => self.inputs_uploaded += 1,
+        }
+        Ok(buffer)
+    }
+
+    /// The device copy of an indirect draw's index or vertex array, `len` bytes at `addr`:
+    /// a mesh pool the draw reads only parts of, kept until the guest writes it.
+    pub(super) fn kept_array(
+        &mut self,
+        addr: u64,
+        len: u64,
+        usage: wgpu::BufferUsages,
+        ctx: &ExecCtx,
+    ) -> std::result::Result<wgpu::Buffer, String> {
+        let (buffer, kept) = self.kept_input(addr, len, usage, ctx)?;
+        match kept {
+            true => self.buffers_reused += 1,
+            false => self.buffers_uploaded += 1,
+        }
+        Ok(buffer)
+    }
+
+    /// An indirect draw's index or vertex pool from `addr`, as a window of its mapping many
+    /// draws share, and `addr`'s offset in it: each draw starting elsewhere in the pool would
+    /// otherwise keep a copy of its own.
+    pub(super) fn kept_window(
+        &mut self,
+        addr: u64,
+        usage: wgpu::BufferUsages,
+        ctx: &ExecCtx,
+    ) -> std::result::Result<(wgpu::Buffer, u64), String> {
+        let mapping = ctx
+            .vmm
+            .mapping_at(addr)
+            .ok_or("an indirect draw's pool is unmapped")?;
+        let end = mapping.gpu_va + mapping.size;
+        let base = (addr & !(POOL_ALIGN - 1)).max(mapping.gpu_va);
+        let len = (end - base).min(2 * POOL_ALIGN);
+        let buffer = self.kept_array(base, len, usage, ctx)?;
+        Ok((buffer, addr - base))
+    }
+
+    /// The kept device copy of `len` bytes at `addr` for `usage`, uploaded on first use, and
+    /// whether it was already there.
+    fn kept_input(
+        &mut self,
+        addr: u64,
+        len: u64,
+        usage: wgpu::BufferUsages,
+        ctx: &ExecCtx,
+    ) -> std::result::Result<(wgpu::Buffer, bool), String> {
+        let key = (addr, len, usage);
+        let pages = guest_pages(ctx, addr, len);
         if let Some(kept) = self.space.inputs.get(&key) {
             if kept.pages == pages {
-                self.inputs_reused += 1;
-                return Ok(kept.buffer.clone());
+                return Ok((kept.buffer.clone(), true));
             }
         }
         self.forget_input(key);
@@ -262,15 +315,14 @@ impl Gpu {
         for &page in &pages {
             ctx.mem.mark_gpu_page(u64::from(page) << PAGE_BITS);
         }
-        let mut bytes = vec![0u8; len];
+        let mut bytes = vec![0u8; len as usize];
         ctx.vmm
             .read_into(ctx.mem, addr, &mut bytes)
             .map_err(|e| format!("{e:?}"))?;
-        let buffer = self.kept_buffer("compute input", &bytes, wgpu::BufferUsages::STORAGE);
-        self.inputs_uploaded += 1;
+        let buffer = self.kept_buffer("kept input", &bytes, usage);
         if pages.is_empty() {
             self.scratch.push(Scratch::Buffer(buffer.clone()));
-            return Ok(buffer);
+            return Ok((buffer, false));
         }
         if self.space.input_bytes + buffer.size() > INPUT_CACHE_BYTES {
             let keys: Vec<_> = self.space.inputs.keys().copied().collect();
@@ -289,11 +341,11 @@ impl Gpu {
                 pages,
             },
         );
-        Ok(buffer)
+        Ok((buffer, false))
     }
 
     /// Drop a kept compute input; launches recorded but not yet submitted may still bind it.
-    fn forget_input(&mut self, key: (u64, u64)) {
+    fn forget_input(&mut self, key: InputKey) {
         let Some(input) = self.space.inputs.remove(&key) else {
             return;
         };
