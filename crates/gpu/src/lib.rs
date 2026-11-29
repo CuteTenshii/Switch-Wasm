@@ -540,6 +540,13 @@ struct OpenPass {
     scratch: Option<(wgpu::Texture, wgpu::Texture, wgpu::Extent3d)>,
 }
 
+/// The value a whole clear leaves in a held texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PendingClear {
+    Colour(wgpu::Color),
+    Depth(f32),
+}
+
 /// One draw call: vertices or indices, the base vertex of an indexed one, and its instances.
 #[derive(Debug)]
 struct DrawCall {
@@ -989,6 +996,12 @@ pub struct Gpu {
     /// closed pass names the line that ended it.
     pub pass_splits: std::collections::HashMap<String, u64>,
     pass_closed_at: Option<&'static std::panic::Location<'static>>,
+    /// Whole clears not yet recorded: the next pass drawing into one clears it as it begins,
+    /// rather than in a pass of its own; anything else records them first. See
+    /// [`Gpu::end_pass`].
+    pending_clears: Vec<(wgpu::Texture, PendingClear)>,
+    /// Whole clears a draw's pass made as it began.
+    pub clears_folded: u64,
     /// Copies of held surfaces made or brought up to date, by the shape sampled.
     pub held_copy_shapes: std::collections::HashMap<HeldCopyShape, u64>,
     /// Draws of a second or later instance, and how many of those widened the draw call

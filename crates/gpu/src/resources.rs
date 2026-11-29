@@ -538,6 +538,14 @@ impl Gpu {
         self.map_times(times);
     }
 
+    /// Destroy `texture`, and the whole clear waiting for it: whatever read it since the clear
+    /// recorded that clear first.
+    pub(super) fn destroy_texture(&mut self, texture: &wgpu::Texture) {
+        self.pending_clears
+            .retain(|(pending, _)| pending != texture);
+        texture.destroy();
+    }
+
     pub(super) fn release_scratch(&mut self) {
         if self.batch.is_some() {
             // Recorded draws still use it, unless they are submitted first: a pass of hundreds of
@@ -548,10 +556,10 @@ impl Gpu {
             }
             self.submit_batch();
         }
-        for made in self.scratch.drain(..) {
+        for made in std::mem::take(&mut self.scratch) {
             match made {
                 Scratch::Buffer(buffer) => buffer.destroy(),
-                Scratch::Texture(texture) => texture.destroy(),
+                Scratch::Texture(texture) => self.destroy_texture(&texture),
             }
         }
         if self.bind_groups.len() >= crate::MAX_BIND_GROUPS {

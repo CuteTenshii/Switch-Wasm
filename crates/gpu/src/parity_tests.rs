@@ -4511,6 +4511,68 @@ fn a_clear_writes_what_the_rasterizer_would_have_written() {
     }
 }
 
+/// After a frame that leaves both targets held, clear the colour target whole, and the depth
+/// target when `depth` is set, then draw a triangle into them, on both renderers.
+fn clear_then_draw(depth: bool) -> (super::Gpu, Vec<u32>, Vec<u32>) {
+    let (_serial, mut gpu) = device().expect("a device");
+    let set_up = |h: &mut Harness| {
+        // Greater: only what is nearer than the cleared depth shows. Without one, nothing the
+        // flush wrote back has to go up again before the draw.
+        if depth {
+            h.depth_target(0x0204);
+        }
+        h.engine.regs.set(0x364, 0.25f32.to_bits());
+        for (i, value) in [0.0f32, 0.2, 0.6, 1.0].into_iter().enumerate() {
+            h.engine.regs.set(0x360 + i as u32, value.to_bits());
+        }
+        h.triangle([1.0, 0.0, 0.0, 1.0]);
+    };
+    let frame = |h: &mut Harness, renderer: &mut dyn Renderer| {
+        h.clear_with(renderer, [true; 4]).expect("the colour clear");
+        if depth {
+            h.clear_depth_with(renderer).expect("the depth clear");
+        }
+        h.draw_with(renderer).expect("the draw");
+    };
+    let mut h = Harness::new();
+    set_up(&mut h);
+    h.draw_with(&mut Software).expect("the frame before");
+    frame(&mut h, &mut Software);
+    let want = h.target();
+    let mut h = Harness::new();
+    set_up(&mut h);
+    // Flushed, so the frame after begins with both targets held and no pass open.
+    h.draw_with(&mut gpu).expect("the frame before");
+    h.flush_with(&mut gpu);
+    frame(&mut h, &mut gpu);
+    h.flush_with(&mut gpu);
+    let got = h.target();
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the frame");
+    (gpu, want, got)
+}
+
+#[test]
+fn a_whole_clear_is_made_by_the_pass_of_the_draw_after_it() {
+    if device().is_none() {
+        return;
+    }
+    let (gpu, want, got) = clear_then_draw(false);
+    assert_eq!(got, want, "the colour surface differs");
+    assert_eq!(gpu.clears_folded, 1, "the draw's pass made the clear");
+}
+
+#[test]
+fn whole_colour_and_depth_clears_are_both_made_by_the_next_pass() {
+    if device().is_none() {
+        return;
+    }
+    let (gpu, want, got) = clear_then_draw(true);
+    assert_eq!(got, want, "the colour surface differs");
+    assert_eq!(gpu.clears_folded, 2, "the draw's pass made both clears");
+}
+
 #[test]
 fn an_attribute_the_draw_binds_nothing_to_reads_what_the_rasterizer_reads() {
     // Fixed attributes get a constant buffer rather than falling back.

@@ -6,8 +6,8 @@ use crate::convert::{
 };
 use crate::readback::Scratch;
 use crate::{
-    can_blend, dump_wgsl, fit_vertex_buffers, Bound, Feed, Gpu, PipelineKey, Prepared, Render,
-    Shape, ABSENT_ATTRIBUTE, ATTRIBUTE_DEFAULTS, DEFAULT_ATTRIBUTE,
+    can_blend, dump_wgsl, fit_vertex_buffers, Bound, Feed, Gpu, PendingClear, PipelineKey,
+    Prepared, Render, Shape, ABSENT_ATTRIBUTE, ATTRIBUTE_DEFAULTS, DEFAULT_ATTRIBUTE,
 };
 use switch_core::gpu::engine::threed::{Engine3D, ShaderStage};
 use switch_core::gpu::exec::ExecCtx;
@@ -621,6 +621,9 @@ impl Gpu {
             Some("copies into its buffers".into())
         } else if stores {
             Some("stores to an image".into())
+        } else if !self.pending_clears.is_empty() {
+            // Recorded before it, as they were asked for.
+            Some("a clear waits".into())
         } else if scratch.is_some()
             && self
                 .pass
@@ -672,6 +675,20 @@ impl Gpu {
                 }
             }
         } else {
+            // Its own targets' waiting clears it makes as it begins; `take_batch` records the rest.
+            let colour_loads: Vec<wgpu::LoadOp<wgpu::Color>> = std::iter::once(&colour_target)
+                .chain(&extra_colours)
+                .map(
+                    |target| match target.as_ref().and_then(|t| self.take_clear(t)) {
+                        Some(PendingClear::Colour(colour)) => wgpu::LoadOp::Clear(colour),
+                        _ => wgpu::LoadOp::Load,
+                    },
+                )
+                .collect();
+            let depth_load = match depth_target.as_ref().and_then(|t| self.take_clear(t)) {
+                Some(PendingClear::Depth(value)) => wgpu::LoadOp::Clear(value),
+                _ => wgpu::LoadOp::Load,
+            };
             let mut encoder = self.take_batch();
             // Copied in once per pass; draws joining it render on, and `end_pass` copies it back.
             if let Some((held, texture, size)) = &scratch {
@@ -709,15 +726,15 @@ impl Gpu {
             let colour: Vec<Option<wgpu::RenderPassColorAttachment>> =
                 std::iter::once(colour_view.as_ref())
                     .chain(extra_views.iter().map(Option::as_ref))
+                    .zip(colour_loads)
                     .take(colour_locations(colour_view.is_some(), &extra_views))
-                    .map(|view| {
+                    .map(|(view, load)| {
                         view.map(|view| wgpu::RenderPassColorAttachment {
                             view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                // Loaded, never cleared: a clear is its own method.
-                                load: wgpu::LoadOp::Load,
+                                load,
                                 store: wgpu::StoreOp::Store,
                             },
                         })
@@ -737,7 +754,7 @@ impl Gpu {
                     wgpu::RenderPassDepthStencilAttachment {
                         view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
+                            load: depth_load,
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -1050,6 +1067,79 @@ impl Gpu {
         if let (Some((held, texture, size)), Some(encoder)) = (scratch, self.batch.as_mut()) {
             encoder.copy_texture_to_texture(texture.as_image_copy(), held.as_image_copy(), size);
         }
+        self.record_pending_clears();
+    }
+
+    /// Whether the open pass draws into any of `textures`, or into a copy of one.
+    pub(super) fn pass_attaches(&self, textures: &[wgpu::Texture]) -> bool {
+        let Some(open) = &self.pass else {
+            return false;
+        };
+        textures.iter().any(|texture| {
+            open.colour.as_ref() == Some(texture)
+                || open.depth.as_ref() == Some(texture)
+                || open.extra_colours.iter().flatten().any(|t| t == texture)
+                || open
+                    .scratch
+                    .as_ref()
+                    .is_some_and(|(held, _, _)| held == texture)
+        })
+    }
+
+    /// The whole clear waiting for `texture`, which the caller now makes.
+    fn take_clear(&mut self, texture: &wgpu::Texture) -> Option<PendingClear> {
+        let at = self.pending_clears.iter().position(|(t, _)| t == texture)?;
+        self.clears_folded += 1;
+        Some(self.pending_clears.remove(at).1)
+    }
+
+    /// Record the whole clears no pass made, each in a pass of its own, before whatever the
+    /// batch records next.
+    fn record_pending_clears(&mut self) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        let mut encoder = self.batch.take().unwrap_or_else(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("draws"),
+                })
+        });
+        for (texture, clear) in std::mem::take(&mut self.pending_clears) {
+            let view = self.view(&texture, None);
+            let colour = match clear {
+                PendingClear::Colour(colour) => Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(colour),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                PendingClear::Depth(_) => None,
+            };
+            let depth = match clear {
+                PendingClear::Depth(value) => Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(value),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                PendingClear::Colour(_) => None,
+            };
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear"),
+                color_attachments: &[colour],
+                depth_stencil_attachment: depth,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        self.batch = Some(encoder);
     }
 
     /// Record the draw the open pass holds back. Instances merged into it read their instanced

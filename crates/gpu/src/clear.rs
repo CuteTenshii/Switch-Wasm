@@ -5,7 +5,7 @@ use crate::convert::{
     depth_texture_format, held_attachment_format, quantize_unorm16, write_mask, Widen,
 };
 use crate::readback::Held;
-use crate::{ClearKey, Gpu};
+use crate::{ClearKey, Gpu, PendingClear};
 use switch_core::gpu::engine::threed::Engine3D;
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::pipeline::{self as state};
@@ -55,6 +55,7 @@ impl Gpu {
             });
 
         let mut views = Vec::new();
+        let mut textures = Vec::new();
         for (target, blank) in [color.map(|(t, _, _)| t), depth.map(|(t, _)| t)]
             .into_iter()
             .flatten()
@@ -78,10 +79,27 @@ impl Gpu {
             held.dirty = true;
             held.writes += 1;
             held.overwritten.clear();
+            textures.push(held.texture.clone());
             views.push(
                 held.texture
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
+        }
+        let colour_clear = color
+            .filter(|_| whole)
+            .map(|(target, colour, _)| whole_colour(&target, colour));
+        // Left for the next pass to make as it begins, unless the open pass draws into it.
+        if whole && !self.pass_attaches(&textures) {
+            let clears = colour_clear
+                .map(PendingClear::Colour)
+                .into_iter()
+                .chain(depth.map(|(_, value)| PendingClear::Depth(value)));
+            for (texture, clear) in textures.into_iter().zip(clears) {
+                self.pending_clears
+                    .retain(|(pending, _)| *pending != texture);
+                self.pending_clears.push((texture, clear));
+            }
+            return Ok(());
         }
         let mut view = views.into_iter();
         let colour_view = color.map(|_| view.next().expect("a colour view"));
@@ -134,30 +152,7 @@ impl Gpu {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: match (whole, color) {
-                                // An integer target's clear value is its raw words, saturated.
-                                (true, Some((target, [r, g, b, a], _)))
-                                    if target.format.is_uint() =>
-                                {
-                                    let max = target.format.uint_max().unwrap_or(u32::MAX);
-                                    let word = |c: f32| f64::from(c.to_bits().min(max));
-                                    wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: word(r),
-                                        g: word(g),
-                                        b: word(b),
-                                        a: word(a),
-                                    })
-                                }
-                                (true, Some((_, [r, g, b, a], _))) => {
-                                    wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: f64::from(r),
-                                        g: f64::from(g),
-                                        b: f64::from(b),
-                                        a: f64::from(a),
-                                    })
-                                }
-                                _ => wgpu::LoadOp::Load,
-                            },
+                            load: colour_clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })
@@ -440,5 +435,26 @@ impl Gpu {
             });
         self.clear_pipelines.insert(key, pipeline.clone());
         Ok(pipeline)
+    }
+}
+
+/// The clear colour a whole clear of `target` writes: an integer target's is its raw words,
+/// saturated.
+fn whole_colour(target: &Target, [r, g, b, a]: [f32; 4]) -> wgpu::Color {
+    if target.format.is_uint() {
+        let max = target.format.uint_max().unwrap_or(u32::MAX);
+        let word = |c: f32| f64::from(c.to_bits().min(max));
+        return wgpu::Color {
+            r: word(r),
+            g: word(g),
+            b: word(b),
+            a: word(a),
+        };
+    }
+    wgpu::Color {
+        r: f64::from(r),
+        g: f64::from(g),
+        b: f64::from(b),
+        a: f64::from(a),
     }
 }

@@ -73,6 +73,8 @@ impl Gpu {
             passes_joined: 0,
             pass_splits: std::collections::HashMap::new(),
             pass_closed_at: None,
+            pending_clears: Vec::new(),
+            clears_folded: 0,
             held_copy_shapes: std::collections::HashMap::new(),
             buffers_uploaded: 0,
             buffers_reused: 0,
@@ -211,6 +213,7 @@ impl Gpu {
         self.space = Space::default();
         self.parked.clear();
         self.scratch.clear();
+        self.pending_clears.clear();
         self.bind_groups.clear();
         self.shared_buffers.clear();
         true

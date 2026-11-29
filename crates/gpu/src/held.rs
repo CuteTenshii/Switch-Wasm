@@ -516,7 +516,7 @@ impl Gpu {
             self.space.pending.push(pending);
         }
         // Destroyed rather than dropped, so a browser frees it without waiting for GC.
-        held.texture.destroy();
+        self.destroy_texture(&held.texture);
         if let Some(companion) = &held.companion {
             companion.texture.destroy();
         }
