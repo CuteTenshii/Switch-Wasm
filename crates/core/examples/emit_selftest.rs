@@ -1,7 +1,7 @@
 //! Emitted wasm against the interpreter on adversarial operands and memory:
 //! `emit_selftest`. Needs no title or keys, so it runs in CI.
 //!
-//! Encodings are swept from [`switch_core::cpu::emits`], never hand-assembled.
+//! Encodings are swept from [`switch_jit::emits`], never hand-assembled.
 //!
 //! ```text
 //! cargo run --release --example emit_selftest
@@ -16,7 +16,8 @@ use common::emit::{self, LAYOUT, POOL_AT};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use switch_arm::disasm::disassemble;
-use switch_core::cpu::{defers, emits, Cpu};
+use switch_core::cpu::Cpu;
+use switch_jit::{defers, emits};
 
 /// Slot of the `n`th window page, scattered so page-boundary checks are exercised.
 /// [`WINDOW_PAGES`] is prime, so the stepping reaches every slot.

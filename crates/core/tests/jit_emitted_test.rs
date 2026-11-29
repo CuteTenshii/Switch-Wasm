@@ -5,7 +5,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use switch_core::cpu::{set_jit_host, Cpu, Entry, JitHost, HOT, LEFT};
+use switch_core::cpu::{Cpu, HOT};
+use switch_jit::{set_jit_host, Entry, JitHost, LEFT};
 
 const CODE: u32 = 0x1000;
 

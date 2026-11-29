@@ -3,7 +3,7 @@
 
 use js_sys::{Function, Object, Reflect, Uint8Array, WebAssembly};
 use std::cell::RefCell;
-use switch_core::cpu::{set_jit_host, simd_probe, tail_call_probe, Entry, JitHost};
+use switch_jit::{set_jit_host, simd_probe, tail_call_probe, Entry, JitHost};
 use wasm_bindgen::{JsCast, JsValue};
 
 thread_local! {

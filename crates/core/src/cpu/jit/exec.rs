@@ -2,12 +2,6 @@
 //! arm does what the interpreter would, mostly through the same helpers.
 
 use super::cache::JitStats;
-use super::emit::{
-    emit_region, term_retires, writes_term, Refused, COUNT_MASK, LEFT, MAX_WHOLE, MEMBER_SHIFT,
-    PLT_STUB,
-};
-use super::host;
-use super::ir::{Block, Code, Exit, Op, PackedImm, Term};
 use crate::cpu::{Cpu, ExecMode, Result, RunReport, SELF_RETURN_TRAMPOLINE, TIME_SLICE};
 use std::rc::Rc;
 use std::sync::atomic::{fence, Ordering::SeqCst};
@@ -16,6 +10,12 @@ use switch_arm::loadstore::{Acc, PairKind, Wb};
 use switch_arm::regs::mask;
 use switch_arm::system::{SysOp, SysReg};
 use switch_jit::decode::translate;
+use switch_jit::emit::{
+    emit_region, term_retires, writes_term, Refused, COUNT_MASK, LEFT, MAX_WHOLE, MEMBER_SHIFT,
+    PLT_STUB,
+};
+use switch_jit::host;
+use switch_jit::ir::{Block, Code, Exit, Op, PackedImm, Term};
 
 /// Entries before a block is emitted as wasm. A region costs the core's thread milliseconds of
 /// V8 compiling, which boot code that runs a few thousand times never pays back.

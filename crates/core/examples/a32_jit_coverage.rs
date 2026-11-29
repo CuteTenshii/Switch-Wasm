@@ -6,7 +6,7 @@ mod common;
 use clap::Parser;
 use common::{Flow, Pace};
 use std::collections::HashMap;
-use switch_core::cpu::{a32_emits, a32_translates};
+use switch_jit::{a32_emits, a32_translates};
 
 const ROWS: usize = 25;
 

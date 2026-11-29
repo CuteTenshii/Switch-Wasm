@@ -262,7 +262,7 @@ const UNIX_TIME: i64 = 1_790_000_000;
 /// A machine with the `--no-jit` and `--no-vsync-throttle` flags applied.
 pub fn new_cpu() -> Cpu {
     let jit = !flags().shared.no_jit;
-    if jit && !switch_core::cpu::has_jit_host() {
+    if jit && !switch_jit::has_jit_host() {
         // Emitted blocks are wasm32 over the browser's linear memory; a host build cannot run them.
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {

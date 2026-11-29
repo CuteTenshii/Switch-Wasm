@@ -170,7 +170,7 @@ Translation and the emitter are the `switch-jit` crate (`crates/jit`), over the 
 
 ## `crates/core/examples/jit_coverage.rs`
 
-- Emitter coverage is answered statically by `switch_core::cpu::emits`, plus `writes_exit` for the branches it writes as exits or terminators (not `translates`, which says yes to forms the emitter still refuses), weighted by a real frame's instruction mix, not by host timing.
+- Emitter coverage is answered statically by `switch_jit::emits`, plus `writes_exit` for the branches it writes as exits or terminators (not `translates`, which says yes to forms the emitter still refuses), weighted by a real frame's instruction mix, not by host timing.
 
 ## `crates/core/examples/a32_jit_coverage.rs`
 

@@ -3,7 +3,8 @@
 
 use std::fmt::Write as _;
 use switch_arm::regs::DISCARD_SLOT;
-use switch_core::cpu::{Cpu, Layout};
+use switch_core::cpu::Cpu;
+use switch_jit::Layout;
 
 pub const REGS_AT: u32 = 0;
 pub const NZCV_AT: u32 = 0x1000;

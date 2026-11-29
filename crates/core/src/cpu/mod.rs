@@ -43,10 +43,7 @@ pub use crate::kernel::thread_report::ThreadReport;
 pub use crate::services::fs::{FsActivity, SaveDataQuota};
 pub use crate::services::storage::{Mount, SaveKey, StorageUsage};
 pub use a32::ExecMode;
-pub use jit::{
-    a32_emits, a32_translates, defers, emits, has_jit_host, set_jit_host, simd_probe,
-    tail_call_probe, translates, writes_exit, Entry, JitHost, JitStats, Layout, Refused, HOT, LEFT,
-};
+pub use jit::{JitStats, HOT};
 
 pub(crate) use crate::services::acc::{default_uid, DEFAULT_NICKNAME};
 pub use crate::services::acc::{random_uid, UserAccount, UsersRefused, MAX_USERS, NICKNAME_LEN};
