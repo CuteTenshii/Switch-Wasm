@@ -673,60 +673,29 @@ fn the_other_triangle_topologies_assemble() {
     assert!(assemble(Primitive::Points, 6).is_empty());
 }
 
-/// A points draw is not rasterized, but what its vertex shader stores lands:
-/// Nintendo Switch Sports resets records in memory with one.
-#[test]
-fn a_points_draw_lands_what_its_vertex_shader_stores() {
-    let mut h = Harness::new();
-    let dest = h.base + 0x1000;
-    h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(dest));
+fn only_shades_vertices(h: &mut Harness) -> bool {
+    let ctx = ExecCtx {
+        mem: &h.mem,
+        vmm: &h.vmm,
+        as_id: h.as_id,
+        host1x: &mut h.host1x,
+        stats: &mut h.stats,
+        trace: false,
+    };
+    super::super::only_shades_vertices(&h.engine, &ctx).unwrap()
+}
+
+/// Set the harness drawing `count` vertices from the first as `primitive`.
+fn draw_as(h: &mut Harness, primitive: u32, first: u32, count: u32) {
     h.engine.last_draw = DrawCall {
-        primitive: 0,
-        first: 5,
-        count: 3,
+        primitive,
+        first,
+        count,
         indexed: false,
         index_format: 0,
         base_vertex: 0,
         indirect: false,
     };
-    {
-        let ctx = ExecCtx {
-            mem: &h.mem,
-            vmm: &h.vmm,
-            as_id: 0,
-            host1x: &mut h.host1x,
-            stats: &mut h.stats,
-            trace: false,
-        };
-        assert!(
-            super::super::only_shades_vertices(&h.engine, &ctx).unwrap(),
-            "a store-only points draw"
-        );
-    }
-    let refused = h
-        .draw_with(&mut crate::gpu::renderer::Software)
-        .unwrap_err();
-    assert!(
-        format!("{refused:?}").contains("Points is not rasterized"),
-        "{refused:?}"
-    );
-    assert_eq!(
-        h.vmm.read_u32(&h.mem, dest).unwrap(),
-        7,
-        "the last vertex's store"
-    );
-
-    // A triangle draw is the rasterizer's whole job.
-    h.engine.last_draw.primitive = 4;
-    let ctx = ExecCtx {
-        mem: &h.mem,
-        vmm: &h.vmm,
-        as_id: 0,
-        host1x: &mut h.host1x,
-        stats: &mut h.stats,
-        trace: false,
-    };
-    assert!(!super::super::only_shades_vertices(&h.engine, &ctx).unwrap());
 }
 
 /// Fill the target with [`UNTOUCHED`].
@@ -736,6 +705,222 @@ fn fill_target(h: &mut Harness) {
     for i in 0..u64::from(TARGET_WIDTH * TARGET_HEIGHT) {
         ctx.write_u32(base + i * 4, UNTOUCHED).unwrap();
     }
+}
+
+/// The clip position the harness's viewport puts at window position `(x, y)`.
+fn at_window(x: f32, y: f32) -> [f32; 4] {
+    [
+        x / (TARGET_WIDTH as f32 / 2.0) - 1.0,
+        1.0 - y / (TARGET_HEIGHT as f32 / 2.0),
+        0.0,
+        1.0,
+    ]
+}
+
+/// The pixels of the target holding `texel`, as `(x, y)`.
+fn pixels_holding(h: &mut Harness, texel: u32) -> Vec<(u32, u32)> {
+    h.target()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &t)| t == texel)
+        .map(|(i, _)| (i as u32 % TARGET_WIDTH, i as u32 / TARGET_WIDTH))
+        .collect()
+}
+
+/// Every pixel from `(x0, y0)` to `(x1, y1)`, inclusive, row by row.
+fn square(x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<(u32, u32)> {
+    (y0..=y1)
+        .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
+        .collect()
+}
+
+/// Nintendo Switch Sports resets records in memory with a points draw whose vertex shader
+/// only stores, under a fragment program whose output map is empty: its stores land and no
+/// pixel changes, so it only shades vertices.
+#[test]
+fn a_store_only_points_draw_lands_its_stores_and_writes_no_pixel() {
+    let mut h = Harness::with_fragment_shader(with_output_map(0, two_colour_fragment_body()));
+    let dest = h.base + 0x1000;
+    h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(dest));
+    fill_target(&mut h);
+    draw_as(&mut h, 0, 5, 3);
+    assert!(only_shades_vertices(&mut h), "a store-only points draw");
+
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(
+        h.vmm.read_u32(&h.mem, dest).unwrap(),
+        7,
+        "the last vertex's store"
+    );
+    assert!(
+        h.target().iter().all(|&t| t == UNTOUCHED),
+        "an empty output map writes no colour"
+    );
+
+    // A triangle draw is the rasterizer's whole job.
+    h.engine.last_draw.primitive = 4;
+    assert!(!only_shades_vertices(&mut h));
+}
+
+/// A points draw whose fragment program writes colour draws pixels, so it is more than its
+/// vertices.
+#[test]
+fn a_store_only_points_draw_writing_colour_draws_pixels() {
+    let mut h = Harness::new();
+    h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(
+        h.base + 0x1000,
+    ));
+    draw_as(&mut h, 0, 0, 1);
+    assert!(!only_shades_vertices(&mut h));
+}
+
+/// Lines are still not rasterized, but what their vertex shader stores lands.
+#[test]
+fn a_lines_draw_lands_its_stores_and_is_refused() {
+    let mut h = Harness::new();
+    let dest = h.base + 0x1000;
+    h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(dest));
+    draw_as(&mut h, 1, 5, 4);
+    assert!(only_shades_vertices(&mut h), "a store-only lines draw");
+    let refused = h.draw_with(&mut Software).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("Lines is not rasterized"),
+        "{refused:?}"
+    );
+    assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 8);
+}
+
+#[test]
+fn a_point_covers_the_pixel_its_centre_lands_in() {
+    let mut h = Harness::new();
+    h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(1, at_window(12.25, 6.75), [0.0, 0.0, 1.0, 1.0]);
+    draw_as(&mut h, 0, 0, 2);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), vec![(5, 2)]);
+    assert_eq!(pixels_holding(&mut h, BLUE), vec![(12, 6)]);
+    assert_eq!(
+        pixels_holding(&mut h, 0).len() as u32,
+        TARGET_WIDTH * TARGET_HEIGHT - 2
+    );
+}
+
+/// A point on the corner of four pixels takes exactly one of them: the one two triangles
+/// over its square cover, by the fill rule triangles follow.
+#[test]
+fn a_point_on_a_pixel_corner_takes_the_pixel_its_square_covers() {
+    let mut h = Harness::new();
+    h.write_vertex(0, at_window(8.0, 4.0), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    let point = pixels_holding(&mut h, RED);
+    assert_eq!(point.len(), 1, "{point:?}");
+
+    let mut h = Harness::new();
+    for (i, (x, y)) in [(7.5, 3.5), (8.5, 3.5), (8.5, 4.5), (7.5, 4.5)]
+        .into_iter()
+        .enumerate()
+    {
+        h.write_vertex(i as u32, at_window(x, y), [1.0, 0.0, 0.0, 1.0]);
+    }
+    h.engine.regs.set(0x7C1, h.vertices() as u32 + 4 * 32);
+    draw_as(&mut h, 7, 0, 4);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(point, pixels_holding(&mut h, RED));
+}
+
+#[test]
+fn a_point_behind_the_eye_draws_nothing() {
+    let mut h = Harness::new();
+    h.write_vertex(0, [0.0, 0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(1, [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 2);
+    h.draw_with(&mut Software).unwrap();
+    assert!(pixels_holding(&mut h, RED).is_empty());
+}
+
+/// `PointSize` (0x546) widens every point into a square centred on it.
+#[test]
+fn a_point_size_draws_a_square_of_pixels() {
+    let mut h = Harness::new();
+    h.engine.regs.set(0x546, 3.0f32.to_bits());
+    h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), square(4, 1, 6, 3));
+
+    // Even widths centre on a pixel corner.
+    h.engine.regs.set(0x546, 2.0f32.to_bits());
+    h.write_vertex(0, at_window(10.0, 4.0), [0.0, 0.0, 1.0, 1.0]);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, BLUE), square(9, 3, 10, 4));
+}
+
+/// A square that hangs off the target draws the part on it.
+#[test]
+fn a_wide_point_off_the_edge_draws_what_lands_on_the_target() {
+    let mut h = Harness::new();
+    h.engine.regs.set(0x546, 3.0f32.to_bits());
+    h.write_vertex(0, at_window(0.5, 7.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), square(0, 6, 1, 7));
+}
+
+/// The vertex program's `a[0x6c]` sizes points only once `PointSizeAttribute` (0x644) says so.
+#[test]
+fn a_point_takes_the_programs_size_only_when_told_to() {
+    let mut h = Harness::new();
+    h.set_vertex_shader(&crate::gpu::testing::point_size_vertex_shader(3.0));
+    h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), vec![(5, 2)]);
+
+    h.engine.regs.set(0x644, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), square(4, 1, 6, 3));
+}
+
+/// A size below one pixel, and an unwritten `PointSize`, still draw one pixel.
+#[test]
+fn a_point_is_never_narrower_than_a_pixel() {
+    let mut h = Harness::new();
+    h.engine.regs.set(0x546, 0.25f32.to_bits());
+    h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), vec![(5, 2)]);
+}
+
+/// A point takes its vertex's depth, and is tested by it.
+#[test]
+fn a_point_is_depth_tested_at_its_vertex_depth() {
+    let mut h = Harness::new();
+    // GL_LESS against a zeroed depth surface: nothing nearer than 0 passes.
+    h.depth_target(0x0201);
+    h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    assert!(pixels_holding(&mut h, RED).is_empty());
+
+    // GL_GEQUAL at depth 0.5 passes and writes it.
+    h.engine
+        .regs
+        .set(crate::gpu::testing::DEPTH_TEST_FUNC, 0x0206);
+    let mut position = at_window(5.5, 2.5);
+    position[2] = 0.5;
+    h.write_vertex(0, position, [1.0, 0.0, 0.0, 1.0]);
+    h.draw_with(&mut Software).unwrap();
+    assert_eq!(pixels_holding(&mut h, RED), vec![(5, 2)]);
+    let written = h.depth();
+    let width = TARGET_WIDTH as usize;
+    assert_ne!(written[2 * width + 5], 0, "the point wrote its depth");
+    assert_eq!(
+        written.iter().filter(|&&d| d != 0).count(),
+        1,
+        "and only its own pixel's"
+    );
 }
 
 /// A fragment program whose header maps no output writes no colour, whatever its registers

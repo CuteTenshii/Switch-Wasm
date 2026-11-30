@@ -7,7 +7,7 @@ use super::setup::TriangleSetup;
 use super::vertex::{shade_vertex, to_screen, ShadedVertex, MAX_VERTEX_ATTRIBS, NUM_VARYINGS};
 use super::{assemble, Bounds, Primitive, ScreenVertex};
 use crate::gpu::engine::threed::{
-    BlendTarget, CullState, DepthTarget, DrawCall, Engine3D, RenderTarget, ScissorRect,
+    BlendTarget, CullState, DepthTarget, DrawCall, Engine3D, PointSize, RenderTarget, ScissorRect,
     ShaderStage, VertexArray, VertexAttrib, ViewportTransform,
 };
 use crate::gpu::exec::ExecCtx;
@@ -84,12 +84,12 @@ impl ClipVertex {
     }
 }
 
+/// The near plane: far enough from zero that the reciprocal stays finite.
+const NEAR_W: f32 = 1e-6;
+
 /// Clip a triangle against the near plane (`w > epsilon`), so nothing
 /// behind the eye is divided by.
 pub(super) fn clip_near(tri: [ClipVertex; 3]) -> Vec<[ClipVertex; 3]> {
-    /// Far enough from zero that the reciprocal stays finite.
-    const NEAR_W: f32 = 1e-6;
-
     let inside: Vec<bool> = tri.iter().map(|v| v.clip[3] > NEAR_W).collect();
     let count = inside.iter().filter(|&&i| i).count();
     if count == 3 {
@@ -117,7 +117,6 @@ pub(super) fn clip_near(tri: [ClipVertex; 3]) -> Vec<[ClipVertex; 3]> {
         .collect()
 }
 
-/// Run `engine.last_draw` into the bound render targets.
 /// Whether a program can write global memory.
 fn stores_globally(program: &Program) -> bool {
     program
@@ -126,27 +125,17 @@ fn stores_globally(program: &Program) -> bool {
         .any(|insn| matches!(insn.op, Op::Stg { .. } | Op::Atom { .. }))
 }
 
-/// Whether a fragment program writes colour: a header whose output map is empty writes none.
-fn writes_color(program: &Program) -> bool {
-    program
-        .header
-        .is_none_or(|header| header.writes_any_color())
+/// Whether a program writes memory or images, which outlive the invocation.
+fn has_side_effects(program: &Program) -> bool {
+    stores_globally(program)
+        || program
+            .insns
+            .iter()
+            .any(|insn| matches!(insn.op, Op::Sust { .. } | Op::Sured { .. }))
 }
 
-/// Whether [`draw`] would only run the vertex shader for what it stores, sampling
-/// no texture: a point or line draw, which nothing here rasterizes. Such a draw
-/// reads no render target, so it can run here while a device holds them.
-pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
-    if Primitive::from_raw(engine.last_draw.primitive)?.is_rasterized() {
-        return Ok(false);
-    }
-    let Some(binding) = engine.program(ShaderStage::VertexB) else {
-        return Ok(false);
-    };
-    let program = decode_program_from_memory(ctx, binding.addr, &|bank: u8| {
-        engine.bound_constbuf(ShaderStage::VertexB, bank as u32)
-    })?;
-    let samples = program.insns.iter().any(|insn| {
+fn samples_textures(program: &Program) -> bool {
+    program.insns.iter().any(|insn| {
         matches!(
             insn.op,
             Op::Texs { .. }
@@ -158,10 +147,54 @@ pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
                 | Op::Tld4s { .. }
                 | Op::Suld { .. }
         )
-    });
-    Ok(stores_globally(&program) && !samples)
+    })
 }
 
+/// Whether a fragment program writes colour: a header whose output map is empty writes none.
+fn writes_color(program: &Program) -> bool {
+    program
+        .header
+        .is_none_or(|header| header.writes_any_color())
+}
+
+fn decode_stage(engine: &Engine3D, ctx: &ExecCtx, stage: ShaderStage) -> Result<Option<Program>> {
+    let Some(binding) = engine.program(stage) else {
+        return Ok(None);
+    };
+    decode_program_from_memory(ctx, binding.addr, &|bank: u8| {
+        engine.bound_constbuf(stage, bank as u32)
+    })
+    .map(Some)
+}
+
+/// Whether [`draw`] would only run the vertex shader for what it stores, sampling no texture
+/// and writing no surface: a line draw, which nothing here rasterizes, or a points draw whose
+/// fragment stage writes no colour and stores nothing and that leaves depth alone. Such a
+/// draw changes no render target, so it can run here while a device holds them.
+pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
+    let primitive = Primitive::from_raw(engine.last_draw.primitive)?;
+    if primitive.is_triangles() {
+        return Ok(false);
+    }
+    let Some(vertex) = decode_stage(engine, ctx, ShaderStage::VertexB)? else {
+        return Ok(false);
+    };
+    if !stores_globally(&vertex) || samples_textures(&vertex) {
+        return Ok(false);
+    }
+    if !primitive.is_rasterized() {
+        return Ok(true);
+    }
+    if engine.depth_state().reaches_surface() && engine.depth_target()?.is_some() {
+        return Ok(false);
+    }
+    Ok(match decode_stage(engine, ctx, ShaderStage::Fragment)? {
+        Some(fragment) => !writes_color(&fragment) && !has_side_effects(&fragment),
+        None => true,
+    })
+}
+
+/// Run `engine.last_draw` into the bound render targets.
 pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
     let call = engine.last_draw;
     // Logical target 0, mapped through RenderTargetControl as a clear is.
@@ -208,10 +241,9 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
         0
     };
     let primitive = Primitive::from_raw(call.primitive)?;
-    // Report point and line topologies rather than silently drawing nothing.
+    // Report line topologies rather than silently drawing nothing.
     if !primitive.is_rasterized() {
-        // What the vertex shader stores still lands: Nintendo Switch Sports resets
-        // records in memory with a points draw that only writes through pointers.
+        // What the vertex shader stores still lands.
         if stores_globally(&vs_decoded) {
             shade_for_stores(engine, ctx, &vs_decoded, (&attribs, &arrays), index_base)?;
         }
@@ -305,16 +337,30 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
         stores: &global_stores,
         surface_stores: &surface_stores,
     };
+    let mut draw_piece =
+        |piece: &Piece, ctx: &mut ExecCtx, tally: &mut DrawTally| match quad.as_deref_mut() {
+            None => raster.pixels(piece, &mut fragment, ctx, tally),
+            Some(quad) => raster.quads(piece, quad, ctx, tally),
+        };
+    if primitive == Primitive::Points {
+        let size = engine.point_size();
+        for ordinal in 0..call.count {
+            let vertex = vertices.vertex(ctx, &mut cache, ordinal)?;
+            for piece in Piece::point(vertex, size, viewport, bounds, &mut tally)
+                .iter()
+                .flatten()
+            {
+                draw_piece(piece, ctx, &mut tally)?;
+            }
+        }
+    }
     for tri in triangles {
         let unclipped = vertices.triangle(ctx, &mut cache, tri)?;
         for clipped in clip_near(unclipped) {
             let Some(piece) = Piece::new(clipped, viewport, cull, bounds, &mut tally) else {
                 continue;
             };
-            match quad.as_deref_mut() {
-                None => raster.pixels(&piece, &mut fragment, ctx, &mut tally)?,
-                Some(quad) => raster.quads(&piece, quad, ctx, &mut tally)?,
-            }
+            draw_piece(&piece, ctx, &mut tally)?;
         }
     }
     tally.report(&call, primitive, blend_target, bounds);
@@ -623,7 +669,24 @@ impl VertexFetch<'_> {
         })
     }
 
-    /// Shade the vertices of the draw's `tri`, through `cache`, which is per index.
+    /// Shade the draw's `ordinal`th vertex through `cache`, which is per index.
+    #[inline]
+    fn vertex(
+        &self,
+        ctx: &mut ExecCtx,
+        cache: &mut crate::IdMap<u32, ShadedVertex>,
+        ordinal: u32,
+    ) -> Result<ShadedVertex> {
+        let index = self.index(&*ctx, ordinal)?;
+        if let Some(v) = cache.get(&index) {
+            return Ok(*v);
+        }
+        let v = self.shade(ctx, index)?;
+        cache.insert(index, v);
+        Ok(v)
+    }
+
+    /// Shade the vertices of the draw's `tri`, through `cache`.
     #[inline]
     fn triangle(
         &self,
@@ -631,18 +694,11 @@ impl VertexFetch<'_> {
         cache: &mut crate::IdMap<u32, ShadedVertex>,
         tri: [u32; 3],
     ) -> Result<[ClipVertex; 3]> {
-        let mut shaded: Vec<ShadedVertex> = Vec::with_capacity(3);
-        for &ordinal in &tri {
-            let index = self.index(&*ctx, ordinal)?;
-            if let Some(v) = cache.get(&index) {
-                shaded.push(*v);
-                continue;
-            }
-            let v = self.shade(ctx, index)?;
-            cache.insert(index, v);
-            shaded.push(v);
-        }
-
+        let shaded = [
+            self.vertex(ctx, cache, tri[0])?,
+            self.vertex(ctx, cache, tri[1])?,
+            self.vertex(ctx, cache, tri[2])?,
+        ];
         Ok([
             ClipVertex {
                 clip: shaded[0].clip,
@@ -692,7 +748,8 @@ impl VertexFetch<'_> {
     }
 }
 
-/// One near-clipped triangle that survived culling and has pixels in the draw's bounds.
+/// One near-clipped triangle that survived culling, or half of a point's square, with
+/// pixels in the draw's bounds.
 struct Piece {
     tri: TriangleSetup,
     shaded: [ShadedVertex; 3],
@@ -713,20 +770,11 @@ impl Piece {
         bounds: Bounds,
         tally: &mut DrawTally,
     ) -> Option<Piece> {
-        let shaded: [ShadedVertex; 3] = [
-            ShadedVertex {
-                clip: piece[0].clip,
-                varyings: piece[0].varyings,
-            },
-            ShadedVertex {
-                clip: piece[1].clip,
-                varyings: piece[1].varyings,
-            },
-            ShadedVertex {
-                clip: piece[2].clip,
-                varyings: piece[2].varyings,
-            },
-        ];
+        let shaded: [ShadedVertex; 3] = piece.map(|v| ShadedVertex {
+            clip: v.clip,
+            varyings: v.varyings,
+            point_size: None,
+        });
         let projected: Vec<(ScreenVertex, f32, f32)> =
             shaded.iter().map(|v| to_screen(v.clip, viewport)).collect();
         let screen = [projected[0].0, projected[1].0, projected[2].0];
@@ -740,7 +788,60 @@ impl Piece {
             return None;
         }
         let front = front_facing(cull, screen).unwrap_or(true);
+        Piece::in_bounds(screen, shaded, inv_w, window_z, front, bounds, tally)
+    }
 
+    /// The two triangles of the square `size` draws `vertex` as, centred on it. Its every pixel
+    /// takes the vertex's depth and varyings, and faces front; a point at or behind the eye
+    /// draws nothing.
+    fn point(
+        vertex: ShadedVertex,
+        size: PointSize,
+        viewport: ViewportTransform,
+        bounds: Bounds,
+        tally: &mut DrawTally,
+    ) -> [Option<Piece>; 2] {
+        if vertex.clip[3] <= NEAR_W {
+            tally.culled += 1;
+            return [None, None];
+        }
+        let (centre, inv_w, window_z) = to_screen(vertex.clip, viewport);
+        let half = point_width(size, &vertex) / 2.0;
+        let corner = |dx: f32, dy: f32| ScreenVertex {
+            x: centre.x + dx * half,
+            y: centre.y + dy * half,
+        };
+        let (top_left, top_right) = (corner(-1.0, -1.0), corner(1.0, -1.0));
+        let (bottom_right, bottom_left) = (corner(1.0, 1.0), corner(-1.0, 1.0));
+        [
+            [top_left, top_right, bottom_right],
+            [top_left, bottom_right, bottom_left],
+        ]
+        .map(|screen| {
+            tally.triangles += 1;
+            tally.geometry(screen);
+            Piece::in_bounds(
+                screen,
+                [vertex; 3],
+                [inv_w; 3],
+                [window_z; 3],
+                true,
+                bounds,
+                tally,
+            )
+        })
+    }
+
+    /// Set up the triangle `screen`, or count why it has no pixels in `bounds`.
+    fn in_bounds(
+        screen: [ScreenVertex; 3],
+        shaded: [ShadedVertex; 3],
+        inv_w: [f32; 3],
+        window_z: [f32; 3],
+        front: bool,
+        bounds: Bounds,
+        tally: &mut DrawTally,
+    ) -> Option<Piece> {
         let Some(tri) = TriangleSetup::new(screen[0], screen[1], screen[2]) else {
             tally.degenerate += 1;
             return None;
@@ -759,6 +860,17 @@ impl Piece {
             bbox: (min_x, max_x, min_y, max_y),
         })
     }
+}
+
+/// The width in pixels of the square a point draws as: the program's size where the draw
+/// takes it from the program and the program wrote one, else the register's; at least 1.
+fn point_width(size: PointSize, vertex: &ShadedVertex) -> f32 {
+    let width = match vertex.point_size {
+        Some(written) if size.from_program => written,
+        _ => size.fixed,
+    };
+    // `max` also turns NaN into 1.
+    width.max(1.0)
 }
 
 /// What shading and writing a draw's fragments reads.

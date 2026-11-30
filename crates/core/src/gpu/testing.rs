@@ -28,6 +28,30 @@ pub fn passthrough_vertex_shader() -> Vec<u8> {
     bytes
 }
 
+/// [`passthrough_vertex_shader`] that also writes `gl_PointSize = size`.
+pub fn point_size_vertex_shader(size: f32) -> Vec<u8> {
+    let size = size.to_bits();
+    let mut bytes = block(
+        (0xfc20070f, 0x081f8441),
+        (0x0807ff00, 0xefd9ff80), // ld b128 $r0 a[0x80] 0x0  (aPosition)
+        (0x0707ff00, 0xeff1ff80), // st b128 a[0x70] $r0 0x0  (gl_Position)
+        (0x0907ff00, 0xefd9ff80), // ld b128 $r0 a[0x90] 0x0  (aColor)
+    );
+    bytes.extend(block(
+        (0xfc2207e1, 0x001f8c40),
+        (0x0807ff00, 0xeff1ff80), // st b128 a[0x80] $r0 0x0  (vColor)
+        ((size & 0xfff) << 20 | 0x0007_f004, 0x0100_0000 | size >> 12), // mov32i $r4 size
+        (0x06c7ff04, 0xeff07f80), // st b32 a[0x6c] $r4 0x0  (gl_PointSize)
+    ));
+    bytes.extend(block(
+        (0xfc2207e1, 0x001f8c40),
+        (0x0007000f, 0xe3000000), // exit
+        (0x00070f00, 0x50b00000), // nop (padding, never reached)
+        (0x00070f00, 0x50b00000), // nop (padding, never reached)
+    ));
+    bytes
+}
+
 /// `*(u32 *)dest = gl_VertexID;` and nothing else: no position, only a store.
 pub fn vertex_id_store_shader(dest: u64) -> Vec<u8> {
     let mov32i = |dst: u64, imm: u32| {

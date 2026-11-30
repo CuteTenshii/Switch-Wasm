@@ -9,6 +9,8 @@ use crate::Result;
 use switch_shader::compiled::Compiled;
 use switch_shader::interp::{ConstantSource, Env, Invocation, TextureSource};
 
+/// The `a[]` offset of a vertex's point size.
+pub(super) const POINT_SIZE_OFFSET: u16 = 0x6c;
 /// The `a[]` offset of the clip position, and the fixed interpolated-`1/w` slot.
 pub(super) const CLIP_POS_OFFSET: u16 = 0x70;
 pub(super) const INV_W_OFFSET: u16 = 0x7c;
@@ -32,6 +34,8 @@ pub(super) const MAX_VERTEX_ATTRIBS: u32 = 16;
 pub(super) struct ShadedVertex {
     pub(super) clip: [f32; 4],
     pub(super) varyings: [[f32; 4]; NUM_VARYINGS],
+    /// The point size the program wrote, if it wrote one.
+    pub(super) point_size: Option<f32>,
 }
 
 pub(super) fn shade_vertex(
@@ -91,7 +95,11 @@ pub(super) fn shade_vertex(
             }
         }
     }
-    Ok(ShadedVertex { clip, varyings })
+    Ok(ShadedVertex {
+        clip,
+        varyings,
+        point_size: inv.attr_out.written(POINT_SIZE_OFFSET),
+    })
 }
 
 /// Clip position to window space: perspective divide, then the guest's

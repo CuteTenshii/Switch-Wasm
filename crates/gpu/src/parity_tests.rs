@@ -4318,23 +4318,26 @@ fn the_latch_lets_go_after_clean_frames_and_waits_longer_each_time() {
     assert_eq!(gpu.unlatched, 2);
 }
 
-/// A points draw that only stores runs its vertex shader on the rasterizer, which reads
-/// no render target, so it neither counts as a fallback nor hands the frames over.
+/// A points draw that only stores, under a fragment program that writes no colour, runs on
+/// the rasterizer without changing a render target, so it neither counts as a fallback nor
+/// hands the frames over.
 #[test]
 fn a_store_only_points_draw_lands_without_latching_the_frame() {
     let Some((_serial, mut gpu)) = device() else {
         return;
     };
     gpu.deferred_readbacks = true;
-    let mut h = Harness::new();
+    let mut h = Harness::with_fragment_shader(testing::with_output_map(
+        0,
+        testing::two_colour_fragment_body(),
+    ));
     let dest = h.base + 0x1000;
     h.set_vertex_shader(&testing::vertex_id_store_shader(dest));
     h.engine.last_draw.primitive = 0;
 
     h.clear_with(&mut gpu, [true; 4]).expect("the clear");
     let fallbacks = gpu.fallbacks;
-    // The points themselves are still refused.
-    let _ = h.draw_with(&mut gpu);
+    h.draw_with(&mut gpu).expect("the draw");
     assert_eq!(
         gpu.fallbacks, fallbacks,
         "counted as a fallback: {:?}",
@@ -6228,6 +6231,56 @@ fn a_later_output_draws_beside_a_masked_output_0_on_both_renderers() {
     });
 }
 
+/// Draw the harness's first `count` vertices as points.
+fn points(h: &mut Harness, count: u32) {
+    h.engine.last_draw.primitive = 0;
+    h.engine.last_draw.count = count;
+}
+
+/// The clip position the harness's viewport puts at window position `(x, y)`.
+fn at_window(x: f32, y: f32) -> [f32; 4] {
+    [
+        x / (testing::TARGET_WIDTH as f32 / 2.0) - 1.0,
+        1.0 - y / (testing::TARGET_HEIGHT as f32 / 2.0),
+        0.0,
+        1.0,
+    ]
+}
+
+/// One-pixel points land on the same pixels on both renderers. A point exactly on a pixel
+/// corner is left out: the renderers break that tie differently, for triangles as well.
+#[test]
+fn a_point_lands_on_the_same_pixel_on_both_renderers() {
+    agrees(|h| {
+        h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+        h.write_vertex(1, at_window(1.75, 6.25), [0.0, 1.0, 0.0, 1.0]);
+        h.write_vertex(2, at_window(12.25, 6.75), [0.0, 0.0, 1.0, 1.0]);
+        points(h, 3);
+    });
+}
+
+/// WebGPU draws every point a pixel wide, so a wider one is the rasterizer's.
+#[test]
+fn a_point_wider_than_a_pixel_falls_back_to_the_rasterizer() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let build = |renderer: &mut dyn Renderer| {
+        let mut h = Harness::new();
+        h.engine.regs.set(0x546, 3.0f32.to_bits());
+        h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
+        points(&mut h, 1);
+        h.draw_with(renderer).expect("the draw");
+        h.flush_with(renderer);
+        h.target()
+    };
+    let want = build(&mut Software);
+    let before = gpu.fallbacks;
+    let got = build(&mut gpu);
+    assert_eq!(gpu.fallbacks, before + 1, "the device drew a wide point");
+    assert_eq!(got, want);
+}
+
 /// A fragment program whose header maps no output writes no colour on either renderer.
 #[test]
 fn a_fragment_program_mapping_no_output_writes_no_colour_on_either_renderer() {
@@ -6244,4 +6297,32 @@ fn a_fragment_program_mapping_no_output_writes_no_colour_on_either_renderer() {
             h.triangle([0.0; 4]);
         },
     );
+}
+
+/// Nintendo Switch Sports resets records with a points draw whose vertex shader only stores,
+/// under a fragment program that writes no colour. The rasterizer runs it without it counting
+/// as a fallback, its stores land, and no pixel changes.
+#[test]
+fn a_store_only_points_draw_lands_its_stores_and_leaves_the_target() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let mut h = Harness::with_fragment_shader(testing::with_output_map(
+        0,
+        testing::two_colour_fragment_body(),
+    ));
+    let dest = h.base + 0x1000;
+    h.set_vertex_shader(&testing::vertex_id_store_shader(dest));
+    h.engine.last_draw.first = 5;
+    points(&mut h, 3);
+    let before = gpu.fallbacks;
+    h.draw_with(&mut gpu).expect("the draw");
+    h.flush_with(&mut gpu);
+    assert_eq!(
+        gpu.fallbacks, before,
+        "it fell back: {:?}",
+        gpu.last_fallback
+    );
+    assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 7);
+    assert!(h.target().iter().all(|&t| t == 0));
 }

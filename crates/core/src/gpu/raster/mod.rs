@@ -18,8 +18,7 @@ pub use draw::{draw, only_shades_vertices};
 pub use fragment::QUAD;
 pub use setup::{rasterize_triangle, rasterize_triangle_weighted, TriangleSetup};
 
-/// The `DkPrimitive` topologies (deko3d.h). Points and lines are recognised
-/// but not rasterized.
+/// The `DkPrimitive` topologies (deko3d.h). Lines are recognised but not rasterized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Primitive {
     Points,
@@ -51,8 +50,13 @@ impl Primitive {
         }
     }
 
-    /// Whether this renderer assembles it into triangles: points and lines it does not.
+    /// Whether this renderer draws it: everything but lines.
     pub fn is_rasterized(self) -> bool {
+        self == Primitive::Points || self.is_triangles()
+    }
+
+    /// Whether it is assembled into triangles, the only primitives with a facing to cull by.
+    pub fn is_triangles(self) -> bool {
         !matches!(
             self,
             Primitive::Points | Primitive::Lines | Primitive::LineLoop | Primitive::LineStrip

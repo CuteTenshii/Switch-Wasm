@@ -161,6 +161,12 @@ const MULTISAMPLE_CONTROL: u32 = 0x54F;
 /// A `MsaaMode`; see [`SampleGrid`].
 const MULTISAMPLE_MODE: u32 = 0x574;
 
+// --- Points ---
+/// An `f32`; the hardware resets it to 1.
+const POINT_SIZE: u32 = 0x546;
+/// Bit 0: the vertex program's `a[0x6c]` sets the size instead (Eden's `point_size_attribute`).
+const POINT_SIZE_ATTRIBUTE: u32 = 0x644;
+
 // --- Constant-buffer stage binding ---
 // Writing `Bind[slot].Constbuf` snapshots the selected constbuf into that stage's bank.
 const BIND: u32 = 0x900;
@@ -322,6 +328,15 @@ pub struct CullState {
     pub front_ccw: bool,
     pub cull_front: bool,
     pub cull_back: bool,
+}
+
+/// How wide a point draw's points are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointSize {
+    /// The size in pixels when the vertex program doesn't set it.
+    pub fixed: f32,
+    /// Whether the vertex program's point-size output sets it.
+    pub from_program: bool,
 }
 
 /// A draw the engine was asked to perform.

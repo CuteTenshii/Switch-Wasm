@@ -16,9 +16,11 @@ use switch_shader::attribute::{AttributeBase, Packed1010102};
 /// A piece of state that has no WebGPU spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A topology neither renderer assembles into triangles (lines, points);
+    /// A topology WebGPU lacks and neither renderer assembles into triangles (line loops);
     /// fans, quads and polygons go through [`Pipeline::expand`].
     Topology(Primitive),
+    /// Points wider than a pixel, or as wide as the vertex program says: WebGPU's are one pixel.
+    PointSize,
     /// A blend factor with no equivalent, or an unknown code.
     BlendFactor {
         code: u32,
@@ -51,6 +53,7 @@ impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unsupported::Topology(primitive) => write!(f, "no topology for {primitive:?}"),
+            Unsupported::PointSize => write!(f, "points wider than a pixel"),
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
             Unsupported::DepthCompare { code } => write!(f, "no depth comparison for {code:#x}"),
@@ -583,6 +586,12 @@ impl Pipeline {
         let (vertex_buffers, fixed_attributes) = vertex_buffers(engine)?;
 
         let (topology, expand) = topology(primitive)?;
+        if primitive == Primitive::Points {
+            let size = engine.point_size();
+            if size.from_program || size.fixed > 1.0 {
+                return Err(Unsupported::PointSize);
+            }
+        }
         Ok(Pipeline {
             topology,
             expand,
@@ -595,7 +604,7 @@ impl Pipeline {
             cull: match (cull.enabled, cull.cull_front, cull.cull_back) {
                 (false, _, _) | (_, false, false) => Cull::None,
                 // Culling applies to triangles only.
-                (_, true, true) if !primitive.is_rasterized() => Cull::None,
+                (_, true, true) if !primitive.is_triangles() => Cull::None,
                 (_, true, true) => {
                     // A draw that culls both faces draws nothing, which WebGPU can't say;
                     // see [`culls_every_triangle`].
@@ -654,7 +663,7 @@ pub fn culls_every_triangle(engine: &Engine3D) -> bool {
     cull.enabled
         && cull.cull_front
         && cull.cull_back
-        && Primitive::from_raw(engine.last_draw.primitive).is_ok_and(Primitive::is_rasterized)
+        && Primitive::from_raw(engine.last_draw.primitive).is_ok_and(Primitive::is_triangles)
 }
 
 /// Whether the draw's fragment stage is disabled and it leaves depth alone, so it changes
@@ -668,7 +677,7 @@ pub fn writes_no_surface(engine: &Engine3D) -> bool {
 }
 
 /// WebGPU topology, and the primitive whose indices `raster::assemble` must
-/// rewrite first. Line loops, points and lines are drawn by neither renderer.
+/// rewrite first. Line loops are drawn by neither renderer.
 fn topology(primitive: Primitive) -> Result<(Topology, Option<Primitive>), Unsupported> {
     match primitive {
         Primitive::Points => Ok((Topology::PointList, None)),
