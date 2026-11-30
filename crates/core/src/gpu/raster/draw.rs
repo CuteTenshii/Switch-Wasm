@@ -5,7 +5,7 @@ use super::fragment::{
 };
 use super::setup::TriangleSetup;
 use super::vertex::{shade_vertex, to_screen, ShadedVertex, MAX_VERTEX_ATTRIBS, NUM_VARYINGS};
-use super::{assemble, Bounds, Primitive, ScreenVertex};
+use super::{assemble, assemble_lines, Bounds, Primitive, ScreenVertex};
 use crate::gpu::engine::threed::{
     BlendTarget, CullState, DepthTarget, DrawCall, Engine3D, PointSize, RenderTarget, ScissorRect,
     ShaderStage, VertexArray, VertexAttrib, ViewportTransform,
@@ -86,6 +86,18 @@ impl ClipVertex {
 
 /// The near plane: far enough from zero that the reciprocal stays finite.
 const NEAR_W: f32 = 1e-6;
+
+/// Clip a segment against the near plane as [`clip_near`] clips a triangle; `None` when it
+/// lies wholly at or behind it.
+pub(super) fn clip_segment_near([a, b]: [ClipVertex; 2]) -> Option<[ClipVertex; 2]> {
+    let crossing = || ClipVertex::lerp(&a, &b, (NEAR_W - a.clip[3]) / (b.clip[3] - a.clip[3]));
+    match (a.clip[3] > NEAR_W, b.clip[3] > NEAR_W) {
+        (true, true) => Some([a, b]),
+        (true, false) => Some([a, crossing()]),
+        (false, true) => Some([crossing(), b]),
+        (false, false) => None,
+    }
+}
 
 /// Clip a triangle against the near plane (`w > epsilon`), so nothing
 /// behind the eye is divided by.
@@ -181,10 +193,9 @@ fn reaches_no_pixel(engine: &Engine3D) -> bool {
 }
 
 /// Whether [`draw`] would only run the vertex shader for what it stores, sampling no texture
-/// and writing no surface: a draw that [reaches no pixel](reaches_no_pixel), a line draw,
-/// which nothing here rasterizes, or a points draw whose fragment stage writes no colour and
-/// stores nothing and that leaves depth alone. Such a draw changes no render target, so it
-/// can run here while a device holds them.
+/// and writing no surface: a draw that [reaches no pixel](reaches_no_pixel), or a point or
+/// line draw whose fragment stage writes no colour and stores nothing and that leaves depth
+/// alone. Such a draw changes no render target, so it can run here while a device holds them.
 pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
     let primitive = Primitive::from_raw(engine.last_draw.primitive)?;
     let no_pixel = reaches_no_pixel(engine);
@@ -197,7 +208,7 @@ pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
     if !stores_globally(&vertex) || samples_textures(&vertex) {
         return Ok(false);
     }
-    if no_pixel || !primitive.is_rasterized() {
+    if no_pixel {
         return Ok(true);
     }
     if engine.depth_state().reaches_surface() && engine.depth_target()?.is_some() {
@@ -258,16 +269,6 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
     );
 
     let primitive = Primitive::from_raw(call.primitive)?;
-    // Report line topologies rather than silently drawing nothing.
-    if !primitive.is_rasterized() {
-        // What the vertex shader stores still lands.
-        if stores_globally(&vs_decoded) {
-            shade_for_stores(engine, ctx, &vs_decoded, (&attribs, &arrays), index_base)?;
-        }
-        return Err(Error::Gpu(format!(
-            "raster: {primitive:?} is not rasterized"
-        )));
-    }
     let viewport = engine.viewport_transform();
     let grid = engine.sample_grid()?;
     let sample_mask = engine.sample_mask();
@@ -359,6 +360,19 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
             None => raster.pixels(piece, &mut fragment, ctx, tally),
             Some(quad) => raster.quads(piece, quad, ctx, tally),
         };
+    let line_width = engine.line_width();
+    for segment in assemble_lines(primitive, call.count) {
+        let ends = [
+            vertices.vertex(ctx, &mut cache, segment[0])?,
+            vertices.vertex(ctx, &mut cache, segment[1])?,
+        ];
+        for piece in Piece::line(ends, line_width, viewport, bounds, &mut tally)
+            .iter()
+            .flatten()
+        {
+            draw_piece(piece, ctx, &mut tally)?;
+        }
+    }
     if primitive == Primitive::Points {
         let size = engine.point_size();
         for ordinal in 0..call.count {
@@ -766,8 +780,8 @@ impl VertexFetch<'_> {
     }
 }
 
-/// One near-clipped triangle that survived culling, or half of a point's square, with
-/// pixels in the draw's bounds.
+/// One near-clipped triangle that survived culling, or half of a point's square or a line's
+/// rectangle, with pixels in the draw's bounds.
 struct Piece {
     tri: TriangleSetup,
     shaded: [ShadedVertex; 3],
@@ -843,6 +857,68 @@ impl Piece {
                 [vertex; 3],
                 [inv_w; 3],
                 [window_z; 3],
+                true,
+                bounds,
+                tally,
+            )
+        })
+    }
+
+    /// The two triangles of the rectangle `width` pixels wide that a line from `ends[0]` to
+    /// `ends[1]` draws as, its ends square at the vertices. Its varyings and depth run along
+    /// it from one vertex's to the other's, and it faces front; the part at or behind the eye
+    /// is clipped away.
+    fn line(
+        ends: [ShadedVertex; 2],
+        width: f32,
+        viewport: ViewportTransform,
+        bounds: Bounds,
+        tally: &mut DrawTally,
+    ) -> [Option<Piece>; 2] {
+        let clip = |v: ShadedVertex| ClipVertex {
+            clip: v.clip,
+            varyings: v.varyings,
+        };
+        let Some([a, b]) = clip_segment_near([clip(ends[0]), clip(ends[1])]) else {
+            tally.culled += 1;
+            return [None, None];
+        };
+        let shaded = |v: ClipVertex| ShadedVertex {
+            clip: v.clip,
+            varyings: v.varyings,
+            point_size: None,
+        };
+        let (a, b) = (shaded(a), shaded(b));
+        let (a_screen, a_inv_w, a_z) = to_screen(a.clip, viewport);
+        let (b_screen, b_inv_w, b_z) = to_screen(b.clip, viewport);
+        let (dx, dy) = (b_screen.x - a_screen.x, b_screen.y - a_screen.y);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length == 0.0 || !length.is_finite() {
+            tally.degenerate += 1;
+            return [None, None];
+        }
+        // Half the width, across the line.
+        let scale = width.max(1.0) / 2.0 / length;
+        let (nx, ny) = (-dy * scale, dx * scale);
+        let offset = |v: ScreenVertex, side: f32| ScreenVertex {
+            x: v.x + nx * side,
+            y: v.y + ny * side,
+        };
+        let (a_left, a_right) = (offset(a_screen, 1.0), offset(a_screen, -1.0));
+        let (b_left, b_right) = (offset(b_screen, 1.0), offset(b_screen, -1.0));
+        let ends = [(a, a_inv_w, a_z), (b, b_inv_w, b_z)];
+        [
+            ([a_left, b_left, b_right], [0, 1, 1]),
+            ([a_left, b_right, a_right], [0, 1, 0]),
+        ]
+        .map(|(screen, of)| {
+            tally.triangles += 1;
+            tally.geometry(screen);
+            Piece::in_bounds(
+                screen,
+                of.map(|end: usize| ends[end].0),
+                of.map(|end: usize| ends[end].1),
+                of.map(|end: usize| ends[end].2),
                 true,
                 bounds,
                 tally,

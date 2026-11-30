@@ -16,11 +16,13 @@ use switch_shader::attribute::{AttributeBase, Packed1010102};
 /// A piece of state that has no WebGPU spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A topology WebGPU lacks and neither renderer assembles into triangles (line loops);
+    /// A topology WebGPU lacks and that is not assembled into triangles (line loops);
     /// fans, quads and polygons go through [`Pipeline::expand`].
     Topology(Primitive),
     /// Points wider than a pixel, or as wide as the vertex program says: WebGPU's are one pixel.
     PointSize,
+    /// Lines wider than a pixel: WebGPU's are one pixel.
+    LineWidth,
     /// A blend factor with no equivalent, or an unknown code.
     BlendFactor {
         code: u32,
@@ -54,6 +56,7 @@ impl fmt::Display for Unsupported {
         match self {
             Unsupported::Topology(primitive) => write!(f, "no topology for {primitive:?}"),
             Unsupported::PointSize => write!(f, "points wider than a pixel"),
+            Unsupported::LineWidth => write!(f, "lines wider than a pixel"),
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
             Unsupported::DepthCompare { code } => write!(f, "no depth comparison for {code:#x}"),
@@ -592,6 +595,10 @@ impl Pipeline {
                 return Err(Unsupported::PointSize);
             }
         }
+        if matches!(primitive, Primitive::Lines | Primitive::LineStrip) && engine.line_width() > 1.0
+        {
+            return Err(Unsupported::LineWidth);
+        }
         Ok(Pipeline {
             topology,
             expand,
@@ -677,7 +684,7 @@ pub fn writes_no_surface(engine: &Engine3D) -> bool {
 }
 
 /// WebGPU topology, and the primitive whose indices `raster::assemble` must
-/// rewrite first. Line loops are drawn by neither renderer.
+/// rewrite first. WebGPU has no line loop, which the rasterizer draws instead.
 fn topology(primitive: Primitive) -> Result<(Topology, Option<Primitive>), Unsupported> {
     match primitive {
         Primitive::Points => Ok((Topology::PointList, None)),

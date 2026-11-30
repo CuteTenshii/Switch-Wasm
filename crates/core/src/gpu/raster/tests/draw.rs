@@ -670,6 +670,16 @@ fn the_other_triangle_topologies_assemble() {
         vec![[0, 1, 2], [2, 1, 3]]
     );
     assert!(assemble(Primitive::Lines, 6).is_empty());
+    assert_eq!(assemble_lines(Primitive::Lines, 5), vec![[0, 1], [2, 3]]);
+    assert_eq!(
+        assemble_lines(Primitive::LineStrip, 3),
+        vec![[0, 1], [1, 2]]
+    );
+    assert_eq!(
+        assemble_lines(Primitive::LineLoop, 3),
+        vec![[0, 1], [1, 2], [2, 0]]
+    );
+    assert!(assemble_lines(Primitive::Triangles, 6).is_empty());
     assert!(assemble(Primitive::Points, 6).is_empty());
 }
 
@@ -799,20 +809,146 @@ fn a_draw_reaching_no_pixel_lands_what_its_vertex_shader_stores() {
     }
 }
 
-/// Lines are still not rasterized, but what their vertex shader stores lands.
+/// A store-only line draw under a fragment program that writes no colour only shades its
+/// vertices, as a points draw does.
 #[test]
-fn a_lines_draw_lands_its_stores_and_is_refused() {
-    let mut h = Harness::new();
+fn a_store_only_lines_draw_lands_its_stores_and_writes_no_pixel() {
+    let mut h = Harness::with_fragment_shader(with_output_map(0, two_colour_fragment_body()));
     let dest = h.base + 0x1000;
     h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(dest));
+    fill_target(&mut h);
     draw_as(&mut h, 1, 5, 4);
     assert!(only_shades_vertices(&mut h), "a store-only lines draw");
-    let refused = h.draw_with(&mut Software).unwrap_err();
-    assert!(
-        format!("{refused:?}").contains("Lines is not rasterized"),
-        "{refused:?}"
-    );
+    h.draw_with(&mut Software).unwrap();
     assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 8);
+    assert!(h.target().iter().all(|&t| t == UNTOUCHED));
+}
+
+/// Draw `ends` as a lines draw in opaque red to blue, and give the pixels it lit.
+fn line(h: &mut Harness, ends: &[(f32, f32)], primitive: u32) -> Vec<(u32, u32)> {
+    for (i, &(x, y)) in ends.iter().enumerate() {
+        h.write_vertex(i as u32, at_window(x, y), [1.0, 0.0, 0.0, 1.0]);
+    }
+    h.engine
+        .regs
+        .set(0x7C1, h.vertices() as u32 + ends.len() as u32 * 32);
+    draw_as(h, primitive, 0, ends.len() as u32);
+    h.draw_with(&mut Software).unwrap();
+    pixels_holding(h, RED)
+}
+
+/// A one-pixel line lights the pixel centres within half a pixel of it, between its ends.
+#[test]
+fn a_line_lights_the_pixels_along_it() {
+    let row = |y: u32, xs: std::ops::Range<u32>| xs.map(|x| (x, y)).collect::<Vec<_>>();
+    assert_eq!(
+        line(&mut Harness::new(), &[(1.5, 1.5), (9.5, 1.5)], 1),
+        row(1, 1..9)
+    );
+    let column: Vec<_> = (0..7).map(|y| (2, y)).collect();
+    assert_eq!(
+        line(&mut Harness::new(), &[(2.5, 0.0), (2.5, 7.0)], 1),
+        column
+    );
+    // Shallower than 45 degrees, a column holds one pixel or, where the line runs between
+    // two centres, both.
+    let mut lit = line(&mut Harness::new(), &[(0.2, 0.7), (13.3, 5.9)], 1);
+    lit.sort();
+    assert_eq!(
+        lit,
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (7, 3),
+            (8, 3),
+            (8, 4),
+            (9, 4),
+            (10, 4),
+            (11, 5),
+            (12, 5)
+        ]
+    );
+}
+
+#[test]
+fn a_line_strip_joins_its_vertices_and_a_loop_closes() {
+    let ends = [(1.0, 1.25), (6.25, 1.25), (6.25, 5.0)];
+    let strip = line(&mut Harness::new(), &ends, 3);
+    let mut want: Vec<_> = (1..6)
+        .map(|x| (x, 1))
+        .chain((1..5).map(|y| (6, y)))
+        .collect();
+    want.sort_by_key(|&(x, y)| (y, x));
+    assert_eq!(strip, want);
+
+    // The loop adds the diagonal back from the last vertex to the first.
+    let closed = line(&mut Harness::new(), &ends, 2);
+    assert!(strip.iter().all(|pixel| closed.contains(pixel)));
+    assert!(closed.contains(&(4, 3)), "{closed:?}");
+    assert!(closed.contains(&(2, 2)), "{closed:?}");
+}
+
+/// `LineWidthAliased` (0x4ED) widens a line across itself; `LineWidthSmooth` (0x4EC) takes
+/// over while `LineAntiAliasEnable` (0x55C) is set.
+#[test]
+fn a_line_width_widens_it_across_itself() {
+    let mut h = Harness::new();
+    h.engine.regs.set(0x4ED, 3.0f32.to_bits());
+    let lit = line(&mut h, &[(1.5, 3.5), (9.5, 3.5)], 1);
+    let want: Vec<_> = (2..5).flat_map(|y| (1..9).map(move |x| (x, y))).collect();
+    assert_eq!(lit, want);
+
+    let mut h = Harness::new();
+    h.engine.regs.set(0x4ED, 3.0f32.to_bits());
+    h.engine.regs.set(0x55C, 1);
+    assert_eq!(line(&mut h, &[(1.5, 3.5), (9.5, 3.5)], 1).len(), 8);
+}
+
+/// A line's colour runs from one vertex's to the other's.
+#[test]
+fn a_line_interpolates_its_varyings_along_it() {
+    let mut h = Harness::new();
+    h.write_vertex(0, at_window(0.0, 0.5), [0.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(1, at_window(16.0, 0.5), [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 1, 0, 2);
+    h.draw_with(&mut Software).unwrap();
+    let reds: Vec<u32> = h.target()[..TARGET_WIDTH as usize]
+        .iter()
+        .map(|t| t & 0xff)
+        .collect();
+    assert!(reds.windows(2).all(|w| w[0] < w[1]), "{reds:?}");
+    // Pixel 8's centre is 8.5 of 16 along: about 136 of 255.
+    assert!((reds[8] as i32 - 136).abs() <= 1, "{reds:?}");
+}
+
+/// The part of a line behind the eye is clipped away, and a line wholly behind it or of no
+/// length draws nothing.
+#[test]
+fn a_line_is_clipped_at_the_eye() {
+    let mut h = Harness::new();
+    h.write_vertex(0, at_window(1.0, 1.5), [1.0, 0.0, 0.0, 1.0]);
+    // Behind the eye, on the same row; the line runs off the right edge before reaching it.
+    h.write_vertex(1, [3.0, -0.625, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]);
+    draw_as(&mut h, 1, 0, 2);
+    h.draw_with(&mut Software).unwrap();
+    let row: Vec<_> = (1..TARGET_WIDTH).map(|x| (x, 1)).collect();
+    assert_eq!(pixels_holding(&mut h, RED), row);
+
+    let mut h = Harness::new();
+    h.write_vertex(0, [0.0, 0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(1, [0.5, 0.0, 0.0, -2.0], [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(2, at_window(3.5, 3.5), [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(3, at_window(3.5, 3.5), [1.0, 0.0, 0.0, 1.0]);
+    h.engine.regs.set(0x7C1, h.vertices() as u32 + 4 * 32);
+    draw_as(&mut h, 1, 0, 4);
+    h.draw_with(&mut Software).unwrap();
+    assert!(pixels_holding(&mut h, RED).is_empty());
 }
 
 #[test]

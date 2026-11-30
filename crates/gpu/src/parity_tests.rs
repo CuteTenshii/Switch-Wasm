@@ -6359,3 +6359,76 @@ fn a_draw_reaching_no_pixel_lands_its_vertex_stores() {
         assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 7);
     }
 }
+
+/// Draw `ends` from the harness's first vertex as `primitive`, a colour per end.
+fn lines(h: &mut Harness, primitive: u32, ends: &[((f32, f32), [f32; 4])]) {
+    for (i, &((x, y), colour)) in ends.iter().enumerate() {
+        h.write_vertex(i as u32, at_window(x, y), colour);
+    }
+    h.engine
+        .regs
+        .set(0x7C1, h.vertices() as u32 + ends.len() as u32 * 32);
+    h.engine.last_draw.primitive = primitive;
+    h.engine.last_draw.count = ends.len() as u32;
+}
+
+/// One-pixel lines and strips light the same pixels in the same colours on both renderers.
+/// Ends exactly on pixel centres are left out: the renderers break that tie differently.
+#[test]
+fn a_line_lights_the_same_pixels_on_both_renderers() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    for ends in [
+        [((1.0, 1.5), RED), ((9.0, 1.5), RED)],
+        [((2.5, 0.0), RED), ((2.5, 7.0), RED)],
+        [((0.2, 0.7), RED), ((13.3, 5.9), RED)],
+        [((13.3, 5.9), RED), ((0.2, 0.7), RED)],
+        [((0.0, 3.25), RED), ((16.0, 3.25), BLUE)],
+    ] {
+        agrees(|h| lines(h, 1, &ends));
+    }
+    agrees(|h| {
+        lines(
+            h,
+            3,
+            &[((1.0, 1.25), RED), ((6.25, 1.25), BLUE), ((6.25, 5.0), RED)],
+        )
+    });
+}
+
+/// WebGPU draws lines a pixel wide and has no line loop, so those are the rasterizer's.
+#[test]
+fn a_wide_line_and_a_line_loop_fall_back_to_the_rasterizer() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let wide = |h: &mut Harness| {
+        h.engine.regs.set(0x4ED, 3.0f32.to_bits());
+        lines(h, 1, &[((1.0, 3.5), [1.0; 4]), ((9.0, 3.5), [1.0; 4])]);
+    };
+    let looped = |h: &mut Harness| {
+        lines(
+            h,
+            2,
+            &[
+                ((1.0, 1.25), [1.0; 4]),
+                ((6.25, 1.25), [1.0; 4]),
+                ((6.25, 5.0), [1.0; 4]),
+            ],
+        );
+    };
+    for set_up in [&wide as &dyn Fn(&mut Harness), &looped] {
+        let build = |renderer: &mut dyn Renderer| {
+            let mut h = Harness::new();
+            set_up(&mut h);
+            h.draw_with(renderer).expect("the draw");
+            h.flush_with(renderer);
+            h.target()
+        };
+        let want = build(&mut Software);
+        let before = gpu.fallbacks;
+        let got = build(&mut gpu);
+        assert_eq!(gpu.fallbacks, before + 1, "the device drew it");
+        assert_eq!(got, want);
+    }
+}

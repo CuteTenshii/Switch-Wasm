@@ -18,7 +18,7 @@ pub use draw::{draw, only_shades_vertices, vertex_program_stores};
 pub use fragment::QUAD;
 pub use setup::{rasterize_triangle, rasterize_triangle_weighted, TriangleSetup};
 
-/// The `DkPrimitive` topologies (deko3d.h). Lines are recognised but not rasterized.
+/// The `DkPrimitive` topologies (deko3d.h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Primitive {
     Points,
@@ -50,17 +50,26 @@ impl Primitive {
         }
     }
 
-    /// Whether this renderer draws it: everything but lines.
-    pub fn is_rasterized(self) -> bool {
-        self == Primitive::Points || self.is_triangles()
-    }
-
     /// Whether it is assembled into triangles, the only primitives with a facing to cull by.
     pub fn is_triangles(self) -> bool {
         !matches!(
             self,
             Primitive::Points | Primitive::Lines | Primitive::LineLoop | Primitive::LineStrip
         )
+    }
+}
+
+/// Break a `count`-vertex line draw into segments, as vertex-ordinal pairs; other topologies
+/// produce none. A loop closes back to its first vertex.
+pub fn assemble_lines(primitive: Primitive, count: u32) -> Vec<[u32; 2]> {
+    match primitive {
+        Primitive::Lines => (0..count / 2).map(|l| [l * 2, l * 2 + 1]).collect(),
+        Primitive::LineStrip => (1..count).map(|i| [i - 1, i]).collect(),
+        Primitive::LineLoop if count >= 2 => (1..count)
+            .map(|i| [i - 1, i])
+            .chain(std::iter::once([count - 1, 0]))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

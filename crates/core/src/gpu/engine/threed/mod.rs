@@ -167,6 +167,12 @@ const POINT_SIZE: u32 = 0x546;
 /// Bit 0: the vertex program's `a[0x6c]` sets the size instead (Eden's `point_size_attribute`).
 const POINT_SIZE_ATTRIBUTE: u32 = 0x644;
 
+// --- Lines ---
+/// `f32` widths in pixels, the smooth one taken while `LINE_ANTI_ALIAS_ENABLE` is set.
+const LINE_WIDTH_SMOOTH: u32 = 0x4EC;
+const LINE_WIDTH_ALIASED: u32 = 0x4ED;
+const LINE_ANTI_ALIAS_ENABLE: u32 = 0x55C;
+
 // --- Constant-buffer stage binding ---
 // Writing `Bind[slot].Constbuf` snapshots the selected constbuf into that stage's bank.
 const BIND: u32 = 0x900;
