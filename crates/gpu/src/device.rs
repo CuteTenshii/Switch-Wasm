@@ -90,6 +90,7 @@ impl Gpu {
             blit_pipelines: std::collections::HashMap::new(),
             screen: None,
             scan_pipelines: std::collections::HashMap::new(),
+            post_filter: switch_core::gpu::renderer::PostFilter::Off,
             sync_every_present: false,
             resample_pipelines: std::collections::HashMap::new(),
             failed,

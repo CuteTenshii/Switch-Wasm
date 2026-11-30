@@ -1783,6 +1783,141 @@ fn the_scan_out_pass_crops_flips_and_drops_alpha_without_touching_the_bytes() {
     }
 }
 
+/// A source texture of `width` by `height` holding `texels`, and a target the scan-out pass can
+/// draw onto and be read back from.
+fn scan_out_textures(
+    gpu: &super::Gpu,
+    format: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+    texels: &[u8],
+    (target_width, target_height): (u32, u32),
+) -> (wgpu::Texture, wgpu::Texture) {
+    let texture = |w, h, usage| {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let source = texture(
+        width,
+        height,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    gpu.queue.write_texture(
+        source.as_image_copy(),
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let target = texture(
+        target_width,
+        target_height,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    (source, target)
+}
+
+#[test]
+fn fxaa_softens_a_hard_diagonal_and_leaves_flat_areas_alone() {
+    use switch_core::gpu::renderer::{PostFilter, Renderer};
+
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let size = 16u32;
+    let white = |x: u32, y: u32| x > y;
+    let texels: Vec<u8> = (0..size * size)
+        .flat_map(|i| {
+            let v = if white(i % size, i / size) { 255 } else { 0 };
+            [v, v, v, 255]
+        })
+        .collect();
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ] {
+        let draw = |gpu: &mut super::Gpu, filter| {
+            let (source, target) =
+                scan_out_textures(gpu, format, (size, size), &texels, (size, size));
+            Renderer::set_post_filter(gpu, filter);
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            gpu.scan_out_pass(&source, (0, 0, size, size), (false, false), &view, format);
+            read_rgba8(gpu, &target, size, size)
+        };
+        let plain = draw(&mut gpu, PostFilter::Off);
+        let filtered = draw(&mut gpu, PostFilter::Fxaa);
+        assert_eq!(plain, texels, "{format:?} unfiltered");
+        let at = |x: u32, y: u32| filtered[((y * size + x) * 4) as usize];
+        let blended = (1..size - 1)
+            .filter(|&i| (1..255).contains(&at(i, i)) || (1..255).contains(&at(i + 1, i)))
+            .count();
+        assert!(
+            blended >= (size as usize - 2) / 2,
+            "{format:?}: only {blended} pixels along the edge were blended"
+        );
+        for y in 0..size {
+            for x in 0..size {
+                // Three pixels off the diagonal, nothing within FXAA's reach has contrast.
+                if x.abs_diff(y) > 3 {
+                    let expected = if white(x, y) { 255 } else { 0 };
+                    assert_eq!(at(x, y), expected, "{format:?} at {x},{y}");
+                }
+                assert_eq!(filtered[((y * size + x) * 4 + 3) as usize], 255);
+            }
+        }
+    }
+}
+
+#[test]
+fn fxaa_reads_nothing_outside_the_queued_window() {
+    use switch_core::gpu::renderer::{PostFilter, Renderer};
+
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    // A black window of 6 by 4 at (2, 2), ringed by white the filter must not pull in.
+    let (width, height) = (10u32, 8u32);
+    let (x, y, w, h) = (2u32, 2u32, 6u32, 4u32);
+    let texels: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (tx, ty) = (i % width, i / width);
+            let inside = (x..x + w).contains(&tx) && (y..y + h).contains(&ty);
+            let v = if inside { 0 } else { 255 };
+            [v, v, v, 255]
+        })
+        .collect();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (source, target) = scan_out_textures(&gpu, format, (width, height), &texels, (w, h));
+    Renderer::set_post_filter(&mut gpu, PostFilter::Fxaa);
+    for flip in [(false, false), (true, true)] {
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        gpu.scan_out_pass(&source, (x, y, w, h), flip, &view, format);
+        assert_eq!(
+            read_rgba8(&gpu, &target, w, h),
+            [0, 0, 0, 255].repeat((w * h) as usize),
+            "flipped {flip:?}"
+        );
+    }
+}
+
 /// A compute launch run on the device leaves guest memory alone until a flush, which then
 /// writes what the software dispatch writes.
 #[test]

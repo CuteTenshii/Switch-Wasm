@@ -130,6 +130,8 @@ pub struct Gpu {
     renderer: Box<dyn renderer::Renderer>,
     /// Handed to each renderer installed, so a replaced device keeps measuring.
     device_timing: renderer::DeviceTiming,
+    /// Handed to each renderer installed, so a replaced device keeps filtering.
+    post_filter: renderer::PostFilter,
     /// The channel the backend was last lent to, whose address space a flush uses.
     last_channel: Option<u32>,
     pub stats: GpuStats,
@@ -166,6 +168,7 @@ impl Gpu {
             channels: HashMap::new(),
             renderer: Box::new(renderer::Software),
             device_timing: renderer::DeviceTiming::Off,
+            post_filter: renderer::PostFilter::Off,
             last_channel: None,
             stats: GpuStats::default(),
             framebuffer: Framebuffer::default(),
@@ -326,6 +329,7 @@ impl Gpu {
     pub fn set_renderer(&mut self, renderer: Box<dyn renderer::Renderer>) {
         self.renderer = renderer;
         self.renderer.set_device_timing(self.device_timing);
+        self.renderer.set_post_filter(self.post_filter);
     }
 
     /// See [`renderer::Renderer::force_software`].
@@ -337,6 +341,12 @@ impl Gpu {
     pub fn set_device_timing(&mut self, timing: renderer::DeviceTiming) {
         self.device_timing = timing;
         self.renderer.set_device_timing(timing);
+    }
+
+    /// See [`renderer::Renderer::set_post_filter`].
+    pub fn set_post_filter(&mut self, filter: renderer::PostFilter) {
+        self.post_filter = filter;
+        self.renderer.set_post_filter(filter);
     }
 
     /// See [`renderer::Renderer::report`].

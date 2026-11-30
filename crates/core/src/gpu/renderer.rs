@@ -187,6 +187,12 @@ pub trait Renderer: std::fmt::Debug {
         let _ = timing;
     }
 
+    /// Filter each frame as it is drawn onto the screen. A backend that does not draw onto
+    /// the screen ignores it.
+    fn set_post_filter(&mut self, filter: PostFilter) {
+        let _ = filter;
+    }
+
     /// What this backend has been doing, as the fields of a JSON object.
     fn report(&self, out: &mut crate::json::Object) {
         let _ = out;
@@ -213,6 +219,17 @@ pub enum DeviceTiming {
     /// Each draw in a pass of its own, which names the shaders a slow pass hides but undoes
     /// the grouping, so the totals are higher than in a normal run.
     Draws,
+}
+
+/// What [`Renderer::set_post_filter`] applies to a frame on its way to the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PostFilter {
+    /// One texel to a pixel, the bytes as the guest wrote them.
+    #[default]
+    Off,
+    /// Fast approximate anti-aliasing: edges found by luma contrast are blended along their
+    /// direction.
+    Fxaa,
 }
 
 /// Where a presented frame stands after [`Renderer::submit_frame`].

@@ -4,12 +4,14 @@
 use switch_core::gpu::surface::{SampleGrid, MAX_SAMPLES};
 
 /// A scan-out surface onto the canvas, one texel to a pixel: the queued window, flipped as the
-/// producer asked, with alpha ignored.
+/// producer asked, with alpha ignored. `fs_main` copies; `fs_fxaa` runs FXAA 3.11 (quality)
+/// over the window, its taps kept inside it.
 pub(crate) const SCAN_OUT_WGSL: &str = "\
 struct Parameters {
   crop: vec2<i32>,
   size: vec2<i32>,
   flip: vec2<u32>,
+  linear: u32,
 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: Parameters;
@@ -21,13 +23,119 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
   return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+fn fetch(at: vec2<i32>) -> vec3<f32> {
+  let c = clamp(at, vec2<i32>(0), p.size - 1);
+  let sx = p.crop.x + select(c.x, p.size.x - 1 - c.x, p.flip.x != 0u);
+  let sy = p.crop.y + select(c.y, p.size.y - 1 - c.y, p.flip.y != 0u);
+  return textureLoad(src, vec2<i32>(sx, sy), 0).rgb;
+}
+
 @fragment
 fn fs_main(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
-  let x = i32(at.x);
-  let y = i32(at.y);
-  let sx = p.crop.x + select(x, p.size.x - 1 - x, p.flip.x != 0u);
-  let sy = p.crop.y + select(y, p.size.y - 1 - y, p.flip.y != 0u);
-  return vec4<f32>(textureLoad(src, vec2<i32>(sx, sy), 0).rgb, 1.0);
+  return vec4<f32>(fetch(vec2<i32>(at.xy)), 1.0);
+}
+
+// Bilinear at `at`, in screen pixels with centres on halves. Flipping is linear, so filtering
+// in screen space is filtering in the source.
+fn tap(at: vec2<f32>) -> vec3<f32> {
+  let corner = at - 0.5;
+  let base = vec2<i32>(floor(corner));
+  let f = corner - floor(corner);
+  let top = mix(fetch(base), fetch(base + vec2<i32>(1, 0)), f.x);
+  let bottom = mix(fetch(base + vec2<i32>(0, 1)), fetch(base + vec2<i32>(1, 1)), f.x);
+  return mix(top, bottom, f.y);
+}
+
+// Edges are found on encoded values, as FXAA is tuned for; sqrt stands in for sRGB encoding.
+fn luma(c: vec3<f32>) -> f32 {
+  let encoded = select(c, sqrt(max(c, vec3<f32>(0.0))), p.linear != 0u);
+  return dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+const EDGE_THRESHOLD: f32 = 0.166;
+const EDGE_THRESHOLD_MIN: f32 = 0.0833;
+const SUBPIXEL: f32 = 0.75;
+const STEPS: u32 = 10u;
+
+@fragment
+fn fs_fxaa(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+  let pixel = vec2<i32>(at.xy);
+  let centre = fetch(pixel);
+  let lc = luma(centre);
+  let ln = luma(fetch(pixel + vec2<i32>(0, -1)));
+  let ls = luma(fetch(pixel + vec2<i32>(0, 1)));
+  let lw = luma(fetch(pixel + vec2<i32>(-1, 0)));
+  let le = luma(fetch(pixel + vec2<i32>(1, 0)));
+  let lowest = min(lc, min(min(ln, ls), min(lw, le)));
+  let highest = max(lc, max(max(ln, ls), max(lw, le)));
+  let range = highest - lowest;
+  if (range < max(EDGE_THRESHOLD_MIN, highest * EDGE_THRESHOLD)) {
+    return vec4<f32>(centre, 1.0);
+  }
+  let lnw = luma(fetch(pixel + vec2<i32>(-1, -1)));
+  let lne = luma(fetch(pixel + vec2<i32>(1, -1)));
+  let lsw = luma(fetch(pixel + vec2<i32>(-1, 1)));
+  let lse = luma(fetch(pixel + vec2<i32>(1, 1)));
+  let vertical_pair = ln + ls;
+  let horizontal_pair = lw + le;
+  let west_corners = lnw + lsw;
+  let east_corners = lne + lse;
+  let north_corners = lnw + lne;
+  let south_corners = lsw + lse;
+  let across_rows = abs(-2.0 * lw + west_corners) + abs(-2.0 * lc + vertical_pair) * 2.0
+    + abs(-2.0 * le + east_corners);
+  let across_columns = abs(-2.0 * ln + north_corners) + abs(-2.0 * lc + horizontal_pair) * 2.0
+    + abs(-2.0 * ls + south_corners);
+  // A horizontal edge separates rows: it is walked along x and blended across y.
+  let horizontal = across_rows >= across_columns;
+  let before = select(lw, ln, horizontal);
+  let after = select(le, ls, horizontal);
+  let gradient_before = before - lc;
+  let gradient_after = after - lc;
+  let steepest_before = abs(gradient_before) >= abs(gradient_after);
+  let gradient = 0.25 * max(abs(gradient_before), abs(gradient_after));
+  let step = select(1.0, -1.0, steepest_before);
+  let local_average = 0.5 * (select(after, before, steepest_before) + lc);
+  let across = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), horizontal);
+  let along = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), horizontal);
+  let on_edge = at.xy + across * (step * 0.5);
+
+  var steps = array<f32, 10>(1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+  var back = on_edge - along;
+  var ahead = on_edge + along;
+  var end_back = luma(tap(back)) - local_average;
+  var end_ahead = luma(tap(ahead)) - local_average;
+  var done_back = abs(end_back) >= gradient;
+  var done_ahead = abs(end_ahead) >= gradient;
+  for (var i = 0u; i < STEPS && !(done_back && done_ahead); i++) {
+    if (!done_back) {
+      back -= along * steps[i];
+      end_back = luma(tap(back)) - local_average;
+      done_back = abs(end_back) >= gradient;
+    }
+    if (!done_ahead) {
+      ahead += along * steps[i];
+      end_ahead = luma(tap(ahead)) - local_average;
+      done_ahead = abs(end_ahead) >= gradient;
+    }
+  }
+  let distance_back = dot(at.xy - back, along);
+  let distance_ahead = dot(ahead - at.xy, along);
+  let nearer_back = distance_back < distance_ahead;
+  let nearest = min(distance_back, distance_ahead);
+  let edge_offset = 0.5 - nearest / (distance_back + distance_ahead);
+  // Blend only towards the end whose luma moves the way the centre's does.
+  let end = select(end_ahead, end_back, nearer_back);
+  let centre_darker = lc < local_average;
+  let span_offset = select(0.0, edge_offset, (end < 0.0) != centre_darker);
+
+  let average = (2.0 * (vertical_pair + horizontal_pair) + west_corners + east_corners) / 12.0;
+  let contrast = clamp(abs(average - lc) / range, 0.0, 1.0);
+  let smooth_contrast = (-2.0 * contrast + 3.0) * contrast * contrast;
+  let subpixel_offset = smooth_contrast * smooth_contrast * SUBPIXEL;
+
+  let offset = max(span_offset, subpixel_offset);
+  return vec4<f32>(tap(at.xy + across * (offset * step)), 1.0);
 }
 ";
 

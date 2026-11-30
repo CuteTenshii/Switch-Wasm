@@ -893,7 +893,12 @@ pub struct Gpu {
         std::collections::HashMap<(wgpu::TextureFormat, &'static str), wgpu::RenderPipeline>,
     /// The canvas, once the page has handed one over. See [`Gpu::set_screen`].
     screen: Option<screen::Screen>,
-    scan_pipelines: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    scan_pipelines: std::collections::HashMap<
+        (wgpu::TextureFormat, switch_core::gpu::renderer::PostFilter),
+        wgpu::RenderPipeline,
+    >,
+    /// What a frame passes through on its way onto the screen.
+    post_filter: switch_core::gpu::renderer::PostFilter,
     /// Every present brings every surface back, to compare against keeping them.
     sync_every_present: bool,
     /// Multisample resampling pipelines. See [`resample_wgsl`].
@@ -1380,6 +1385,10 @@ impl Renderer for Gpu {
 
     fn set_device_timing(&mut self, timing: switch_core::gpu::renderer::DeviceTiming) {
         self.set_timing(timing);
+    }
+
+    fn set_post_filter(&mut self, filter: switch_core::gpu::renderer::PostFilter) {
+        self.post_filter = filter;
     }
 
     fn dispatch(

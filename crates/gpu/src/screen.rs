@@ -5,7 +5,7 @@ use crate::builtin::SCAN_OUT_WGSL;
 use crate::Gpu;
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::pipeline::Format;
-use switch_core::gpu::renderer::ScanOut;
+use switch_core::gpu::renderer::{PostFilter, ScanOut};
 use switch_core::gpu::Framebuffer;
 
 #[derive(Debug)]
@@ -222,7 +222,8 @@ impl Gpu {
         true
     }
 
-    /// The window `crop` of `source`, flipped as asked, drawn one texel to a pixel onto `target`.
+    /// The window `crop` of `source`, flipped as asked, drawn one texel to a pixel onto `target`
+    /// through the session's [`PostFilter`].
     pub(super) fn scan_out_pass(
         &mut self,
         source: &wgpu::Texture,
@@ -231,7 +232,12 @@ impl Gpu {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) {
-        let pipeline = match self.scan_pipelines.get(&format) {
+        let filter = self.post_filter;
+        let entry = match filter {
+            PostFilter::Off => "fs_main",
+            PostFilter::Fxaa => "fs_fxaa",
+        };
+        let pipeline = match self.scan_pipelines.get(&(format, filter)) {
             Some(pipeline) => pipeline.clone(),
             None => {
                 let (_, module) = self.module("scan-out", SCAN_OUT_WGSL);
@@ -251,7 +257,7 @@ impl Gpu {
                             multisample: wgpu::MultisampleState::default(),
                             fragment: Some(wgpu::FragmentState {
                                 module: &module,
-                                entry_point: Some("fs_main"),
+                                entry_point: Some(entry),
                                 compilation_options: Default::default(),
                                 targets: &[Some(wgpu::ColorTargetState {
                                     format,
@@ -262,12 +268,24 @@ impl Gpu {
                             multiview_mask: None,
                             cache: None,
                         });
-                self.scan_pipelines.insert(format, pipeline.clone());
+                self.scan_pipelines
+                    .insert((format, filter), pipeline.clone());
                 pipeline
             }
         };
-        let mut parameters = Vec::with_capacity(24);
-        for value in [x, y, width, height, u32::from(flip_h), u32::from(flip_v)] {
+        // An sRGB view hands the shader linear values; the trailing word pads to the struct's size.
+        let linear = u32::from(format.is_srgb());
+        let mut parameters = Vec::with_capacity(32);
+        for value in [
+            x,
+            y,
+            width,
+            height,
+            u32::from(flip_h),
+            u32::from(flip_v),
+            linear,
+            0,
+        ] {
             parameters.extend_from_slice(&value.to_le_bytes());
         }
         let parameters = self.buffer("scan-out", &parameters, wgpu::BufferUsages::UNIFORM);
