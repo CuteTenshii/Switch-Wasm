@@ -385,7 +385,7 @@ impl Cpu {
         self.npad_joy_hold_type = 0;
         self.six_axis_passthrough = false;
         self.gyroscope_zero_drift_mode = crate::services::hid::GYROSCOPE_ZERO_DRIFT_STANDARD;
-        self.vibration = (0.0, 0.0);
+        self.vibration = [(0.0, 0.0); 2];
         self.error_dialogs.clear();
         self.am_terminate_result = 0;
         self.audio_streams.clear();

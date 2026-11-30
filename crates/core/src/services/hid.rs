@@ -2,6 +2,7 @@
 //! ([`crate::cpu::hid_shmem`]).
 
 use crate::cpu::Cpu;
+use crate::services::input::vibration_device_info;
 use crate::Result;
 
 impl Cpu {
@@ -165,24 +166,29 @@ impl Cpu {
                 }
                 // GetNpadHandheldActivationMode.
                 Some(129) => self.write_ipc_response(tls, 0, &[], &0u64.to_le_bytes(), &[]),
-                // Vibration: the low and high band amplitudes map to the Gamepad API's dual-rumble.
-                // GetVibrationDeviceInfo -> { device_type, position }: an LRA (1) on the left (0).
+                // Vibration: each motor's low and high band amplitudes; the host plays both motors
+                // on its one dual-rumble actuator.
+                // GetVibrationDeviceInfo(handle) -> { device_type, position }.
                 Some(200) => {
+                    let handle = self.mem.read_u32(data)?;
+                    let (device_type, position) = vibration_device_info(handle);
                     let mut info = Vec::with_capacity(8);
-                    info.extend_from_slice(&1u32.to_le_bytes());
-                    info.extend_from_slice(&0u32.to_le_bytes());
+                    info.extend_from_slice(&device_type.to_le_bytes());
+                    info.extend_from_slice(&position.to_le_bytes());
                     self.write_ipc_response(tls, 0, &[], &info, &[])
                 }
                 // SendVibrationValue(handle, HidVibrationValue, aruid): amplitudes at +4 and +0xc.
                 Some(201) => {
+                    let handle = self.mem.read_u32(data)?;
                     let low = f32::from_bits(self.mem.read_u32(data.wrapping_add(4))?);
                     let high = f32::from_bits(self.mem.read_u32(data.wrapping_add(0xc))?);
-                    self.set_vibration(low, high);
+                    self.set_vibration(handle, low, high);
                     self.write_ipc_response(tls, 0, &[], &[], &[])
                 }
-                // GetActualVibrationValue.
+                // GetActualVibrationValue(handle, aruid).
                 Some(202) => {
-                    let (low, high) = self.vibration();
+                    let handle = self.mem.read_u32(data)?;
+                    let (low, high) = self.motor_vibration(handle);
                     let mut value = Vec::with_capacity(16);
                     value.extend_from_slice(&low.to_bits().to_le_bytes());
                     value.extend_from_slice(&160.0f32.to_bits().to_le_bytes());
@@ -201,13 +207,20 @@ impl Cpu {
                 Some(205) | Some(211) => {
                     self.write_ipc_response(tls, 0, &[], &1u8.to_le_bytes(), &[])
                 }
-                // SendVibrationValues(handles[], values[]): only the first value is kept.
+                // SendVibrationValues(aruid, handles[], values[]): 4-byte handles, 16-byte values.
                 Some(206) => {
-                    if let Some((addr, size)) = self.ipc_input_buffer(tls, 1) {
-                        if size >= 16 {
-                            let low = f32::from_bits(self.mem.read_u32(addr)?);
-                            let high = f32::from_bits(self.mem.read_u32(addr.wrapping_add(8))?);
-                            self.set_vibration(low, high);
+                    let handles = self.ipc_input_buffer(tls, 0);
+                    let values = self.ipc_input_buffer(tls, 1);
+                    if let (Some((handles, handles_size)), Some((values, values_size))) =
+                        (handles, values)
+                    {
+                        let count = (handles_size / 4).min(values_size / 16);
+                        for i in 0..u64::from(count) {
+                            let handle = self.mem.read_u32(handles + i * 4)?;
+                            let value = values + i * 16;
+                            let low = f32::from_bits(self.mem.read_u32(value)?);
+                            let high = f32::from_bits(self.mem.read_u32(value + 8)?);
+                            self.set_vibration(handle, low, high);
                         }
                     }
                     self.write_ipc_response(tls, 0, &[], &[], &[])

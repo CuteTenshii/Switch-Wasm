@@ -3,7 +3,7 @@
 mod cpu;
 
 use cpu::*;
-use switch_core::cpu::POINTER_BUFFER_SIZE;
+use switch_core::cpu::{Cpu, HostPad, POINTER_BUFFER_SIZE};
 
 #[test]
 fn hid_hands_over_the_input_shared_memory() {
@@ -53,7 +53,7 @@ fn hid_vibration_reaches_the_host() {
     let tls = cpu.tls_base();
 
     let mut args = Vec::new();
-    args.extend_from_slice(&0u32.to_le_bytes()); // device handle
+    args.extend_from_slice(&vibration_handle(STYLE_HANDHELD, HANDHELD, 0).to_le_bytes());
     args.extend_from_slice(&0.75f32.to_bits().to_le_bytes()); // amp_low
     args.extend_from_slice(&160.0f32.to_bits().to_le_bytes()); // freq_low
     args.extend_from_slice(&0.25f32.to_bits().to_le_bytes()); // amp_high
@@ -63,18 +63,139 @@ fn hid_vibration_reaches_the_host() {
     assert_eq!(cpu.vibration(), (0.75, 0.25));
 
     // GetActualVibrationValue reports what is playing.
-    ipc_request(&mut cpu, hid, 4, Some(server), 202);
+    let handle = vibration_handle(STYLE_HANDHELD, HANDHELD, 0);
+    ipc_request_with_payload(&mut cpu, hid, server, 202, &handle.to_le_bytes());
     assert_eq!(f32::from_bits(cpu.mem.read_u32(tls + 0x30).unwrap()), 0.75);
     assert_eq!(f32::from_bits(cpu.mem.read_u32(tls + 0x38).unwrap()), 0.25);
 
     // Out-of-range or non-finite values are clamped.
-    let mut args = vec![0u8; 4];
+    let mut args = handle.to_le_bytes().to_vec();
     args.extend_from_slice(&5.0f32.to_bits().to_le_bytes());
     args.extend_from_slice(&0u32.to_le_bytes());
     args.extend_from_slice(&f32::NAN.to_bits().to_le_bytes());
     args.extend_from_slice(&0u32.to_le_bytes());
     ipc_request_with_payload(&mut cpu, hid, server, 201, &args);
     assert_eq!(cpu.vibration(), (1.0, 0.0));
+}
+
+/// A `VibrationDeviceHandle`: npad style index, npad id, then the motor (0 left, 1 right).
+fn vibration_handle(style_index: u8, npad_id: u8, motor: u8) -> u32 {
+    u32::from_le_bytes([style_index, npad_id, motor, 0])
+}
+
+const PLAYER_1: u8 = 0;
+const PLAYER_2: u8 = 1;
+const HANDHELD: u8 = 0x20;
+
+const STYLE_HANDHELD: u8 = 4;
+const STYLE_JOY_LEFT: u8 = 6;
+const STYLE_JOY_RIGHT: u8 = 7;
+
+fn send_vibration(cpu: &mut Cpu, hid: u64, server: u32, handle: u32, low: f32, high: f32) {
+    let mut args = Vec::new();
+    args.extend_from_slice(&handle.to_le_bytes());
+    for field in [low, 160.0, high, 320.0] {
+        args.extend_from_slice(&field.to_bits().to_le_bytes());
+    }
+    ipc_request_with_payload(cpu, hid, server, 201, &args);
+    assert_eq!(cpu.mem.read_u32(cpu.tls_base() + 0x28).unwrap(), 0);
+}
+
+#[test]
+fn a_vibration_device_reports_the_side_its_motor_is_on() {
+    // Titles pick the motor to rumble by this position; `None` for every motor means none is used.
+    const LRA: u32 = 1;
+    const LEFT: u32 = 1;
+    const RIGHT: u32 = 2;
+    let (mut cpu, hid, server) = hid_server();
+    let tls = cpu.tls_base();
+    for (handle, position) in [
+        (vibration_handle(STYLE_JOY_RIGHT, PLAYER_1, 1), RIGHT),
+        (vibration_handle(STYLE_JOY_LEFT, PLAYER_1, 0), LEFT),
+        (vibration_handle(STYLE_HANDHELD, HANDHELD, 1), RIGHT),
+        (vibration_handle(STYLE_HANDHELD, HANDHELD, 0), LEFT),
+    ] {
+        ipc_request_with_payload(&mut cpu, hid, server, 200, &handle.to_le_bytes());
+        assert_eq!(cpu.mem.read_u32(tls + 0x28).unwrap(), 0);
+        let info = (
+            cpu.mem.read_u32(tls + 0x30).unwrap(),
+            cpu.mem.read_u32(tls + 0x34).unwrap(),
+        );
+        assert_eq!(info, (LRA, position), "handle {handle:#010x}");
+    }
+}
+
+#[test]
+fn each_motor_keeps_its_own_vibration() {
+    // Titles send each side on its own; the left motor stopping must not stop the right.
+    let (mut cpu, hid, server) = hid_server();
+    let tls = cpu.tls_base();
+    let left = vibration_handle(STYLE_HANDHELD, HANDHELD, 0);
+    let right = vibration_handle(STYLE_HANDHELD, HANDHELD, 1);
+
+    send_vibration(&mut cpu, hid, server, left, 0.5, 0.0);
+    send_vibration(&mut cpu, hid, server, right, 0.0, 0.8);
+    assert_eq!(cpu.vibration(), (0.5, 0.8));
+
+    send_vibration(&mut cpu, hid, server, left, 0.0, 0.0);
+    assert_eq!(cpu.vibration(), (0.0, 0.8));
+
+    // GetActualVibrationValue answers for the motor asked about.
+    ipc_request_with_payload(&mut cpu, hid, server, 202, &right.to_le_bytes());
+    assert_eq!(f32::from_bits(cpu.mem.read_u32(tls + 0x30).unwrap()), 0.0);
+    assert_eq!(f32::from_bits(cpu.mem.read_u32(tls + 0x38).unwrap()), 0.8);
+}
+
+#[test]
+fn a_batch_of_vibration_values_plays_on_the_pad_there_is() {
+    // SendVibrationValues(aruid, handles[], values[]) as Just Dance sends it: every player's
+    // Joy-Con motors, the absent players' at zero after player 1's.
+    const HANDLES: u32 = 0x2_0000;
+    const VALUES: u32 = 0x2_1000;
+    let (mut cpu, hid, server) = hid_server();
+    let tls = cpu.tls_base();
+    cpu.set_host_pad(HostPad::JoyRight);
+
+    let mut handles = Vec::new();
+    for handle in [
+        vibration_handle(STYLE_JOY_LEFT, PLAYER_1, 0),
+        vibration_handle(STYLE_JOY_RIGHT, PLAYER_1, 1),
+        vibration_handle(STYLE_JOY_LEFT, PLAYER_2, 0),
+        vibration_handle(STYLE_JOY_RIGHT, PLAYER_2, 1),
+    ] {
+        handles.extend_from_slice(&handle.to_le_bytes());
+    }
+    let mut values = Vec::new();
+    for amplitudes in [(0.0f32, 0.0f32), (0.6, 0.3), (0.0, 0.0), (0.0, 0.0)] {
+        for field in [amplitudes.0, 160.0, amplitudes.1, 320.0] {
+            values.extend_from_slice(&field.to_bits().to_le_bytes());
+        }
+    }
+    cpu.mem.map(u64::from(HANDLES), &handles).unwrap();
+    cpu.mem.map(u64::from(VALUES), &values).unwrap();
+
+    build_ipc_request(&mut cpu, 4, Some(server), 0);
+    for i in (0..0x60u32).step_by(4) {
+        cpu.mem.write_u32(tls + u64::from(i), 0).unwrap();
+    }
+    // Two send buffers: descriptors at 0x08 and 0x14, the domain header at the aligned 0x20.
+    cpu.mem.write_u32(tls, 4 | (2 << 20)).unwrap();
+    cpu.mem.write_u32(tls + 4, 0x0c).unwrap();
+    for (at, (addr, len)) in [
+        (0x08, (HANDLES, handles.len())),
+        (0x14, (VALUES, values.len())),
+    ] {
+        cpu.mem.write_u32(tls + at, len as u32).unwrap();
+        cpu.mem.write_u32(tls + at + 4, addr).unwrap();
+    }
+    cpu.mem.write_u32(tls + 0x20, 0x0010_0001).unwrap();
+    cpu.mem.write_u32(tls + 0x24, server).unwrap();
+    cpu.mem.write_u32(tls + 0x30, 0x4943_4653).unwrap(); // "SFCI"
+    cpu.mem.write_u32(tls + 0x38, 206).unwrap();
+    run_ipc_request(&mut cpu, hid);
+
+    assert_eq!(cpu.mem.read_u32(tls + 0x28).unwrap(), 0);
+    assert_eq!(cpu.vibration(), (0.6, 0.3));
 }
 
 #[test]

@@ -393,6 +393,48 @@ pub(crate) fn npad_presentation_for(style_set: u32) -> NpadPresentation {
 /// Deflection past which the stick pseudo-buttons are reported.
 const HID_STICK_THRESHOLD: i32 = 0x4000;
 
+/// A `VibrationDeviceHandle` is `{ npad_type: u8, npad_id: u8, device_index: u8, _: u8 }`.
+fn vibration_device_index(handle: u32) -> u8 {
+    (handle >> 16) as u8
+}
+
+fn vibration_npad_id(handle: u32) -> u32 {
+    (handle >> 8) & 0xff
+}
+
+/// The motor a handle names: 0 for the left (`DeviceIndex::Left`), 1 for the right.
+fn vibration_motor(handle: u32) -> usize {
+    usize::from(vibration_device_index(handle) == 1)
+}
+
+/// `GetVibrationDeviceInfo`'s `{ device_type, position }` for a handle, as hid answers it.
+/// Titles look up the motor on the side they mean to rumble by its position.
+pub(crate) fn vibration_device_info(handle: u32) -> (u32, u32) {
+    /// `VibrationDeviceType`.
+    const UNKNOWN: u32 = 0;
+    const LINEAR_RESONANT_ACTUATOR: u32 = 1;
+    const GC_ERM: u32 = 2;
+    const N64: u32 = 3;
+    /// `VibrationDevicePosition`.
+    const NONE: u32 = 0;
+    const LEFT: u32 = 1;
+    const RIGHT: u32 = 2;
+    // `NpadStyleIndex`: Fullkey 3, Handheld 4, JoyDual 5, JoyLeft 6, JoyRight 7, GameCube 8, N64 13.
+    match handle as u8 {
+        3..=7 => {
+            let position = match vibration_device_index(handle) {
+                0 => LEFT,
+                1 => RIGHT,
+                _ => NONE,
+            };
+            (LINEAR_RESONANT_ACTUATOR, position)
+        }
+        8 => (GC_ERM, NONE),
+        13 => (N64, NONE),
+        _ => (UNKNOWN, NONE),
+    }
+}
+
 /// The touchscreen digitizer resolution; touches use this space whatever the guest renders at.
 pub const TOUCH_SCREEN_WIDTH: u32 = 1280;
 pub const TOUCH_SCREEN_HEIGHT: u32 = 720;
@@ -641,6 +683,15 @@ impl Cpu {
         }
     }
 
+    /// The npad id the one pad is behind.
+    pub(crate) fn active_npad_id(&self) -> u32 {
+        if self.active_npad().0 == hid_shmem::HANDHELD_SLOT {
+            NPAD_ID_HANDHELD
+        } else {
+            NPAD_ID_PLAYER_1
+        }
+    }
+
     /// `nn::hid::system::AppletFooterUiType` of the pad behind an npad id; 0 is no pad.
     pub(crate) fn npad_footer_type(&self, id: u32) -> u8 {
         use hid_shmem as h;
@@ -649,16 +700,10 @@ impl Cpu {
         const JOY_LEFT_HORIZONTAL: u8 = 8;
         const JOY_RIGHT_HORIZONTAL: u8 = 10;
         const PRO_CONTROLLER: u8 = 12;
-        let (slot, presentation) = self.active_npad();
-        let active_id = if slot == h::HANDHELD_SLOT {
-            NPAD_ID_HANDHELD
-        } else {
-            NPAD_ID_PLAYER_1
-        };
-        if id != active_id {
+        if id != self.active_npad_id() {
             return 0;
         }
-        match presentation.style {
+        match self.active_npad().1.style {
             h::STYLE_FULL_KEY => PRO_CONTROLLER,
             h::STYLE_HANDHELD => HANDHELD_JOY_CON_PAIR,
             h::STYLE_JOY_DUAL => JOY_DUAL,
@@ -890,12 +935,23 @@ impl Cpu {
         self.touch_published = count;
     }
 
-    /// Rumble `(low, high)` amplitudes in 0.0..=1.0.
+    /// Rumble `(low, high)` amplitudes in 0.0..=1.0. The host pad has one actuator, so each
+    /// band plays the stronger of the guest's left and right motors.
     pub fn vibration(&self) -> (f32, f32) {
-        self.vibration
+        let [left, right] = self.vibration;
+        (left.0.max(right.0), left.1.max(right.1))
     }
 
-    pub(crate) fn set_vibration(&mut self, low: f32, high: f32) {
+    /// What the motor a `VibrationDeviceHandle` names was last asked to play.
+    pub(crate) fn motor_vibration(&self, handle: u32) -> (f32, f32) {
+        self.vibration[vibration_motor(handle)]
+    }
+
+    pub(crate) fn set_vibration(&mut self, handle: u32, low: f32, high: f32) {
+        // Titles address every player's motors in one batch, the absent ones at zero.
+        if vibration_npad_id(handle) != self.active_npad_id() {
+            return;
+        }
         let clamp = |v: f32| {
             if v.is_finite() {
                 v.clamp(0.0, 1.0)
@@ -903,7 +959,7 @@ impl Cpu {
                 0.0
             }
         };
-        self.vibration = (clamp(low), clamp(high));
+        self.vibration[vibration_motor(handle)] = (clamp(low), clamp(high));
     }
 
     pub fn hid_shmem_addr(&self) -> u64 {

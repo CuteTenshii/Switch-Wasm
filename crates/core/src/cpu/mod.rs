@@ -284,8 +284,8 @@ pub struct Machine {
     pub(crate) six_axis_passthrough: bool,
     /// `SetGyroscopeZeroDriftMode`, read back by its getter.
     pub(crate) gyroscope_zero_drift_mode: u32,
-    /// Rumble amplitudes (low band, high band).
-    pub(crate) vibration: (f32, f32),
+    /// Rumble amplitudes (low band, high band) per motor: left, then right.
+    pub(crate) vibration: [(f32, f32); 2],
     /// Built-in CA certificates, loaded on first use; empty if the store is missing.
     pub(crate) ssl_certificates: Option<Vec<net::SslCertificate>>,
     /// Next imported PKI id; 0 means "nothing imported".
@@ -590,7 +590,7 @@ impl Cpu {
                 npad_joy_hold_type: 0,
                 six_axis_passthrough: false,
                 gyroscope_zero_drift_mode: crate::services::hid::GYROSCOPE_ZERO_DRIFT_STANDARD,
-                vibration: (0.0, 0.0),
+                vibration: [(0.0, 0.0); 2],
                 ssl_certificates: None,
                 ssl_next_pki_id: 1,
                 service_events: HashMap::new(),

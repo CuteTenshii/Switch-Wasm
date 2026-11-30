@@ -28,6 +28,10 @@ export function loaded(): boolean {
   return state !== 'idle' && state !== 'loading';
 }
 
+export function running(): boolean {
+  return state === 'running';
+}
+
 export function setState(text: EmuState): void {
   state = text;
   document.body.dataset.state = text;
