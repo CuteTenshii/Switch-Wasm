@@ -286,6 +286,8 @@ const GENERIC_SLOTS: usize = 32;
 pub(super) const POSITION: usize = 0x70;
 /// `FrontFace`: all ones when the fragment's triangle faces front.
 pub(super) const FRONT_FACING: usize = 0x3fc;
+/// `gl_PointCoord`'s s, then t (Eden's `PointSpriteS` and `PointSpriteT`).
+pub(super) const POINT_COORD: usize = 0x2e0;
 /// `InstanceId` then `VertexId`.
 pub(super) const INSTANCE_ID: usize = 0x2f8;
 pub(super) const VERTEX_ID: usize = 0x2fc;

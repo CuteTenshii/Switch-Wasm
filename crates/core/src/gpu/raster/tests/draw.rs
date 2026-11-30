@@ -1054,6 +1054,50 @@ fn a_point_is_never_narrower_than_a_pixel() {
     assert_eq!(pixels_holding(&mut h, RED), vec![(5, 2)]);
 }
 
+/// A point's fragments read `gl_PointCoord` running from 0 at its square's upper left to 1
+/// at its lower right, through each pixel's centre.
+#[test]
+fn a_point_feeds_its_fragments_their_place_across_it() {
+    let mut h = Harness::with_fragment_shader(crate::gpu::testing::point_coord_fragment_shader());
+    h.engine.regs.set(0x546, 4.0f32.to_bits());
+    h.write_vertex(0, at_window(8.0, 4.0), [0.0; 4]);
+    draw_as(&mut h, 0, 0, 1);
+    h.draw_with(&mut Software).unwrap();
+    let target = h.target();
+    let texel = |x: u32, y: u32| target[(y * TARGET_WIDTH + x) as usize];
+    let s = |x: u32, y: u32| texel(x, y) & 0xff;
+    let t = |x: u32, y: u32| texel(x, y) >> 8 & 0xff;
+    // The square runs from 6 to 10 across and 2 to 6 down; centres sit an eighth in, and
+    // the shader scales by 0.75.
+    for (i, (x, y)) in (6..10).zip(2..6).enumerate() {
+        let want = ((2 * i + 1) as f32 / 8.0 * 0.75 * 255.0).round() as i32;
+        assert!(
+            (s(x, 2) as i32 - want).abs() <= 1,
+            "s at column {x}: {}",
+            s(x, 2)
+        );
+        assert!(
+            (t(6, y) as i32 - want).abs() <= 1,
+            "t at row {y}: {}",
+            t(6, y)
+        );
+        assert_eq!(s(x, 5), s(x, 2), "s is constant down a column");
+        assert_eq!(t(9, y), t(6, y), "t is constant along a row");
+    }
+}
+
+/// A triangle's fragments read `gl_PointCoord` as the centre of a point: 0.5, which the
+/// shader scales to 0.375.
+#[test]
+fn a_triangle_reads_the_point_coordinate_at_the_centre() {
+    let mut h = Harness::with_fragment_shader(crate::gpu::testing::point_coord_fragment_shader());
+    h.triangle([0.0; 4]);
+    h.draw_with(&mut Software).unwrap();
+    let texel = h.texel(1, 1);
+    assert!((texel & 0xff).abs_diff(96) <= 1, "{texel:#x}");
+    assert!((texel >> 8 & 0xff).abs_diff(96) <= 1, "{texel:#x}");
+}
+
 /// A point takes its vertex's depth, and is tested by it.
 #[test]
 fn a_point_is_depth_tested_at_its_vertex_depth() {

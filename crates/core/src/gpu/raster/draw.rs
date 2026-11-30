@@ -1,7 +1,8 @@
 //! The draw entry point: index fetch, culling, clipping and the pixel loop.
 
 use super::fragment::{
-    quad_pixel, shade_fragment, shade_quad, with_fragment_env, Fragments, OutputTarget, QUAD,
+    quad_pixel, shade_fragment, shade_quad, with_fragment_env, Fragments, OutputTarget,
+    PointSquare, PrimitiveInputs, QUAD,
 };
 use super::setup::TriangleSetup;
 use super::vertex::{shade_vertex, to_screen, ShadedVertex, MAX_VERTEX_ATTRIBS, NUM_VARYINGS};
@@ -788,6 +789,8 @@ struct Piece {
     inv_w: [f32; 3],
     window_z: [f32; 3],
     front: bool,
+    /// The square of the point it is half of.
+    point: Option<PointSquare>,
     /// `(min_x, max_x, min_y, max_y)`, half-open.
     bbox: (u32, u32, u32, u32),
 }
@@ -839,6 +842,11 @@ impl Piece {
         }
         let (centre, inv_w, window_z) = to_screen(vertex.clip, viewport);
         let half = point_width(size, &vertex) / 2.0;
+        let square = PointSquare {
+            left: centre.x - half,
+            top: centre.y - half,
+            size: half * 2.0,
+        };
         let corner = |dx: f32, dy: f32| ScreenVertex {
             x: centre.x + dx * half,
             y: centre.y + dy * half,
@@ -861,6 +869,10 @@ impl Piece {
                 bounds,
                 tally,
             )
+            .map(|piece| Piece {
+                point: Some(square),
+                ..piece
+            })
         })
     }
 
@@ -951,8 +963,18 @@ impl Piece {
             inv_w,
             window_z,
             front,
+            point: None,
             bbox: (min_x, max_x, min_y, max_y),
         })
+    }
+
+    fn inputs(&self) -> PrimitiveInputs<'_> {
+        PrimitiveInputs {
+            verts: &self.shaded,
+            inv_w: self.inv_w,
+            front: self.front,
+            point: self.point,
+        }
     }
 }
 
@@ -990,8 +1012,8 @@ impl Raster<'_> {
         ctx: &mut ExecCtx,
         tally: &mut DrawTally,
     ) -> Result<()> {
-        let (tri, shaded) = (&piece.tri, &piece.shaded);
-        let (inv_w, window_z, front) = (piece.inv_w, piece.window_z, piece.front);
+        let (tri, window_z) = (&piece.tri, piece.window_z);
+        let inputs = piece.inputs();
         let (min_x, max_x, min_y, max_y) = piece.bbox;
         let fragments = self.fragments;
         let mut sample_z = [0.0f32; MAX_SAMPLES];
@@ -1017,11 +1039,9 @@ impl Raster<'_> {
                         shade_fragment(
                             &mut *fragment,
                             self.program,
-                            shaded,
-                            inv_w,
+                            &inputs,
                             weights,
                             (x, y),
-                            front,
                             env,
                             self.outputs,
                         )
@@ -1049,8 +1069,8 @@ impl Raster<'_> {
         ctx: &mut ExecCtx,
         tally: &mut DrawTally,
     ) -> Result<()> {
-        let (tri, shaded) = (&piece.tri, &piece.shaded);
-        let (inv_w, window_z, front) = (piece.inv_w, piece.window_z, piece.front);
+        let (tri, window_z) = (&piece.tri, piece.window_z);
+        let inputs = piece.inputs();
         let (min_x, max_x, min_y, max_y) = piece.bbox;
         let fragments = self.fragments;
         // The quad walk, aligned to even pixels. Pixels outside the box
@@ -1093,11 +1113,9 @@ impl Raster<'_> {
                         shade_quad(
                             quad,
                             self.program,
-                            shaded,
-                            inv_w,
+                            &inputs,
                             weights,
                             (x, y),
-                            front,
                             env,
                             self.outputs,
                         )

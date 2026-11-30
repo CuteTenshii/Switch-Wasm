@@ -6432,3 +6432,18 @@ fn a_wide_line_and_a_line_loop_fall_back_to_the_rasterizer() {
         assert_eq!(got, want);
     }
 }
+
+/// A one-pixel point and a triangle read the same `gl_PointCoord` on both renderers.
+#[test]
+fn the_point_coordinate_is_the_same_on_both_renderers() {
+    let point_coord = || Harness::with_fragment_shader(testing::point_coord_fragment_shader());
+    agrees_shading(
+        point_coord,
+        |_| {},
+        |h| {
+            h.write_vertex(0, at_window(5.5, 2.5), [0.0; 4]);
+            points(h, 1);
+        },
+    );
+    agrees_shading(point_coord, |_| {}, |h| h.triangle([0.0; 4]));
+}

@@ -130,18 +130,44 @@ pub(super) fn blend(
     out
 }
 
+/// The square a point draws as, in window pixels.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PointSquare {
+    pub(super) left: f32,
+    pub(super) top: f32,
+    pub(super) size: f32,
+}
+
+/// What a primitive's fragments read beyond their own position: the vertices they are
+/// interpolated between, their `1/w`, the facing, and the square of a point.
+pub(super) struct PrimitiveInputs<'a> {
+    pub(super) verts: &'a [ShadedVertex; 3],
+    pub(super) inv_w: [f32; 3],
+    pub(super) front: bool,
+    pub(super) point: Option<PointSquare>,
+}
+
 /// Put one fragment's interpolated inputs in place; `inv` is reused across
 /// the draw.
 fn seed_fragment(
     inv: &mut Invocation,
     program: &Compiled,
-    verts: &[ShadedVertex; 3],
-    inv_w: [f32; 3],
+    primitive: &PrimitiveInputs,
     weights: [f32; 3],
     (x, y, window_height): (u32, u32, Option<u32>),
-    front: bool,
 ) {
+    let (verts, inv_w, front) = (primitive.verts, primitive.inv_w, primitive.front);
     inv.reset();
+    // Across a point's square from its upper left, as Eden feeds Vulkan's `PointCoord`; a
+    // fragment of a line or triangle reads the centre, which is what one-pixel points read.
+    let (s, t) = primitive.point.map_or((0.5, 0.5), |square| {
+        (
+            (x as f32 + 0.5 - square.left) / square.size,
+            (y as f32 + 0.5 - square.top) / square.size,
+        )
+    });
+    inv.attr_in.set(POINT_COORD_S, s);
+    inv.attr_in.set(POINT_COORD_T, t);
     // All ones on a front face, as the hardware's `a[0x3fc]` reads; Eden's `FrontFace`.
     inv.attr_in.set(
         FRONT_FACING,
@@ -211,28 +237,26 @@ fn fragment_colors(inv: &Invocation, program: &Compiled, outputs: u32) -> Option
 const FRAG_COORD_X: u16 = 0x70;
 const FRAG_COORD_Y: u16 = 0x74;
 const FRONT_FACING: u16 = 0x3fc;
+/// `gl_PointCoord`, Eden's `PointSpriteS` and `PointSpriteT`.
+const POINT_COORD_S: u16 = 0x2e0;
+const POINT_COORD_T: u16 = 0x2e4;
 
 /// Shade one covered pixel.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn shade_fragment(
     inv: &mut Invocation,
     program: &Compiled,
-    verts: &[ShadedVertex; 3],
-    inv_w: [f32; 3],
+    primitive: &PrimitiveInputs,
     weights: [f32; 3],
     (x, y): (u32, u32),
-    front: bool,
     env: &Env,
     outputs: u32,
 ) -> Result<Option<Colors>> {
     seed_fragment(
         inv,
         program,
-        verts,
-        inv_w,
+        primitive,
         weights,
         (x, y, env.special.window_height),
-        front,
     );
     inv.execute(program, env)?;
     Ok(fragment_colors(inv, program, outputs))
@@ -250,22 +274,19 @@ pub(super) fn quad_pixel(x: u32, y: u32, lane: usize) -> (u32, u32) {
 /// Shade a 2x2 quad in lock-step so warp shuffles can read neighbours.
 /// Uncovered lanes run as helpers; diverged lanes read wherever the other
 /// lane is.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn shade_quad(
     lanes: &mut [Invocation; QUAD],
     program: &Compiled,
-    verts: &[ShadedVertex; 3],
-    inv_w: [f32; 3],
+    primitive: &PrimitiveInputs,
     weights: [[f32; 3]; QUAD],
     (x, y): (u32, u32),
-    front: bool,
     env: &mut Env,
     outputs: u32,
 ) -> Result<[Option<Colors>; QUAD]> {
     for (lane, invocation) in lanes.iter_mut().enumerate() {
         let (px, py) = quad_pixel(x, y, lane);
         let at = (px, py, env.special.window_height);
-        seed_fragment(invocation, program, verts, inv_w, weights[lane], at, front);
+        seed_fragment(invocation, program, primitive, weights[lane], at);
         invocation.begin();
     }
     let mut running = [true; QUAD];

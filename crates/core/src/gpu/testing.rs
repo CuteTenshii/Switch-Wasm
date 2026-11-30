@@ -279,6 +279,27 @@ pub fn alu_fragment_shader(set: &[(u8, u32)], ops: &[u64]) -> Vec<u8> {
     bytes
 }
 
+/// `oColor = (0.75 * gl_PointCoord, 0, 1)`, read through `ipa.pass` of `a[0x2e0]` and
+/// `a[0x2e4]`. Scaled so a centre's 0.5 is off the eight-bit half-way point, where the two
+/// renderers round apart.
+pub fn point_coord_fragment_shader() -> Vec<u8> {
+    const PT: u64 = 7 << 16;
+    let ipa_pass =
+        |dst: u64, offset: u64| 0xe000_0000_0000_ff00 | offset << 28 | 0xff << 20 | PT | dst;
+    let fmul32i = |dst: u64, a: u64, imm: f32| {
+        0x1e00_0000_0000_0000 | u64::from(imm.to_bits()) << 20 | PT | a << 8 | dst
+    };
+    alu_fragment_shader(
+        &[(2, 0), (3, 1.0f32.to_bits())],
+        &[
+            ipa_pass(0, 0x2e0),
+            ipa_pass(1, 0x2e4),
+            fmul32i(0, 0, 0.75),
+            fmul32i(1, 1, 0.75),
+        ],
+    )
+}
+
 /// `oColor = texelFetch(...)` from slot 4: a `tlds` of the given `encoding` of Eden's
 /// `texture_load_swizzled.cpp`, reading `a` as r4 and `b` as r6, after each `(register, value)`
 /// of `set` (at most three) is loaded.

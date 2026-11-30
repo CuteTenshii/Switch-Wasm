@@ -4,7 +4,7 @@ use super::layout::{
     attribute_scalar, unpack_1010102, Coverage, Crop, Fold, Global, Layout, Stage, StorageNumeric,
     TextureBinding, Update, WordImage, WordPack, ATOMS, ATTRIBUTE_WORDS, CONSTANTS_BINDING,
     CONSTANT_BANKS, FRONT_FACING, GENERIC_BASE, GENERIC_STRIDE, GLOBAL_BINDING, IDENTITY_SWIZZLE,
-    INSTANCE_ID, POSITION, TEXTURE_BINDING, VERTEX_ID,
+    INSTANCE_ID, POINT_COORD, POSITION, TEXTURE_BINDING, VERTEX_ID,
 };
 use super::{Translation, Unsupported};
 use crate::attribute::AttributeBase;
@@ -1304,6 +1304,13 @@ fn fragment_entry(translated: &Translation, layout: &Layout) -> String {
     out.push_str(&format!(
         "  attr_in[{}u] = bitcast<f32>(select(0u, 0xffffffffu, input.front));\n",
         FRONT_FACING / 4
+    ));
+    // `gl_PointCoord`: the centre, as the rasterizer seeds it for all but a point wider
+    // than a pixel, which the device never draws.
+    out.push_str(&format!(
+        "  attr_in[{}u] = 0.5;\n  attr_in[{}u] = 0.5;\n",
+        POINT_COORD / 4,
+        POINT_COORD / 4 + 1
     ));
     out.push_str(&format!(
         "  attr_in[{}u] = floor(input.position.x / {samples_x}.0) + 0.5;\n",
