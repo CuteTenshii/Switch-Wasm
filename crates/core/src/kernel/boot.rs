@@ -152,6 +152,7 @@ impl Cpu {
         self.mem.clear_modules();
         self.process_mut().module_names.clear();
         const MODULE_ALIGN: u32 = 0x1000;
+        let (code_start, code_end) = self.memory_layout().code_range();
         let mut base = crate::nso::NSO_BASE;
         let mut loaded = Vec::with_capacity(modules.len());
         // Name the title, so fault addresses are read against the right binary.
@@ -160,6 +161,15 @@ impl Cpu {
             &format!("[loader] program {:#018x}", self.process().program_id),
         );
         for (name, data) in modules {
+            let span = crate::nso::image_span(data)
+                .map_err(|e| Error::Cpu(format!("loading module {name:?}: {e}")))?;
+            let span_end = u64::from(base) + span;
+            if u64::from(base) < code_start || span_end > code_end {
+                return Err(Error::Cpu(format!(
+                    "module {name:?} would span {base:#x}..{span_end:#x}, past the code region \
+                     {code_start:#x}..{code_end:#x}"
+                )));
+            }
             let module = crate::nso::load_nso(&self.mem, data, base).map_err(|e| {
                 Error::Cpu(format!("loading module {:?} at {:#x}: {}", name, base, e))
             })?;
@@ -236,6 +246,54 @@ impl Cpu {
         for storage in crate::services::am::applet_launch_storages(self.process().program_id, user)
         {
             self.process_mut().am_in_data.push_back(storage);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cpu::*;
+    use crate::mem::MemoryState;
+    use crate::nso::tests::build_nso;
+
+    fn runtime_words(cpu: &Cpu) -> [u32; 2] {
+        [SELF_RETURN_TRAMPOLINE, THREAD_EXIT_TRAMPOLINE]
+            .map(|at| cpu.mem.read_u32(u64::from(at)).unwrap())
+    }
+
+    #[test]
+    fn a_module_with_gigabytes_of_bss_leaves_the_runtime_alone() {
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        let stubs = runtime_words(&cpu);
+        let backed = cpu.mem.mapped_bytes();
+        // Hatsune Miku: Project DIVA Mega Mix's `main`.
+        let main = build_nso(&[0; 0x100], &[0; 0x100], &[0; 0x100], 0xBDD2_2928);
+
+        let loaded = cpu.boot_retail_program(&[("main", &main)]).unwrap();
+
+        assert_eq!(runtime_words(&cpu), stubs);
+        assert!(cpu.mem.mapped_bytes() - backed < 0x10_0000);
+        let bss = u64::from(loaded[0].data.mem_addr + loaded[0].data.file_size) + 0x1000_0000;
+        let run = cpu.mem.state_run(bss, cpu.memory_layout().space_end);
+        assert_eq!(run.state, MemoryState::CodeData);
+        assert!(run.mapped, "an untouched `.bss` page is the module's");
+    }
+
+    #[test]
+    fn a_module_past_the_code_region_is_refused_before_it_is_mapped() {
+        for is_64_bit in [true, false] {
+            let mut cpu = Cpu::new();
+            cpu.set_64_bit(is_64_bit);
+            cpu.bootstrap();
+            let stubs = runtime_words(&cpu);
+            let backed = cpu.mem.mapped_bytes();
+            let (start, end) = cpu.memory_layout().code_range();
+            let main = build_nso(&[0; 0x100], &[], &[0; 0x100], (end - start) as u32);
+
+            assert!(cpu.boot_retail_program(&[("main", &main)]).is_err());
+            assert_eq!(runtime_words(&cpu), stubs);
+            assert_eq!(cpu.mem.mapped_bytes(), backed);
         }
     }
 }

@@ -61,8 +61,23 @@ fn read_segment(data: &[u8], at: usize) -> RawSegment {
     }
 }
 
-/// Load an NSO0 image into `mem` at `base`, decompressing LZ4 segments.
-pub fn load_nso(mem: &Memory, data: &[u8], base: u32) -> Result<LoadedNso> {
+/// Bytes an NSO0 image spans once loaded, from its base to the end of `.bss`.
+pub fn image_span(data: &[u8]) -> Result<u64> {
+    check_header(data)?;
+    let raw_data = read_segment(data, 0x30);
+    let bss_size = read_u32(data, 0x3C);
+    Ok([read_segment(data, 0x10), read_segment(data, 0x20)]
+        .iter()
+        .map(|seg| u64::from(seg.mem_offset) + u64::from(seg.decompressed_size))
+        .fold(
+            u64::from(raw_data.mem_offset)
+                + u64::from(raw_data.decompressed_size)
+                + u64::from(bss_size),
+            u64::max,
+        ))
+}
+
+fn check_header(data: &[u8]) -> Result<()> {
     if data.len() < HEADER_SIZE {
         return Err(Error::Truncated {
             what: "NSO header".into(),
@@ -76,6 +91,12 @@ pub fn load_nso(mem: &Memory, data: &[u8], base: u32) -> Result<LoadedNso> {
             found: read_u32(data, 0),
         });
     }
+    Ok(())
+}
+
+/// Load an NSO0 image into `mem` at `base`, decompressing LZ4 segments.
+pub fn load_nso(mem: &Memory, data: &[u8], base: u32) -> Result<LoadedNso> {
+    check_header(data)?;
     let flags = read_u32(data, 0x0C);
     let text = read_segment(data, 0x10);
     let rodata = read_segment(data, 0x20);
@@ -185,10 +206,10 @@ fn extract_segment(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn build_nso(text: &[u8], rodata: &[u8], data: &[u8], bss: u32) -> Vec<u8> {
+    pub(crate) fn build_nso(text: &[u8], rodata: &[u8], data: &[u8], bss: u32) -> Vec<u8> {
         let text_off = HEADER_SIZE;
         let ro_off = text_off + text.len();
         let data_off = ro_off + rodata.len();
@@ -238,6 +259,21 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn the_image_span_runs_to_the_end_of_bss() {
+        let nso = build_nso(&[1, 0, 0, 0], &[2; 0x10], &[3; 0x20], 0xBDD2_2928);
+        let mem = Memory::new();
+        mem.soft_map_zero(0, 0x1_0000_0000);
+        let loaded = load_nso(&mem, &nso, NSO_BASE).unwrap();
+        let bss_end = u64::from(loaded.data.mem_addr + loaded.data.file_size + loaded.bss_size);
+        assert_eq!(u64::from(NSO_BASE) + image_span(&nso).unwrap(), bss_end);
+        assert!(
+            mem.mapped_bytes() < 0x10_0000,
+            "the 3 GiB `.bss` is backed only once written"
+        );
+        assert_eq!(mem.read_u8(bss_end - 1).unwrap(), 0);
     }
 
     #[test]

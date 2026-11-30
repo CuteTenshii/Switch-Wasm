@@ -1,9 +1,6 @@
 //! The Horizon supervisor calls (`SVC`) libnx homebrew issues at runtime.
 
-use crate::cpu::{
-    ArbiterWait, Cpu, GUEST_ASLR_REGION_ADDR, GUEST_ASLR_REGION_SIZE, GUEST_STACK_REGION_ADDR,
-    GUEST_STACK_REGION_SIZE, HID_SHMEM_SIZE, PL_SHMEM_SIZE,
-};
+use crate::cpu::{ArbiterWait, Cpu, HID_SHMEM_SIZE, PL_SHMEM_SIZE};
 use crate::kernel::cores::Handback;
 use crate::mem::{MemoryState, Permission, StateRun};
 use crate::{Error, Result};
@@ -892,11 +889,10 @@ impl Cpu {
             // Total/UsedNonSystemMemorySize, which `nn::init` sizes the heap from.
             21 => total_memory_size - system_resource_size,
             22 => 0,
-            12 => u64::from(GUEST_ASLR_REGION_ADDR),
-            13 => u64::from(GUEST_ASLR_REGION_SIZE),
-            // Stack mirror region: clear of `STACK_TOP`, room for several stacks.
-            14 => u64::from(GUEST_STACK_REGION_ADDR),
-            15 => u64::from(GUEST_STACK_REGION_SIZE),
+            12 => layout.aslr_addr,
+            13 => layout.aslr_size,
+            14 => layout.stack_addr,
+            15 => layout.stack_size,
             20 => 0, // UserExceptionContextAddress
             28 => 0, // AliasRegionExtraSize
             _ => 0,

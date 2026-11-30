@@ -634,9 +634,12 @@ fn the_translator_and_gpu_reports_are_the_json_the_page_reads() {
         )
     );
     let memory = crate::stats::switch_memory_json();
+    let (code_start, code_end) = session().cpu.memory_layout().code_range();
     assert!(
         memory.starts_with(r#"{"backed":"#)
-            && memory.contains(r#"{"key":"code","start":134217728,"end":402653184,"bytes":"#),
+            && memory.contains(&format!(
+                r#"{{"key":"code","start":{code_start},"end":{code_end},"bytes":"#
+            )),
         "{memory}"
     );
     assert!(

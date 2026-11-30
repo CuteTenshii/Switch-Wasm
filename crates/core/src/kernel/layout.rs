@@ -3,17 +3,10 @@
 use crate::mem::ADDRESS_SPACE_SIZE;
 use crate::npdm::AddressSpaceType;
 
-/// Host-provided stack for [`Cpu::bootstrap`]: 1 MiB full-descending, top at `STACK_TOP`,
-/// between the ASLR region and the heap.
-pub const STACK_SIZE: u64 = 0x0010_0000;
-pub const STACK_TOP: u64 = 0x2810_0000;
-
-/// The ASLR region `svcGetInfo` reports; the stack region is carved from it.
-pub const GUEST_ASLR_REGION_ADDR: u32 = 0x0800_0000;
-pub const GUEST_ASLR_REGION_SIZE: u32 = 0x1F00_0000;
-
-/// Return-address trampoline for direct-entered homebrew, just past the ASLR region.
-pub const SELF_RETURN_TRAMPOLINE: u32 = GUEST_ASLR_REGION_ADDR + GUEST_ASLR_REGION_SIZE;
+/// Return-address trampoline for direct-entered homebrew. The emulator's own pages sit
+/// below the code region, where no module's `.bss` reaches.
+pub const SELF_RETURN_TRAMPOLINE: u32 = 0x0040_0000;
+const _: () = assert!(SELF_RETURN_TRAMPOLINE >= GUEST_SPACE_START);
 
 /// Thread entry return stub that calls `svcExitThread` (svc 0x0A).
 pub const THREAD_EXIT_TRAMPOLINE: u32 = SELF_RETURN_TRAMPOLINE + 0x100;
@@ -31,6 +24,11 @@ pub const MAIN_THREAD_TLS_BASE: u32 = SELF_RETURN_TRAMPOLINE + 0x10_0000;
 pub const THREAD_TLS_BASE: u32 = MAIN_THREAD_TLS_BASE + 0x1_0000;
 /// A page per thread (Horizon uses 0x200), leaving room for newlib's reent struct.
 pub const THREAD_TLS_STRIDE: u32 = 0x1000;
+
+/// Host-provided stack for [`Cpu::bootstrap`]: 1 MiB full-descending, top at `STACK_TOP`,
+/// a page clear of the code region.
+pub const STACK_SIZE: u64 = 0x0010_0000;
+pub const STACK_TOP: u64 = CODE_REGION_ADDR as u64 - 0x1000;
 
 /// The system shared buffer the Home Menu and system applets draw into: seven
 /// block-linear RGBA8888 slots handed out by AM and presented through `vi`.
@@ -95,10 +93,27 @@ impl OperationMode {
     }
 }
 
+/// Where the modules load, at the start of the ASLR region.
+pub const CODE_REGION_ADDR: u32 = 0x0800_0000;
+const _: () = assert!(crate::nso::NSO_BASE == CODE_REGION_ADDR);
+
+/// A 32-bit process's ASLR region; its stack region is carved from the top of it.
+pub const LOW_ASLR_REGION_SIZE: u32 = 0x1F00_0000;
+
 /// The stack region `svcGetInfo` reports, where `nn::os` places thread stacks at
-/// random; it must be entirely free and large.
-pub const GUEST_STACK_REGION_ADDR: u32 = 0x1800_0000;
-pub const GUEST_STACK_REGION_SIZE: u32 = SELF_RETURN_TRAMPOLINE - GUEST_STACK_REGION_ADDR;
+/// random; it must be entirely free and large. A 32-bit process's sits in its ASLR region.
+pub const LOW_STACK_REGION_ADDR: u32 = 0x1800_0000;
+pub const LOW_STACK_REGION_SIZE: u32 =
+    CODE_REGION_ADDR + LOW_ASLR_REGION_SIZE - LOW_STACK_REGION_ADDR;
+
+/// A 64-bit process's ASLR region, up to `ldr:ro`'s: Project DIVA Mega Mix's `.bss` alone
+/// is 3 GiB, and guest code has to stay below 4 GiB.
+pub const ASLR_REGION_SIZE: u32 = RO_MODULE_REGION_ADDR - CODE_REGION_ADDR;
+
+/// A 64-bit process's stack regions: a console's 2 GiB, above its heap.
+pub const STACK_REGION_ADDR: u64 = 0x12_0000_0000;
+pub const NARROW_STACK_REGION_ADDR: u64 = 0x3_0000_0000;
+pub const STACK_REGION_SIZE: u64 = 0x8000_0000;
 
 /// Start of the guest address space: below it faults, as on Horizon, so a NULL
 /// dereference aborts where it happens instead of reading zeros.
@@ -109,10 +124,14 @@ pub const GUEST_SPACE_START: u32 = 0x0020_0000;
 /// [`ADDRESS_SPACE_SIZE`].
 pub const GUEST_SPACE_END: u32 = 0xFF00_0000;
 
-/// Where `ldr:ro` maps run-time loaded modules: between [`STACK_TOP`] and the low heap region,
-/// clear of every region the guest's allocators use.
-pub const RO_MODULE_REGION_ADDR: u32 = 0x2900_0000;
-pub const RO_MODULE_REGION_SIZE: u32 = LOW_HEAP_REGION_ADDR - RO_MODULE_REGION_ADDR;
+/// Where `ldr:ro` maps run-time loaded modules in a 32-bit process: between its stack
+/// region and its heap region, clear of every region the guest's allocators use.
+pub const LOW_RO_MODULE_REGION_ADDR: u32 = 0x2900_0000;
+pub const LOW_RO_MODULE_REGION_SIZE: u32 = LOW_HEAP_REGION_ADDR - LOW_RO_MODULE_REGION_ADDR;
+
+/// The same in a 64-bit process, whose heap lies above 4 GiB: under the shared buffer.
+pub const RO_MODULE_REGION_ADDR: u32 = 0xE000_0000;
+pub const RO_MODULE_REGION_SIZE: u32 = SHARED_BUFFER_ADDR - RO_MODULE_REGION_ADDR;
 
 /// A 32-bit process's heap region (`svcSetHeapSize`) and alias region (`svcMapPhysicalMemory`),
 /// sharing what is left of 4 GiB. `nnSdk` takes one route per process, so the layout gives
@@ -159,6 +178,15 @@ const _: () = assert!(GUEST_TOTAL_MEMORY_SIZE <= crate::mem::MAX_MAPPED_BYTES);
 /// system resource size, and the memory figures `svcGetInfo` reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryLayout {
+    /// The ASLR region, which the modules load at the start of.
+    pub aslr_addr: u64,
+    pub aslr_size: u64,
+    /// The stack region, where the guest maps thread stacks.
+    pub stack_addr: u64,
+    pub stack_size: u64,
+    /// Where `ldr:ro` maps modules loaded at run time; below 4 GiB, as they run.
+    pub ro_addr: u32,
+    pub ro_size: u32,
     pub heap_addr: u64,
     pub heap_size: u64,
     pub alias_addr: u64,
@@ -175,6 +203,12 @@ pub struct MemoryLayout {
 impl MemoryLayout {
     /// A 39-bit process's, before its total memory and system resource are known.
     pub const WIDE: MemoryLayout = MemoryLayout {
+        aslr_addr: CODE_REGION_ADDR as u64,
+        aslr_size: ASLR_REGION_SIZE as u64,
+        stack_addr: STACK_REGION_ADDR,
+        stack_size: STACK_REGION_SIZE,
+        ro_addr: RO_MODULE_REGION_ADDR,
+        ro_size: RO_MODULE_REGION_SIZE,
         heap_addr: HEAP_REGION_ADDR,
         heap_size: HEAP_REGION_SIZE,
         alias_addr: ALIAS_REGION_ADDR,
@@ -186,6 +220,12 @@ impl MemoryLayout {
 
     /// A 36-bit process's, before its total memory and system resource are known.
     pub const NARROW: MemoryLayout = MemoryLayout {
+        aslr_addr: CODE_REGION_ADDR as u64,
+        aslr_size: ASLR_REGION_SIZE as u64,
+        stack_addr: NARROW_STACK_REGION_ADDR,
+        stack_size: STACK_REGION_SIZE,
+        ro_addr: RO_MODULE_REGION_ADDR,
+        ro_size: RO_MODULE_REGION_SIZE,
         heap_addr: NARROW_HEAP_REGION_ADDR,
         heap_size: NARROW_HEAP_REGION_SIZE,
         alias_addr: NARROW_ALIAS_REGION_ADDR,
@@ -197,6 +237,12 @@ impl MemoryLayout {
 
     /// A 32-bit process's on the heap route.
     pub const LOW: MemoryLayout = MemoryLayout {
+        aslr_addr: CODE_REGION_ADDR as u64,
+        aslr_size: LOW_ASLR_REGION_SIZE as u64,
+        stack_addr: LOW_STACK_REGION_ADDR as u64,
+        stack_size: LOW_STACK_REGION_SIZE as u64,
+        ro_addr: LOW_RO_MODULE_REGION_ADDR,
+        ro_size: LOW_RO_MODULE_REGION_SIZE,
         heap_addr: LOW_HEAP_REGION_ADDR as u64,
         heap_size: LOW_HEAP_REGION_SIZE as u64,
         alias_addr: LOW_ALIAS_REGION_ADDR as u64,
@@ -208,6 +254,12 @@ impl MemoryLayout {
 
     /// A 32-bit process's on the alias route.
     pub const LOW_VAMM: MemoryLayout = MemoryLayout {
+        aslr_addr: CODE_REGION_ADDR as u64,
+        aslr_size: LOW_ASLR_REGION_SIZE as u64,
+        stack_addr: LOW_STACK_REGION_ADDR as u64,
+        stack_size: LOW_STACK_REGION_SIZE as u64,
+        ro_addr: LOW_RO_MODULE_REGION_ADDR,
+        ro_size: LOW_RO_MODULE_REGION_SIZE,
         heap_addr: LOW_HEAP_REGION_ADDR as u64,
         heap_size: LOW_VAMM_HEAP_REGION_SIZE as u64,
         alias_addr: LOW_VAMM_ALIAS_REGION_ADDR as u64,
@@ -240,6 +292,17 @@ impl MemoryLayout {
             total_memory,
             system_resource: u64::from(system_resource),
             ..base
+        }
+    }
+
+    /// Where modules may load, as `start..end`: the ASLR region, short of a stack region
+    /// carved from it.
+    pub fn code_range(&self) -> (u64, u64) {
+        let end = self.aslr_addr + self.aslr_size;
+        if (self.aslr_addr..end).contains(&self.stack_addr) {
+            (self.aslr_addr, self.stack_addr)
+        } else {
+            (self.aslr_addr, end)
         }
     }
 }

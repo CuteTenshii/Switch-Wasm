@@ -1,4 +1,4 @@
-//! `ldr:ro`: run-time NRO loading into [`crate::cpu::RO_MODULE_REGION_ADDR`].
+//! `ldr:ro`: run-time NRO loading into the process's `ro` region (see [`crate::cpu::MemoryLayout`]).
 
 use crate::cpu::Cpu;
 use crate::trace::Level;
@@ -89,7 +89,7 @@ impl Cpu {
             return self.write_ipc_response(tls, INVALID_ADDRESS, &[], &[], &[]);
         }
         // Also keeps a nonsense size from becoming a huge host allocation.
-        let too_big = u64::from(crate::cpu::RO_MODULE_REGION_SIZE);
+        let too_big = u64::from(self.memory_layout().ro_size);
         if nro_size == 0
             || !Self::ro_is_page_aligned(nro_size)
             || !Self::ro_is_page_aligned(bss_size)
@@ -259,9 +259,9 @@ impl Cpu {
 
     /// First fit over live mappings, so load/unload cycles do not exhaust the region.
     fn ro_free_region(&self, size: u32) -> Option<u32> {
-        let region_end =
-            crate::cpu::RO_MODULE_REGION_ADDR.wrapping_add(crate::cpu::RO_MODULE_REGION_SIZE);
-        let mut candidate = crate::cpu::RO_MODULE_REGION_ADDR;
+        let layout = self.memory_layout();
+        let region_end = layout.ro_addr + layout.ro_size;
+        let mut candidate = layout.ro_addr;
         for module in self.process().ro_modules.values() {
             if size <= module.base.saturating_sub(candidate) {
                 return Some(candidate);

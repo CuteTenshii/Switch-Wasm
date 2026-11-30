@@ -1048,8 +1048,7 @@ fn a_timed_out_condvar_wait_comes_back_holding_its_mutex() {
 #[allow(clippy::assertions_on_constants)]
 fn the_guest_regions_are_disjoint_and_big_enough_for_what_they_promise() {
     use switch_core::cpu::{
-        MemoryLayout, OperationMode, APPLET_TOTAL_MEMORY_SIZE, GUEST_ASLR_REGION_ADDR,
-        GUEST_ASLR_REGION_SIZE, GUEST_SPACE_END, GUEST_STACK_REGION_ADDR, GUEST_STACK_REGION_SIZE,
+        MemoryLayout, OperationMode, APPLET_TOTAL_MEMORY_SIZE, GUEST_SPACE_END, GUEST_SPACE_START,
         GUEST_TOTAL_MEMORY_SIZE, LOW_ALIAS_REGION_ADDR, LOW_ALIAS_REGION_SIZE,
         LOW_HEAP_REGION_ADDR, LOW_HEAP_REGION_SIZE, MAIN_THREAD_TLS_BASE, SELF_RETURN_TRAMPOLINE,
         SHARED_BUFFER_ADDR, SHARED_BUFFER_RESERVED_SIZE, STACK_SIZE, STACK_TOP,
@@ -1058,38 +1057,66 @@ fn the_guest_regions_are_disjoint_and_big_enough_for_what_they_promise() {
     use switch_core::mem::MAX_MAPPED_BYTES;
     use switch_core::{FB_BASE, FB_HEIGHT, FB_WIDTH, INPUT_ADDR};
 
-    // The emulator's own furniture shares the low 4 GiB with a 32-bit process's regions.
-    assert!(GUEST_STACK_REGION_ADDR + GUEST_STACK_REGION_SIZE <= LOW_HEAP_REGION_ADDR);
-    // Inside the ASLR region, and large enough for randomly placed thread stacks.
-    assert!(GUEST_STACK_REGION_ADDR >= GUEST_ASLR_REGION_ADDR);
-    assert!(
-        GUEST_STACK_REGION_ADDR + GUEST_STACK_REGION_SIZE
-            <= GUEST_ASLR_REGION_ADDR + GUEST_ASLR_REGION_SIZE
-    );
-    assert!(GUEST_STACK_REGION_SIZE > 0x0800_0000);
-    // TLS blocks sit between the stack region and the main stack; the gap is the thread limit.
+    // TLS blocks sit between the trampolines and the main stack; the gap is the thread limit.
     const THREADS: u32 = 1024;
     assert!(
         u64::from(THREAD_TLS_BASE + THREADS * THREAD_TLS_STRIDE) <= STACK_TOP - STACK_SIZE,
         "{THREADS} threads' TLS blocks run into the main stack"
     );
-    // The guest maps thread stacks anywhere in the stack region, so keep emulator state out of it.
-    for (what, addr) in [
-        ("the self-return trampoline", SELF_RETURN_TRAMPOLINE),
-        ("the thread-exit trampoline", THREAD_EXIT_TRAMPOLINE),
-        ("the main thread's TLS", MAIN_THREAD_TLS_BASE),
-        ("the child threads' TLS", THREAD_TLS_BASE),
+    let runtime = [
+        (
+            "the self-return trampoline",
+            u64::from(SELF_RETURN_TRAMPOLINE),
+        ),
+        (
+            "the thread-exit trampoline",
+            u64::from(THREAD_EXIT_TRAMPOLINE),
+        ),
+        ("the main thread's TLS", u64::from(MAIN_THREAD_TLS_BASE)),
+        ("the child threads' TLS", u64::from(THREAD_TLS_BASE)),
+        ("the main stack", STACK_TOP - STACK_SIZE),
+    ];
+    for layout in [
+        MemoryLayout::WIDE,
+        MemoryLayout::NARROW,
+        MemoryLayout::LOW,
+        MemoryLayout::LOW_VAMM,
     ] {
-        assert!(
-            !(GUEST_STACK_REGION_ADDR..GUEST_STACK_REGION_ADDR + GUEST_STACK_REGION_SIZE)
-                .contains(&addr),
-            "{what} ({addr:#x}) is inside the stack region the guest is told is free"
-        );
+        let (code_start, code_end) = layout.code_range();
+        let stacks = layout.stack_addr..layout.stack_addr + layout.stack_size;
+        let ro = u64::from(layout.ro_addr)..u64::from(layout.ro_addr) + u64::from(layout.ro_size);
+        // The emulator's own pages sit below the modules, so no `.bss` reaches them, and
+        // outside the stack region the guest maps thread stacks anywhere in.
+        for (what, addr) in runtime {
+            assert!(
+                (u64::from(GUEST_SPACE_START)..code_start).contains(&addr),
+                "{layout:?}: {what} ({addr:#x}) is not below the code region"
+            );
+            assert!(
+                !stacks.contains(&addr),
+                "{layout:?}: {what} ({addr:#x}) is inside the stack region"
+            );
+        }
+        assert!(STACK_TOP <= code_start);
+        // Large enough for randomly placed thread stacks, and clear of the modules.
+        assert!(layout.stack_size > 0x0800_0000);
+        assert!(!stacks.contains(&(code_end - 1)), "{layout:?}");
+        // `ldr:ro` maps code after the modules and below the shared buffer, where it can run.
+        assert!(code_end <= ro.start, "{layout:?}");
+        assert!(ro.end <= u64::from(SHARED_BUFFER_ADDR), "{layout:?}");
+        assert!(ro.end <= layout.heap_addr, "{layout:?}");
     }
-    assert!(
-        STACK_TOP <= u64::from(LOW_HEAP_REGION_ADDR),
-        "the main stack is below the heap"
-    );
+    // A 64-bit process's modules have nearly all of the low 4 GiB, and its stacks sit past it.
+    for layout in [MemoryLayout::WIDE, MemoryLayout::NARROW] {
+        assert!(layout.code_range().1 - layout.code_range().0 >= 0xC000_0000);
+        assert!(layout.stack_addr >= 1 << 32);
+        assert!(layout.heap_addr + layout.heap_size <= layout.stack_addr);
+        assert!(layout.stack_addr + layout.stack_size <= layout.alias_addr);
+    }
+    // A 32-bit process's stack region is carved from its ASLR region.
+    let low_stacks = MemoryLayout::LOW.stack_addr + MemoryLayout::LOW.stack_size;
+    assert!(MemoryLayout::LOW.stack_addr >= MemoryLayout::LOW.aslr_addr);
+    assert!(low_stacks <= MemoryLayout::LOW.aslr_addr + MemoryLayout::LOW.aslr_size);
     assert_eq!(
         LOW_HEAP_REGION_ADDR + LOW_HEAP_REGION_SIZE,
         LOW_ALIAS_REGION_ADDR

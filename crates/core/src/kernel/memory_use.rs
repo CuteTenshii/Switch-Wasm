@@ -6,7 +6,7 @@ use crate::mem::AddressSpace;
 /// The parts of a title's address space, each one or two ranges of [`MemoryLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
-    /// The ASLR region below the stack region, where `main`, `sdk` and the NRO load.
+    /// The ASLR region short of the stack region, where `main`, `sdk` and the NRO load.
     Code,
     /// Thread stacks: `svcGetInfo`'s stack region.
     Stacks,
@@ -44,22 +44,10 @@ impl Region {
     pub fn range(self, layout: &MemoryLayout) -> (u64, u64) {
         let span = |start: u64, size: u64| (start, start + size);
         match self {
-            Region::Code => (
-                u64::from(GUEST_ASLR_REGION_ADDR),
-                u64::from(GUEST_STACK_REGION_ADDR),
-            ),
-            Region::Stacks => span(
-                u64::from(GUEST_STACK_REGION_ADDR),
-                u64::from(GUEST_STACK_REGION_SIZE),
-            ),
-            Region::Runtime => (
-                u64::from(SELF_RETURN_TRAMPOLINE),
-                u64::from(RO_MODULE_REGION_ADDR),
-            ),
-            Region::Loaded => span(
-                u64::from(RO_MODULE_REGION_ADDR),
-                u64::from(RO_MODULE_REGION_SIZE),
-            ),
+            Region::Code => layout.code_range(),
+            Region::Stacks => span(layout.stack_addr, layout.stack_size),
+            Region::Runtime => (u64::from(SELF_RETURN_TRAMPOLINE), STACK_TOP),
+            Region::Loaded => span(u64::from(layout.ro_addr), u64::from(layout.ro_size)),
             Region::Heap => span(layout.heap_addr, layout.heap_size),
             Region::Alias => span(layout.alias_addr, layout.alias_size),
         }
@@ -145,7 +133,7 @@ mod tests {
         cpu.bootstrap();
         let page = crate::mem::PAGE_SIZE as u64;
         cpu.mem
-            .write_u32(u64::from(GUEST_STACK_REGION_ADDR) + 0x10, 1)
+            .write_u32(cpu.memory_layout().stack_addr + 0x10, 1)
             .unwrap();
         cpu.mem.write_u32(HEAP_REGION_ADDR, 1).unwrap();
         cpu.mem.write_u32(HEAP_REGION_ADDR + page, 1).unwrap();
