@@ -14,7 +14,7 @@ mod tests;
 mod vertex;
 
 pub use attrib::fetch_attribute;
-pub use draw::{draw, only_shades_vertices};
+pub use draw::{draw, only_shades_vertices, vertex_program_stores};
 pub use fragment::QUAD;
 pub use setup::{rasterize_triangle, rasterize_triangle_weighted, TriangleSetup};
 

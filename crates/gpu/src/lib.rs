@@ -1415,9 +1415,10 @@ impl Renderer for Gpu {
             self.flush(ctx)?;
             return self.software.draw(engine, ctx);
         }
-        // It draws nothing, which no pipeline can say.
-        if switch_core::gpu::pipeline::culls_every_triangle(engine)
-            || switch_core::gpu::pipeline::writes_no_surface(engine)
+        // It draws nothing, which no pipeline can say; only its vertex program's stores land.
+        if (switch_core::gpu::pipeline::culls_every_triangle(engine)
+            || switch_core::gpu::pipeline::writes_no_surface(engine))
+            && !switch_core::gpu::raster::vertex_program_stores(engine, ctx).unwrap_or(false)
         {
             return Ok(());
         }

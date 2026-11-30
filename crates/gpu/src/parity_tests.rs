@@ -6326,3 +6326,36 @@ fn a_store_only_points_draw_lands_its_stores_and_leaves_the_target() {
     assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 7);
     assert!(h.target().iter().all(|&t| t == 0));
 }
+
+/// A draw that reaches no pixel lands what its vertex shader stores on the device's route
+/// too, without counting as a fallback.
+#[test]
+fn a_draw_reaching_no_pixel_lands_its_vertex_stores() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let no_fragment_program = |h: &mut Harness| h.engine.regs.set(0x800 + 5 * 0x10, 0);
+    let both_faces_culled = |h: &mut Harness| {
+        h.engine.regs.set(0x646, 1);
+        h.engine.regs.set(0x648, 0x408);
+    };
+    for set_up in [
+        &no_fragment_program as &dyn Fn(&mut Harness),
+        &both_faces_culled,
+    ] {
+        let mut h = Harness::new();
+        let dest = h.base + 0x1000;
+        h.set_vertex_shader(&testing::vertex_id_store_shader(dest));
+        h.engine.last_draw.first = 5;
+        set_up(&mut h);
+        let before = gpu.fallbacks;
+        h.draw_with(&mut gpu).expect("the draw");
+        h.flush_with(&mut gpu);
+        assert_eq!(
+            gpu.fallbacks, before,
+            "it fell back: {:?}",
+            gpu.last_fallback
+        );
+        assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 7);
+    }
+}

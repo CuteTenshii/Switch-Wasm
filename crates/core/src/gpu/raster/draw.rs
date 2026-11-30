@@ -167,13 +167,28 @@ fn decode_stage(engine: &Engine3D, ctx: &ExecCtx, stage: ShaderStage) -> Result<
     .map(Some)
 }
 
+/// Whether the draw's vertex program stores to global memory. Hardware runs it before
+/// anything is culled, so even a draw that changes no surface has an effect.
+pub fn vertex_program_stores(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
+    Ok(decode_stage(engine, ctx, ShaderStage::VertexB)?.is_some_and(|p| stores_globally(&p)))
+}
+
+/// Whether the draw reaches no pixel whatever its vertices: its fragment stage and depth
+/// leave every surface alone, or it culls both faces of its triangles.
+fn reaches_no_pixel(engine: &Engine3D) -> bool {
+    crate::gpu::pipeline::writes_no_surface(engine)
+        || crate::gpu::pipeline::culls_every_triangle(engine)
+}
+
 /// Whether [`draw`] would only run the vertex shader for what it stores, sampling no texture
-/// and writing no surface: a line draw, which nothing here rasterizes, or a points draw whose
-/// fragment stage writes no colour and stores nothing and that leaves depth alone. Such a
-/// draw changes no render target, so it can run here while a device holds them.
+/// and writing no surface: a draw that [reaches no pixel](reaches_no_pixel), a line draw,
+/// which nothing here rasterizes, or a points draw whose fragment stage writes no colour and
+/// stores nothing and that leaves depth alone. Such a draw changes no render target, so it
+/// can run here while a device holds them.
 pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
     let primitive = Primitive::from_raw(engine.last_draw.primitive)?;
-    if primitive.is_triangles() {
+    let no_pixel = reaches_no_pixel(engine);
+    if primitive.is_triangles() && !no_pixel {
         return Ok(false);
     }
     let Some(vertex) = decode_stage(engine, ctx, ShaderStage::VertexB)? else {
@@ -182,7 +197,7 @@ pub fn only_shades_vertices(engine: &Engine3D, ctx: &ExecCtx) -> Result<bool> {
     if !stores_globally(&vertex) || samples_textures(&vertex) {
         return Ok(false);
     }
-    if !primitive.is_rasterized() {
+    if no_pixel || !primitive.is_rasterized() {
         return Ok(true);
     }
     if engine.depth_state().reaches_surface() && engine.depth_target()?.is_some() {
@@ -203,15 +218,28 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
     let vs_binding = engine
         .program(ShaderStage::VertexB)
         .ok_or_else(|| Error::Gpu("raster: draw with no bound vertex program".into()))?;
+    let vs_decoded = decode_program_from_memory(&*ctx, vs_binding.addr, &|bank: u8| {
+        engine.bound_constbuf(ShaderStage::VertexB, bank as u32)
+    })?;
+    let attribs: Vec<VertexAttrib> = (0..MAX_VERTEX_ATTRIBS)
+        .map(|i| engine.vertex_attrib(i))
+        .collect();
+    let arrays: Vec<VertexArray> = (0..MAX_VERTEX_ATTRIBS)
+        .map(|i| engine.vertex_array(i))
+        .collect();
+    let index_base = if call.indexed {
+        engine.index_array_start()
+    } else {
+        0
+    };
     if crate::gpu::pipeline::writes_no_surface(engine) {
+        if stores_globally(&vs_decoded) {
+            shade_for_stores(engine, ctx, &vs_decoded, (&attribs, &arrays), index_base)?;
+        }
         return Ok(());
     }
     let fs_binding = engine.program(ShaderStage::Fragment);
     let fs_addr = fs_binding.map_or(0, |binding| binding.addr);
-
-    let vs_decoded = decode_program_from_memory(&*ctx, vs_binding.addr, &|bank: u8| {
-        engine.bound_constbuf(ShaderStage::VertexB, bank as u32)
-    })?;
     let fs_decoded = match fs_binding {
         Some(binding) => decode_program_from_memory(&*ctx, binding.addr, &|bank: u8| {
             engine.bound_constbuf(ShaderStage::Fragment, bank as u32)
@@ -229,17 +257,6 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
         (fs_addr, &fs_decoded),
     );
 
-    let attribs: Vec<VertexAttrib> = (0..MAX_VERTEX_ATTRIBS)
-        .map(|i| engine.vertex_attrib(i))
-        .collect();
-    let arrays: Vec<VertexArray> = (0..MAX_VERTEX_ATTRIBS)
-        .map(|i| engine.vertex_array(i))
-        .collect();
-    let index_base = if call.indexed {
-        engine.index_array_start()
-    } else {
-        0
-    };
     let primitive = Primitive::from_raw(call.primitive)?;
     // Report line topologies rather than silently drawing nothing.
     if !primitive.is_rasterized() {
@@ -436,7 +453,8 @@ fn runs_in_quads(program: &Compiled) -> bool {
     })
 }
 
-/// Run the vertex shader of a draw nothing here rasterizes, once per vertex, for what it stores.
+/// Run the vertex shader of a draw nothing here rasterizes, or that writes no surface, once
+/// per vertex, for what it stores.
 fn shade_for_stores(
     engine: &Engine3D,
     ctx: &mut ExecCtx,

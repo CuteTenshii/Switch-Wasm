@@ -774,6 +774,31 @@ fn a_store_only_points_draw_writing_colour_draws_pixels() {
     assert!(!only_shades_vertices(&mut h));
 }
 
+/// A draw that reaches no pixel still runs its vertex shader first, as hardware does, so
+/// what it stores lands: with no fragment program and depth untouched, or with both faces
+/// culled.
+#[test]
+fn a_draw_reaching_no_pixel_lands_what_its_vertex_shader_stores() {
+    let no_fragment_program = |h: &mut Harness| h.engine.regs.set(0x800 + 5 * 0x10, 0);
+    let both_faces_culled = |h: &mut Harness| {
+        h.engine.regs.set(0x646, 1);
+        h.engine.regs.set(0x648, 0x408);
+    };
+    for set_up in [
+        &no_fragment_program as &dyn Fn(&mut Harness),
+        &both_faces_culled,
+    ] {
+        let mut h = Harness::new();
+        let dest = h.base + 0x1000;
+        h.set_vertex_shader(&crate::gpu::testing::vertex_id_store_shader(dest));
+        draw_as(&mut h, 4, 5, 3);
+        set_up(&mut h);
+        assert!(only_shades_vertices(&mut h));
+        h.draw_with(&mut Software).unwrap();
+        assert_eq!(h.vmm.read_u32(&h.mem, dest).unwrap(), 7);
+    }
+}
+
 /// Lines are still not rasterized, but what their vertex shader stores lands.
 #[test]
 fn a_lines_draw_lands_its_stores_and_is_refused() {
