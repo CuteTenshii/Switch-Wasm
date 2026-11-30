@@ -93,6 +93,12 @@ impl Engine3D {
 
     pub(super) fn clear_buffers(&mut self, arg: u32, ctx: &mut ExecCtx) -> Result<()> {
         ctx.stats.clears += 1;
+        if !self.renders {
+            if crate::trace::enabled(crate::trace::Trace::Draw) {
+                crate::traceln!("[gpu] clear {arg:#x} skipped: rendering is off");
+            }
+            return Ok(());
+        }
         let clear_depth = field(arg, 0, 0) != 0;
         let clear_stencil = field(arg, 1, 1) != 0;
         let channels = [

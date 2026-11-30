@@ -1265,3 +1265,88 @@ fn constant_data_streamed_in_changes_the_state_serial_even_when_it_repeats() {
     assert_ne!(engine.state_serial(), serial, "the same word written again");
     assert_eq!(ctx.read_u32(base).unwrap(), 7);
 }
+
+/// Where the conditional-rendering tests keep the words a `RENDER_ENABLE_MODE` write compares,
+/// past their 16x8 target.
+const CONDITION_AT: u64 = 0x800;
+
+/// A 16x8 target, with the words a render condition reads at `CONDITION_AT`: `begun` at +0
+/// and `now` at +16.
+fn conditional_target(begun: [u32; 2], now: [u32; 2]) -> (Harness, Engine3D) {
+    let h = Harness::new(0x1000);
+    let mut engine = Engine3D::new();
+    setup_pitch_target(&mut engine, h.base, 16, 8);
+    engine.regs.set(CLEAR_COLOR, 1.0f32.to_bits());
+    engine.regs.set(CLEAR_COLOR + 3, 1.0f32.to_bits());
+    let at = h.base + CONDITION_AT;
+    engine.regs.set(RENDER_ENABLE_ADDRESS, (at >> 32) as u32);
+    engine.regs.set(RENDER_ENABLE_ADDRESS + 1, at as u32);
+    for (offset, word) in [(0, begun[0]), (4, begun[1]), (16, now[0]), (20, now[1])] {
+        h.mem
+            .write_u32(0x3000_0000 + CONDITION_AT + offset, word)
+            .unwrap();
+    }
+    (h, engine)
+}
+
+/// Whether a colour clear issued after a `RENDER_ENABLE_MODE` write of `mode` reached memory.
+fn clears_under(h: &mut Harness, engine: &mut Engine3D, mode: u32) -> bool {
+    h.mem.write_u32(0x3000_0000, 0).unwrap();
+    let mut ctx = h.ctx();
+    engine
+        .write(RENDER_ENABLE_MODE, mode, true, &mut ctx)
+        .unwrap();
+    engine
+        .write(CLEAR_BUFFERS, 0b11_1100, true, &mut ctx)
+        .unwrap();
+    h.mem.read_u32(0x3000_0000).unwrap() != 0
+}
+
+#[test]
+fn a_clear_runs_only_while_its_render_condition_holds() {
+    let (false_, true_, conditional, if_equal, if_not_equal) = (0, 1, 2, 3, 4);
+    let (mut same, mut engine) = conditional_target([5, 0], [5, 0]);
+    assert!(clears_under(&mut same, &mut engine, true_));
+    assert!(!clears_under(&mut same, &mut engine, false_));
+    assert!(clears_under(&mut same, &mut engine, if_equal));
+    assert!(!clears_under(&mut same, &mut engine, if_not_equal));
+    // Both of the first two words must be set.
+    assert!(!clears_under(&mut same, &mut engine, conditional));
+
+    let (mut changed, mut engine) = conditional_target([5, 7], [6, 7]);
+    assert!(!clears_under(&mut changed, &mut engine, if_equal));
+    assert!(clears_under(&mut changed, &mut engine, if_not_equal));
+    assert!(clears_under(&mut changed, &mut engine, conditional));
+    // Counted as asked for, even when skipped.
+    assert_eq!(changed.stats.clears, 3);
+}
+
+#[test]
+fn the_render_override_wins_over_the_mode() {
+    let (mut h, mut engine) = conditional_target([0, 0], [0, 0]);
+    engine.regs.set(RENDER_ENABLE_OVERRIDE, 1);
+    assert!(clears_under(&mut h, &mut engine, 0), "forced on");
+    engine.regs.set(RENDER_ENABLE_OVERRIDE, 2);
+    assert!(!clears_under(&mut h, &mut engine, 1), "forced off");
+    engine.regs.set(RENDER_ENABLE_OVERRIDE, 0);
+    assert!(clears_under(&mut h, &mut engine, 1), "left to the mode");
+}
+
+#[test]
+fn a_draw_is_skipped_while_rendering_is_off() {
+    let (mut h, mut engine) = conditional_target([0, 0], [0, 0]);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Recorded::default()));
+    engine.set_renderer(Box::new(Recorder(recorded.clone())));
+    let mut ctx = h.ctx();
+    let mut draw_under = |mode| {
+        engine
+            .write(RENDER_ENABLE_MODE, mode, true, &mut ctx)
+            .unwrap();
+        engine.write(VERTEX_BEGIN_GL, 4, true, &mut ctx).unwrap();
+        engine.write(DRAW_ARRAYS_COUNT, 3, true, &mut ctx).unwrap();
+    };
+    draw_under(0);
+    assert_eq!(recorded.borrow().draws, 0, "drawn while off");
+    draw_under(1);
+    assert_eq!(recorded.borrow().draws, 1, "not drawn once on again");
+}

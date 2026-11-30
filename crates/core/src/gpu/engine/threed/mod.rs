@@ -167,6 +167,14 @@ const POINT_SIZE: u32 = 0x546;
 /// Bit 0: the vertex program's `a[0x6c]` sets the size instead (Eden's `point_size_attribute`).
 const POINT_SIZE_ATTRIBUTE: u32 = 0x644;
 
+// --- Conditional rendering ---
+/// The GPU address of the words a `RENDER_ENABLE_MODE` write compares (Eden's `render_enable`).
+const RENDER_ENABLE_ADDRESS: u32 = 0x554;
+/// Writing it decides whether the draws and clears after it run.
+const RENDER_ENABLE_MODE: u32 = 0x556;
+/// 1 renders and 2 does not, whatever the mode; 0 defers to it.
+const RENDER_ENABLE_OVERRIDE: u32 = 0x651;
+
 // --- Lines ---
 /// `f32` widths in pixels, the smooth one taken while `LINE_ANTI_ALIAS_ENABLE` is set.
 const LINE_WIDTH_SMOOTH: u32 = 0x4EC;
@@ -467,6 +475,8 @@ pub struct Engine3D {
     texture_barriers: u64,
     /// See [`Engine3D::state_serial`].
     state_serial: u64,
+    /// Whether draws and clears run, as the last `RENDER_ENABLE_MODE` write decided.
+    renders: bool,
 }
 
 impl Default for Engine3D {

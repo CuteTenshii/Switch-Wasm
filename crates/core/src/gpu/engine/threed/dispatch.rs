@@ -9,10 +9,10 @@ use super::{
     INDIRECT_BASE_CONSTANTS, INDIRECT_INSTANCE_MASK, INLINE_FIRST, INLINE_LAST, LOAD_CONSTBUF_DATA,
     LOAD_CONSTBUF_DATA_LAST, LOAD_CONSTBUF_OFFSET, MME_FIRMWARE_ARGS, MME_INSTRUCTION_RAM_LOAD,
     MME_INSTRUCTION_RAM_POINTER, MME_START_ADDRESS_RAM_LOAD, MME_START_ADDRESS_RAM_POINTER,
-    PRIMITIVE_TOPOLOGY_CONTROL, REPORT_SEMAPHORE, REPORT_SEMAPHORE_OFFSET,
-    REPORT_SEMAPHORE_PAYLOAD, SET_PRIMITIVE_TOPOLOGY, SHADOW_RAM_CONTROL, SYNCPT_ACTION,
-    TEXTURE_BARRIERS, VERTEX_BEGIN_GL, VERTEX_BEGIN_INSTANCE_NEXT, VERTEX_END_GL, VERTEX_ID_BASE,
-    VIEWPORT_SCALE_OFFSET,
+    PRIMITIVE_TOPOLOGY_CONTROL, RENDER_ENABLE_ADDRESS, RENDER_ENABLE_MODE, RENDER_ENABLE_OVERRIDE,
+    REPORT_SEMAPHORE, REPORT_SEMAPHORE_OFFSET, REPORT_SEMAPHORE_PAYLOAD, SET_PRIMITIVE_TOPOLOGY,
+    SHADOW_RAM_CONTROL, SYNCPT_ACTION, TEXTURE_BARRIERS, VERTEX_BEGIN_GL,
+    VERTEX_BEGIN_INSTANCE_NEXT, VERTEX_END_GL, VERTEX_ID_BASE, VIEWPORT_SCALE_OFFSET,
 };
 use crate::gpu::engine::{field, Registers, REGISTER_COUNT};
 use crate::gpu::exec::ExecCtx;
@@ -47,6 +47,7 @@ impl Engine3D {
             activity: Default::default(),
             texture_barriers: 0,
             state_serial: 0,
+            renders: true,
         }
     }
 
@@ -87,6 +88,7 @@ impl Engine3D {
             MME_START_ADDRESS_RAM_LOAD => self.macros.push_start_address(arg),
             SYNCPT_ACTION => self.syncpt_action(arg, ctx)?,
             CLEAR_BUFFERS => self.clear_buffers(arg, ctx)?,
+            RENDER_ENABLE_MODE => self.renders = self.render_condition(arg, ctx)?,
             REPORT_SEMAPHORE => self.report_semaphore(arg, ctx)?,
             FIRMWARE_CALL..=FIRMWARE_CALL_LAST => self.firmware_call(arg, ctx)?,
             LOAD_CONSTBUF_OFFSET => self.constbuf_cursor = field(arg, 0, 15),
@@ -273,6 +275,10 @@ impl Engine3D {
     /// from them where they are, and the engine is left as the macro leaves it. Whether it
     /// drew; if not, nothing changed and the caller brings the words back for the macro.
     pub fn draw_held_indirect(&mut self, args: u64, ctx: &mut ExecCtx) -> Result<bool> {
+        // Run as a macro instead, whose draws are skipped one by one.
+        if !self.renders {
+            return Ok(false);
+        }
         let Some(slot) = self.macros.pending_slot() else {
             return Ok(false);
         };
@@ -403,7 +409,43 @@ impl Engine3D {
         self.traced_regs = Some(now);
     }
 
+    /// Whether the draws and clears after a `RENDER_ENABLE_MODE` write of `mode` run, as Eden's
+    /// `ProcessQueryCondition` decides: the comparing modes read the report words at
+    /// `RENDER_ENABLE_ADDRESS`, a counter's value as it began at 0 and as it is now at 16.
+    fn render_condition(&self, mode: u32, ctx: &ExecCtx) -> Result<bool> {
+        const FALSE: u32 = 0;
+        const TRUE: u32 = 1;
+        const CONDITIONAL: u32 = 2;
+        const IF_EQUAL: u32 = 3;
+        const IF_NOT_EQUAL: u32 = 4;
+        match self.regs.get(RENDER_ENABLE_OVERRIDE) {
+            1 => return Ok(true),
+            2 => return Ok(false),
+            _ => {}
+        }
+        let at = self.regs.iova(RENDER_ENABLE_ADDRESS);
+        let word = |offset: u64| ctx.read_u32(at + offset);
+        let renders = match mode {
+            FALSE => false,
+            TRUE => true,
+            CONDITIONAL => word(0)? != 0 && word(4)? != 0,
+            IF_EQUAL => (word(0)?, word(4)?) == (word(16)?, word(20)?),
+            IF_NOT_EQUAL => (word(0)?, word(4)?) != (word(16)?, word(20)?),
+            _ => true,
+        };
+        if crate::trace::enabled(crate::trace::Trace::Draw) {
+            crate::traceln!("[gpu] render enable mode={mode} at {at:#x} -> {renders}");
+        }
+        Ok(renders)
+    }
+
     fn rasterize_or_log(&mut self, ctx: &mut ExecCtx) {
+        if !self.renders {
+            if crate::trace::enabled(crate::trace::Trace::Draw) {
+                crate::traceln!("[gpu] draw {} skipped: rendering is off", ctx.stats.draws);
+            }
+            return;
+        }
         if ctx.trace && ctx.stats.draws == 1 {
             self.dump_vertex_input();
         }
