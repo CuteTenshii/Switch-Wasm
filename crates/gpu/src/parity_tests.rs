@@ -4952,6 +4952,33 @@ fn presented_frames_land_in_the_order_they_were_submitted() {
     assert_eq!(h.target(), want.target());
 }
 
+/// A surface sent back before any frame asked for one leaves no frame landed while it waits.
+#[test]
+fn a_readback_before_the_first_frame_lands_no_frame() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    gpu.deferred_readbacks = true;
+    gpu.defer_readbacks = true;
+    let mut h = Harness::new();
+    h.triangle([1.0, 0.0, 0.0, 1.0]);
+    h.clear_with(&mut gpu, [true; 4]).expect("the clear");
+    h.draw_with(&mut gpu).expect("the draw");
+    let held = gpu
+        .space
+        .held
+        .remove(&h.base)
+        .expect("the drawn surface is held");
+    // What a rebind does to a surface the guest wrote over.
+    gpu.ask_for(held);
+    assert!(
+        !gpu.space.pending.is_empty(),
+        "the surface was not sent back"
+    );
+    // Before any poll, so the readback is still on its way however fast the device is.
+    assert_eq!(gpu.landed(), 0, "a frame landed before one was asked for");
+}
+
 const RGBA8: u32 = 0xD5;
 
 /// Where the blits below write: past everything else in the harness's mapping.

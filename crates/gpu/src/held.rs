@@ -1123,11 +1123,12 @@ impl Gpu {
     }
 
     /// The newest ask whose readbacks have all landed.
-    fn landed(&self) -> u64 {
+    pub(super) fn landed(&self) -> u64 {
         self.space
             .pending
             .first()
-            .map_or(self.space.asked, |p| p.generation - 1)
+            // A surface sent back before the first ask carries generation 0: nothing has landed.
+            .map_or(self.space.asked, |p| p.generation.saturating_sub(1))
     }
 
     /// Start a presented frame's readbacks while earlier frames' are still on their way.
