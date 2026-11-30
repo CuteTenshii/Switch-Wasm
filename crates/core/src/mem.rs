@@ -70,7 +70,7 @@ pub struct StateRun {
     pub start: u64,
     /// End-exclusive, clamped to the requested limit.
     pub end: u64,
-    /// Real storage, as opposed to untouched soft-mapped pages.
+    /// Real storage or a module's own pages, as opposed to untouched soft-mapped pages.
     pub mapped: bool,
     pub perm: Permission,
     pub state: MemoryState,
@@ -1029,8 +1029,9 @@ impl Memory {
         const PAGE: u64 = PAGE_SIZE as u64;
         // A run ends when backing, protection, or reported state changes.
         let state = |a: u64| {
-            let mapped = self.page_mapped(a);
             let module = self.module_state(a);
+            // A module's untouched `.bss` is still its memory, only not backed yet.
+            let mapped = module.is_some() || self.page_mapped(a);
             let reported = module.unwrap_or(if mapped {
                 MemoryState::Code
             } else {
@@ -1133,6 +1134,27 @@ impl Memory {
             let page = self.page_mut(Self::page_index(at))?;
             page[off..off + n].copy_from_slice(&data[done..done + n]);
             done += n;
+        }
+        Ok(())
+    }
+
+    /// Zero `[addr, addr + size)` without backing it: pages already backed are cleared, and
+    /// unbacked ones in the soft region are left to read as zeros until first written.
+    pub fn map_zero_lazily(&self, addr: u64, size: u64) -> Result<()> {
+        self.dirty_code_range(addr, size);
+        let soft = self.meta().soft;
+        let mut at = addr;
+        let end = addr.saturating_add(size);
+        while at < end {
+            let idx = Self::page_index(at);
+            let off = Self::in_page_offset(at);
+            let n = ((PAGE_SIZE - off) as u64).min(end - at) as usize;
+            let backed = !self.block(idx).slot(idx).load(Relaxed).is_null();
+            let page_start = at - off as u64;
+            if backed || page_start < soft.0 || page_start >= soft.1 {
+                self.page_mut(idx)?[off..off + n].fill(0);
+            }
+            at += n as u64;
         }
         Ok(())
     }
@@ -2044,6 +2066,28 @@ mod tests {
         );
         // Clearing is not unmapping.
         assert_eq!(m.mapped_pages(), 2);
+    }
+
+    #[test]
+    fn map_zero_lazily_backs_nothing_new_in_the_soft_region() {
+        let m = Memory::new();
+        m.soft_map_zero(0x10_0000, 0x1_0000_0000);
+        m.write_u8(0x20_0000 + 0x10, 0xAB).unwrap();
+        m.map_zero_lazily(0x20_0000, 0x4000_0000).unwrap();
+        assert_eq!(m.mapped_pages(), 1, "only the page that was already backed");
+        assert_eq!(m.read_u8(0x20_0000 + 0x10).unwrap(), 0, "and it is cleared");
+        assert_eq!(m.read_u8(0x3000_0000).unwrap(), 0);
+        m.write_u8(0x3000_0000, 1).unwrap();
+        assert_eq!(m.mapped_pages(), 2, "a write backs a page as anywhere else");
+    }
+
+    #[test]
+    fn map_zero_lazily_backs_what_the_soft_region_does_not_cover() {
+        let m = Memory::new();
+        m.soft_map_zero(0x10_0000, 0x20_0000);
+        m.map_zero_lazily(0x1F_F000, 2 * PAGE).unwrap();
+        assert_eq!(m.mapped_pages(), 1);
+        assert_eq!(m.read_u8(0x20_0000).unwrap(), 0);
     }
 
     #[test]

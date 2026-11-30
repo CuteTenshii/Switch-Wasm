@@ -117,7 +117,7 @@ pub fn load_nso(mem: &Memory, data: &[u8], base: u32) -> Result<LoadedNso> {
     mem.map(u64::from(ro_addr), &ro_bytes)?;
     mem.map(u64::from(data_addr), &data_bytes)?;
     let bss_addr = data_addr.wrapping_add(raw_data.decompressed_size);
-    mem.map_zero(u64::from(bss_addr), u64::from(bss_size))?;
+    mem.map_zero_lazily(u64::from(bss_addr), u64::from(bss_size))?;
 
     mem.mark_readonly(u64::from(text_addr), u64::from(ro_addr));
     mem.mark_module(
