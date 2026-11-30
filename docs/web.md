@@ -177,7 +177,7 @@ Section headings are paths under `crates/wasm/src/`; a heading that starts with 
 
 ## `web/main/settings.ts`
 
-- The Settings tab sits leftmost in the panel; Console stays the tab the page opens on. Settings live in `localStorage` and are sent once per worker after `whenReady`, since the core passes them on to each device it installs.
+- The Settings tab sits leftmost in the panel and is the one it opens on; errors still open Console. Settings live in `localStorage` and are sent once per worker after `whenReady`, since the core passes them on to each device it installs.
 
 ## `web/main/users.ts`
 
