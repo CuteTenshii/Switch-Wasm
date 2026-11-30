@@ -81,6 +81,12 @@ impl Cpu {
         self.title_process().0.mapped_bytes()
     }
 
+    /// `svcGetInfo`'s `UsedMemorySize`: the loaded image and the heap, which `nn::init`
+    /// subtracts from the total to size its heap.
+    pub(crate) fn used_memory_size(&self) -> u64 {
+        self.process().image_size + self.process().heap_size
+    }
+
     pub fn title_memory(&self) -> TitleMemory {
         let (mem, layout) = self.title_process();
         let regions: Vec<_> = Region::ALL

@@ -122,6 +122,8 @@ pub(crate) struct Process {
     pub(crate) shared_buffer_mapped: bool,
     /// Bytes `svcSetHeapSize` last granted, which `svcQueryMemory` reports as heap.
     pub(crate) heap_size: u64,
+    /// Bytes the loaded modules span, `.bss` included, which count as used memory.
+    pub(crate) image_size: u64,
     /// Guest address of hid shared memory; 0 until mapped.
     pub(crate) hid_shmem_addr: u64,
     /// Handle used to recognise hid's shared memory in `svcMapSharedMemory`.
@@ -226,6 +228,7 @@ impl Process {
             manual_romfs: None,
             shared_buffer_mapped: false,
             heap_size: 0,
+            image_size: 0,
             hid_shmem_addr: 0,
             hid_shmem_handle: None,
             time_shmem_handle: None,

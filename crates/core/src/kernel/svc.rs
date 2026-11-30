@@ -866,14 +866,14 @@ impl Cpu {
             0 => self.process().process_core_mask, // CoreMask
             1 => 0x0FFF_FFFF_F000_0000,            // PriorityMask: 28..=59
             // Alias/heap regions from the layout, below 4 GiB (`u32` guest addresses).
-            2 => layout.alias_addr, // AliasRegionAddress
-            3 => layout.alias_size, // AliasRegionSize
-            4 => layout.heap_addr,  // HeapRegionAddress
-            5 => layout.heap_size,  // HeapRegionSize
-            6 => total_memory_size, // TotalMemorySize
-            7 => 0,                 // UsedMemorySize
-            8 => 0,                 // DebuggerAttached
-            9 => 0,                 // ResourceLimit
+            2 => layout.alias_addr,       // AliasRegionAddress
+            3 => layout.alias_size,       // AliasRegionSize
+            4 => layout.heap_addr,        // HeapRegionAddress
+            5 => layout.heap_size,        // HeapRegionSize
+            6 => total_memory_size,       // TotalMemorySize
+            7 => self.used_memory_size(), // UsedMemorySize
+            8 => 0,                       // DebuggerAttached
+            9 => 0,                       // ResourceLimit
             // RandomEntropy: non-zero SplitMix64 per subvalue; `sdk` aborts on zero.
             11 => {
                 let sub = self.svc_arg64(3, 0, 3).wrapping_add(1);
@@ -888,7 +888,7 @@ impl Cpu {
             17 => 0,                    // SystemResourceSizeUsed
             // Total/UsedNonSystemMemorySize, which `nn::init` sizes the heap from.
             21 => total_memory_size - system_resource_size,
-            22 => 0,
+            22 => self.used_memory_size(),
             12 => layout.aslr_addr,
             13 => layout.aslr_size,
             14 => layout.stack_addr,

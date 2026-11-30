@@ -62,6 +62,7 @@ impl Cpu {
             .wrapping_add(loaded.data.file_size)
             .wrapping_add(loaded.bss_size);
         self.record_module_name(loaded.base, end, "homebrew");
+        self.process_mut().image_size = u64::from(end - loaded.base);
         if loaded.env_addr != 0 {
             crate::nro::write_argv0(&self.mem, &argv0);
         }
@@ -199,6 +200,7 @@ impl Cpu {
         if loaded.is_empty() {
             return Err(Error::Cpu("no modules to boot".into()));
         }
+        self.process_mut().image_size = u64::from(base - crate::nso::NSO_BASE);
         Ok(loaded)
     }
 
@@ -269,6 +271,7 @@ mod tests {
         let backed = cpu.mem.mapped_bytes();
         // Hatsune Miku: Project DIVA Mega Mix's `main`.
         let main = build_nso(&[0; 0x100], &[0; 0x100], &[0; 0x100], 0xBDD2_2928);
+        let span = crate::nso::image_span(&main).unwrap();
 
         let loaded = cpu.boot_retail_program(&[("main", &main)]).unwrap();
 
@@ -278,6 +281,11 @@ mod tests {
         let run = cpu.mem.state_run(bss, cpu.memory_layout().space_end);
         assert_eq!(run.state, MemoryState::CodeData);
         assert!(run.mapped, "an untouched `.bss` page is the module's");
+        let used = cpu.used_memory_size();
+        assert!(
+            (span..span + 0x1000).contains(&used),
+            "{used:#x} for {span:#x}"
+        );
     }
 
     #[test]
