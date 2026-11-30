@@ -6227,3 +6227,21 @@ fn a_later_output_draws_beside_a_masked_output_0_on_both_renderers() {
         h.engine.regs.set(0x680, 0);
     });
 }
+
+/// A fragment program whose header maps no output writes no colour on either renderer.
+#[test]
+fn a_fragment_program_mapping_no_output_writes_no_colour_on_either_renderer() {
+    agrees_shading(
+        || {
+            Harness::with_fragment_shader(testing::with_output_map(
+                0,
+                testing::two_colour_fragment_body(),
+            ))
+        },
+        |_| {},
+        |h| {
+            h.depth_target(0x0207);
+            h.triangle([0.0; 4]);
+        },
+    );
+}

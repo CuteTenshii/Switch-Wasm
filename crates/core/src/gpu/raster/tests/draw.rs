@@ -729,6 +729,26 @@ fn a_points_draw_lands_what_its_vertex_shader_stores() {
     assert!(!super::super::only_shades_vertices(&h.engine, &ctx).unwrap());
 }
 
+/// Fill the target with [`UNTOUCHED`].
+fn fill_target(h: &mut Harness) {
+    let base = h.base;
+    let mut ctx = h.ctx();
+    for i in 0..u64::from(TARGET_WIDTH * TARGET_HEIGHT) {
+        ctx.write_u32(base + i * 4, UNTOUCHED).unwrap();
+    }
+}
+
+/// A fragment program whose header maps no output writes no colour, whatever its registers
+/// hold: hardware writes only the components the map names.
+#[test]
+fn a_fragment_program_mapping_no_output_writes_no_colour() {
+    let mut h = Harness::with_fragment_shader(with_output_map(0, two_colour_fragment_body()));
+    fill_target(&mut h);
+    h.triangle([0.0; 4]);
+    h.draw_with(&mut Software).unwrap();
+    assert!(h.target().iter().all(|&t| t == UNTOUCHED));
+}
+
 /// The first texel of the target `RenderTargetControl` maps output 0 to, and of slot 1's.
 fn first_texels(h: &mut Harness) -> (u32, u32) {
     (h.target()[0], h.second_target_texels()[0])

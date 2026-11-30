@@ -126,6 +126,13 @@ fn stores_globally(program: &Program) -> bool {
         .any(|insn| matches!(insn.op, Op::Stg { .. } | Op::Atom { .. }))
 }
 
+/// Whether a fragment program writes colour: a header whose output map is empty writes none.
+fn writes_color(program: &Program) -> bool {
+    program
+        .header
+        .is_none_or(|header| header.writes_any_color())
+}
+
 /// Whether [`draw`] would only run the vertex shader for what it stores, sampling
 /// no texture: a point or line draw, which nothing here rasterizes. Such a draw
 /// reads no render target, so it can run here while a device holds them.
@@ -219,7 +226,7 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
     let depth = engine.depth_target()?;
     // A draw with no fragment program writes depth only, as does one whose mask is empty.
     let outputs = engine.color_outputs();
-    let targets = if fs_binding.is_some() {
+    let targets = if fs_binding.is_some() && writes_color(&fs_decoded) {
         color_targets(engine, outputs)?
     } else {
         Vec::new()

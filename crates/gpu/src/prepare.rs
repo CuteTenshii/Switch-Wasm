@@ -54,6 +54,8 @@ impl Gpu {
             self.translate(engine, ctx, ShaderStage::Fragment)
         );
         let ((vs, vs_serial), (fs, fs_serial)) = (vs?, fs?);
+        // A header whose output map is empty writes no colour.
+        let color = color.filter(|_| fs.header.is_none_or(|h| h.writes_any_color()));
         let extra_colors = extra_attachments(engine, &state, &fs)?;
         let extras = extra_colors.iter().any(Option::is_some);
         // The first attached colour sets the pass's size, which every other one must have.
