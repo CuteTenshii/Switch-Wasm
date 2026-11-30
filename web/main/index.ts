@@ -22,6 +22,7 @@ import './elements/info-tip';
 import './network';
 import './readonly';
 import './relay-settings';
+import './settings';
 import './files';
 import './hid';
 import './input';

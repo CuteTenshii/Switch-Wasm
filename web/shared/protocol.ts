@@ -100,6 +100,9 @@ export interface GpuReport {
 
 export type DeviceTimingMode = 'off' | 'passes' | 'draws';
 
+// What frames pass through on their way onto the canvas.
+export type PostFilterMode = 'off' | 'fxaa';
+
 // Time the device took over passes since device time was turned on, slowest rows first.
 export interface DeviceTime {
   mode: 'passes' | 'draws' | 'unsupported';
@@ -419,6 +422,8 @@ export interface Commands {
   forceSoftware(on: boolean): void;
   // Measure the device's time per pass or per draw, for `GpuReport.deviceTime`.
   setDeviceTiming(mode: DeviceTimingMode): void;
+  // Anti-alias frames the device draws onto the canvas, or show them as they are.
+  setPostFilter(mode: PostFilterMode): void;
   // Give the guest a network through the relay at `url`, or take it away.
   connectNetwork(url: string): void;
   disconnectNetwork(): void;

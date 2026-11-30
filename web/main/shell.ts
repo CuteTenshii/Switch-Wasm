@@ -3,7 +3,7 @@
 import {
   Bug, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Cpu, Download, Ellipsis, Eraser, FileText, FileUp,
   Folder, FolderOpen, FolderSearch, FolderUp, HardDrive, History, KeyRound, Keyboard, Maximize, MessagesSquare,
-  Network, PackagePlus, PanelRight, Square, SquareTerminal, StepForward, Trash2, UserPlus, X, type IconNode,
+  Network, PackagePlus, PanelRight, Settings, Square, SquareTerminal, StepForward, Trash2, UserPlus, X, type IconNode,
 } from 'lucide';
 import { $ } from './dom';
 import { icon } from './icons';
@@ -160,7 +160,7 @@ const staticIcons: [string, IconNode][] = [
   ['.keymap-button[data-glyph="up"]', ChevronUp], ['.keymap-button[data-glyph="down"]', ChevronDown],
   ['.keymap-button[data-glyph="left"]', ChevronLeft], ['.keymap-button[data-glyph="right"]', ChevronRight],
   ['#crash-save', Download], ['#crash-console', SquareTerminal], ['#crash-stop', Square],
-  ['.tab[data-tab="console"]', SquareTerminal], ['.tab[data-tab="debug"]', Bug],
+  ['.tab[data-tab="settings"]', Settings], ['.tab[data-tab="console"]', SquareTerminal], ['.tab[data-tab="debug"]', Bug],
   ['.tab[data-tab="files"]', Folder], ['.tab[data-tab="nand"]', HardDrive], ['.tab[data-tab="network"]', Network],
   ['#btn-save-console', Download], ['#btn-save-previous', History], ['#btn-clear-console', Eraser],
   ['#btn-dumptrace', FileText], ['#btn-dumpregs', Cpu],

@@ -3,7 +3,7 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use switch_core::cpu::OperationMode;
-use switch_core::gpu::renderer::DeviceTiming;
+use switch_core::gpu::renderer::{DeviceTiming, PostFilter};
 
 use crate::log::{push, PageLevel};
 use crate::session;
@@ -42,6 +42,17 @@ pub fn switch_set_device_timing(mode: &str) {
         _ => DeviceTiming::Off,
     };
     session().cpu.nv.gpu.set_device_timing(timing);
+}
+
+/// Filter frames on their way to the canvas: FXAA (`"fxaa"`) or nothing (anything else).
+/// Without a WebGPU canvas the page paints frames itself, unfiltered.
+#[wasm_bindgen]
+pub fn switch_set_post_filter(name: &str) {
+    let filter = match name {
+        "fxaa" => PostFilter::Fxaa,
+        _ => PostFilter::Off,
+    };
+    session().cpu.nv.gpu.set_post_filter(filter);
 }
 
 /// Set the battery level `psm` reports.

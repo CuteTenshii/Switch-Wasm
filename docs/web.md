@@ -175,6 +175,10 @@ Section headings are paths under `crates/wasm/src/`; a heading that starts with 
 - `shell.ts` binds `.panel .tab` only; the dialog's tabs are `.files-tab` so the panel's handler does not take them.
 - Opening a file (`fileview.ts`): valid UTF-8 without NUL bytes is edited in a textarea (read-only past 4 MiB), PNG/JPEG/GIF/WebP/BMP is shown by magic number, anything else as a hex dump of its first 4 KiB. Leaving or closing with unsaved edits asks first, Escape included.
 
+## `web/main/settings.ts`
+
+- The Settings tab sits leftmost in the panel; Console stays the tab the page opens on. Settings live in `localStorage` and are sent once per worker after `whenReady`, since the core passes them on to each device it installs.
+
 ## `web/main/users.ts`
 
 - A title asks which user is playing once, at startup. Idle sessions get profile changes immediately; a running title keeps its user ([`endTitle`](#webmainsessionts) passes edits to the next one).
