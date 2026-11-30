@@ -14,6 +14,78 @@ const SYNTHESIZED: &[Synthesized] = &[Synthesized {
     files: ng_word2,
 }];
 
+/// A system data archive with no stand-in, and text in `.rodata` showing a title reads it.
+struct Needed {
+    data_id: u64,
+    name: &'static str,
+    marker: &'static [u8],
+}
+
+const NEEDED: &[Needed] = &[Needed {
+    data_id: 0x0100_0000_0000_0802,
+    name: "MiiModel",
+    // The SDK's Mii renderer mounts the archive under this name; titles with their own
+    // Mii models (Tomodachi Life) don't link it.
+    marker: b"MiiResource:/ShapeMid.dat",
+}];
+
+/// A system data archive a title reads that neither firmware nor a stand-in provides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingArchive {
+    pub data_id: u64,
+    pub name: &'static str,
+}
+
+impl crate::cpu::Cpu {
+    /// The system data archives `modules` read, by their `.rodata`, that are not registered
+    /// and have no stand-in. Read before the title runs, so a launcher can warn first.
+    pub fn missing_system_archives(
+        &self,
+        modules: &[crate::nso::LoadedNso],
+    ) -> Vec<MissingArchive> {
+        let mut wanted: Vec<&Needed> = NEEDED
+            .iter()
+            .filter(|n| !self.has_data_archive(n.data_id) && synthesize(n.data_id).is_none())
+            .collect();
+        let mut missing = Vec::new();
+        for module in modules {
+            if wanted.is_empty() {
+                break;
+            }
+            let mut rodata = vec![0u8; module.ro.file_size as usize];
+            if self
+                .mem
+                .read_into(u64::from(module.ro.mem_addr), &mut rodata)
+                .is_err()
+            {
+                continue;
+            }
+            wanted.retain(|n| {
+                if !contains(&rodata, n.marker) {
+                    return true;
+                }
+                missing.push(MissingArchive {
+                    data_id: n.data_id,
+                    name: n.name,
+                });
+                false
+            });
+        }
+        missing
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    haystack
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == first)
+        .any(|(i, _)| haystack[i + 1..].starts_with(rest))
+}
+
 /// The name and RomFS image of the stand-in for `data_id`, if there is one.
 pub(crate) fn synthesize(data_id: u64) -> Option<(&'static str, Vec<u8>)> {
     let archive = SYNTHESIZED.iter().find(|a| a.data_id == data_id)?;
@@ -161,6 +233,77 @@ mod tests {
             assert_eq!(automaton, empty_aho_corasick(), "{path}");
         }
         assert_eq!(romfs.read_path("/version.dat").unwrap(), [0, 0, 0, 0x41]);
+    }
+
+    const MII_MODEL: u64 = 0x0100_0000_0000_0802;
+
+    /// A module at `base` whose `.rodata` is `rodata`, mapped into `cpu` as the loader would.
+    fn module(cpu: &crate::cpu::Cpu, base: u32, rodata: &[u8]) -> crate::nso::LoadedNso {
+        cpu.mem.map(u64::from(base), rodata).unwrap();
+        let segment = |mem_addr, file_size| crate::nro::Segment {
+            file_offset: 0,
+            file_size,
+            mem_addr,
+        };
+        crate::nso::LoadedNso {
+            base,
+            entry: base,
+            text: segment(base, 0),
+            ro: segment(base, rodata.len() as u32),
+            data: segment(base + rodata.len() as u32, 0),
+            bss_size: 0,
+            build_id: [0; 0x20],
+        }
+    }
+
+    /// `.rodata` as Mario Kart 8 Deluxe's `main` holds the Mii renderer's resource paths.
+    fn mii_renderer_rodata() -> Vec<u8> {
+        let mut rodata = b"\0padding\0".to_vec();
+        rodata.extend_from_slice(b"MiiResource:/NXTextureMidSRGB.dat\0MiiResource:/ShapeMid.dat\0");
+        rodata
+    }
+
+    #[test]
+    fn a_title_drawing_miis_misses_mii_model_without_firmware() {
+        let cpu = crate::cpu::Cpu::new();
+        let modules = [
+            module(&cpu, crate::nso::NSO_BASE, b"rtld\0"),
+            module(&cpu, crate::nso::NSO_BASE + 0x10000, &mii_renderer_rodata()),
+        ];
+        let missing = cpu.missing_system_archives(&modules);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].data_id, MII_MODEL);
+        assert_eq!(missing[0].name, "MiiModel");
+    }
+
+    #[test]
+    fn a_registered_mii_model_is_not_missing() {
+        let mut cpu = crate::cpu::Cpu::new();
+        cpu.add_data_archive(
+            MII_MODEL,
+            Box::new(switch_formats::source::MemSource(Vec::new())),
+        );
+        let modules = [module(&cpu, crate::nso::NSO_BASE, &mii_renderer_rodata())];
+        assert!(cpu.missing_system_archives(&modules).is_empty());
+    }
+
+    #[test]
+    fn a_title_without_the_mii_renderer_misses_nothing() {
+        let cpu = crate::cpu::Cpu::new();
+        // Tomodachi Life names its own Mii models, never the system archive's files.
+        let modules = [module(
+            &cpu,
+            crate::nso::NSO_BASE,
+            b"MiiModel\0P_MiiModel_%02d\0",
+        )];
+        assert!(cpu.missing_system_archives(&modules).is_empty());
+    }
+
+    #[test]
+    fn contains_finds_a_needle_at_the_end_and_not_past_it() {
+        assert!(contains(b"abcdef", b"def"));
+        assert!(!contains(b"abcde", b"def"));
+        assert!(contains(b"abc", b""));
     }
 
     #[test]

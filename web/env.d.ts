@@ -127,6 +127,7 @@ declare module '@core/switch_wasm.js' {
   export function switch_next_load(): string;
   export function switch_launch(index?: number | null): number;
   export function switch_nand_launch(content: Blob): number;
+  export function switch_needs_firmware(): boolean;
   // `{ id, kind }` as JSON, or empty when the file is no NCA.
   export function switch_nand_identify(content: Blob): string;
   // `log.rs`, `run.rs`, `stats.rs`

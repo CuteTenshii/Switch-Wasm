@@ -264,6 +264,17 @@
     </form>
   </dialog>
 
+  <dialog class="keyboard" id="needs-firmware" aria-labelledby="needs-firmware-title" aria-describedby="needs-firmware-text">
+    <form method="dialog">
+      <h2 id="needs-firmware-title">Play without firmware?</h2>
+      <p id="needs-firmware-text"></p>
+      <div class="keyboard-actions">
+        <button type="submit" class="btn" value="install">Install firmware</button>
+        <button type="submit" class="btn primary" value="play" autofocus>Play anyway</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="files" id="files" aria-labelledby="files-title">
     <header class="files-head">
       <h2 id="files-title">Storage</h2>

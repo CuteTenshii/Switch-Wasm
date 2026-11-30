@@ -1,6 +1,6 @@
 //! Loading and booting programs.
 
-use switch_core::cpu::Cpu;
+use switch_core::cpu::{Cpu, MissingArchive};
 use switch_core::nro::LoadedNro;
 use switch_core::trace::Level;
 use switch_formats::nca::Nca;
@@ -18,7 +18,20 @@ pub fn switch_end_title() {
     crate::audio::drop_queued();
     crate::input::reset();
     s.control = None;
+    s.needs_firmware = false;
     s.last_error.clear();
+}
+
+/// Whether the booted title reads system data archives that only firmware provides.
+#[wasm_bindgen]
+pub fn switch_needs_firmware() -> bool {
+    session().needs_firmware
+}
+
+/// A booted program: where it starts, and the system data archives it reads that are missing.
+pub(crate) struct Booted {
+    pub(crate) entry: u64,
+    pub(crate) missing: Vec<MissingArchive>,
 }
 
 /// Finish loading the NRO `data`, which `booted` the CPU.
@@ -84,8 +97,7 @@ pub fn switch_load_sd(path: &str) -> Result<f64, String> {
     load_image(s, &data, Some(path)).map(|entry| entry as f64)
 }
 
-/// Decrypt the ExeFS of `nca`, the Program NCA `nca_src` holds, load it and boot. Returns
-/// the entry address. `nca_src` stays alive as the title's RomFS source. `added` holds the
+/// Decrypt the ExeFS of `nca`, the Program NCA `nca_src` holds, load it and boot. `nca_src` stays alive as the title's RomFS source. `added` holds the
 /// update, used only if it patches this title, and the DLC.
 pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
     keys: &switch_formats::keys::KeySet,
@@ -93,7 +105,7 @@ pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
     nca: Nca,
     nca_src: S,
     added: Added<'_>,
-) -> Result<u64, String> {
+) -> Result<Booted, String> {
     let update = added.update.filter(|u| u.nca.program_id == nca.program_id);
     // An update's ExeFS is a complete replacement set of modules.
     let program = update.map_or(&nca, |u| &u.nca);
@@ -170,12 +182,22 @@ pub(crate) fn load_and_boot_nca<S: ByteSource + 'static>(
     let entry = u64::from(loaded[0].entry);
     // After the modules, so its lines follow the boot's.
     mount_add_on_content(cpu, keys, added.dlc);
+    let missing = cpu.missing_system_archives(&loaded);
+    for archive in &missing {
+        cpu.log(
+            Level::Warn,
+            &format!(
+                "[launch] this title reads the {} system archive ({:016x}), which only firmware provides",
+                archive.name, archive.data_id
+            ),
+        );
+    }
     cpu.log(
         Level::Info,
         &format!("Launched {title:016x}, entry {entry:#010x}"),
     );
     crate::log::collect(cpu);
-    Ok(entry)
+    Ok(Booted { entry, missing })
 }
 
 /// Mount the added DLC whose ids belong to this title; report and skip the rest.
@@ -230,8 +252,9 @@ pub fn switch_launch(index: Option<u32>) -> Result<f64, String> {
     };
     if index.is_none() && s.nsp_files.is_empty() {
         let nca = Nca::parse_source(&container, Some(&s.keys)).map_err(|e| e.to_string())?;
-        return load_and_boot_nca(&s.keys, &mut s.cpu, nca, container, added)
-            .map(|entry| entry as f64);
+        let booted = load_and_boot_nca(&s.keys, &mut s.cpu, nca, container, added)?;
+        s.needs_firmware = !booted.missing.is_empty();
+        return Ok(booted.entry as f64);
     }
     let index = match index {
         Some(index) => index as usize,
@@ -255,9 +278,10 @@ pub fn switch_launch(index: Option<u32>) -> Result<f64, String> {
     // Try the bundled ticket before external title.keys.
     let _ =
         switch_formats::ticket::load_bundled_title_key(&mut s.keys, &nca, &s.nsp_files, &container);
-    let entry = load_and_boot_nca(&s.keys, &mut s.cpu, nca, nca_src, added)?;
+    let booted = load_and_boot_nca(&s.keys, &mut s.cpu, nca, nca_src, added)?;
+    s.needs_firmware = !booted.missing.is_empty();
     mount_manual(s, &container);
-    Ok(entry as f64)
+    Ok(booted.entry as f64)
 }
 
 /// Give the process the open container's save sizes and add-on base id, which live on

@@ -1,6 +1,7 @@
 // Starting and stopping titles. Every boot, whether a file, an SD homebrew, a container or a NAND
 // title, ends what runs, loads, and shows the result the same way.
 
+import { askToPlayWithoutFirmware, revealFirmwareInstall } from './firmware-warning';
 import { endLoad, awaitFirstFrame, beginLoad, failLoad, loadIdentity, loadPhase } from './loading';
 import { log } from './log';
 import { call } from './rpc';
@@ -65,6 +66,7 @@ export async function startTitle(start: TitleStart): Promise<boolean> {
     else failBoot('Load failed: ' + why);
     return false;
   }
+  if (!(await playWithoutFirmware(label))) return false;
   const title: KnownTitle = await start.loaded?.() ?? {
     id: start.identity?.id || '',
     name: label,
@@ -82,6 +84,17 @@ export async function startTitle(start: TitleStart): Promise<boolean> {
   await updateReadouts();
   await run();
   return true;
+}
+
+// Asked once the title has loaded, before it runs: false, with the title ended, when the user
+// would rather not play it without the firmware files it reads.
+async function playWithoutFirmware(title: string): Promise<boolean> {
+  if (!(await call('needsFirmware'))) return true;
+  const choice = await askToPlayWithoutFirmware(title);
+  if (choice === 'play') return true;
+  await stopTitle();
+  if (choice === 'install') revealFirmwareInstall();
+  return false;
 }
 
 /** End the running title and go back to the idle console. */

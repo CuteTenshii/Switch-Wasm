@@ -42,6 +42,7 @@ pub use crate::kernel::ipc::{GapKind, ServiceGap};
 pub use crate::kernel::thread_report::ThreadReport;
 pub use crate::services::fs::{FsActivity, SaveDataQuota};
 pub use crate::services::storage::{Mount, SaveKey, StorageUsage};
+pub use crate::services::system_archive::MissingArchive;
 pub use a32::ExecMode;
 pub use jit::{JitStats, HOT};
 

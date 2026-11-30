@@ -87,6 +87,8 @@ struct Session {
     container_nacp: Option<switch_core::control::Nacp>,
     /// Users staged by `switch_user_stage`, installed whole by `switch_users_commit`.
     staged_users: Vec<switch_core::cpu::UserAccount>,
+    /// Whether the booted title reads system data archives that only firmware provides.
+    needs_firmware: bool,
     cpu: Cpu,
     last_error: String,
     activity: activity::Reporter,
@@ -204,6 +206,7 @@ pub fn switch_init() {
             peeked_icon: Vec::new(),
             container_nacp: None,
             staged_users: Vec::new(),
+            needs_firmware: false,
             cpu,
             last_error: String::new(),
             activity: activity::Reporter::default(),

@@ -13,7 +13,7 @@ import {
   switch_get_steps, switch_gpu_report_json, switch_guest_fatal, switch_guest_ram, switch_halted,
   switch_jit_stats_json, switch_keyboard_answer, switch_last_error, switch_load_control,
   switch_launch, switch_load_keys, switch_load_program,
-  switch_load_sd, switch_memory_json, switch_motion_attach, switch_motion_detach, switch_nand_content, switch_nand_identify, switch_nand_launch,
+  switch_load_sd, switch_memory_json, switch_needs_firmware, switch_motion_attach, switch_motion_detach, switch_nand_content, switch_nand_identify, switch_nand_launch,
   switch_net_connect,
   switch_net_connections_json, switch_net_disconnect, switch_net_set_settings, switch_net_status_json,
   switch_next_load,
@@ -95,6 +95,7 @@ export const CMD = {
     return switch_nand_launch(content);
   },
   launch: switch_launch,
+  needsFirmware: switch_needs_firmware,
   loadKeys: switch_load_keys,
   inspectNca(index) {
     return JSON.parse(switch_inspect_nca(index)) as NcaInfo;

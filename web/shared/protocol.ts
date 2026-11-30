@@ -452,6 +452,8 @@ export interface Commands {
   nandLaunch(name: string): number;
   // NSP file `index`, else the container's Program NCA, else the container as an NCA.
   launch(index?: number): number;
+  // Whether the booted title reads firmware files that aren't installed, found before it runs.
+  needsFirmware(): boolean;
   loadKeys(prod: Bytes | null, title: Bytes | null): void;
   // The header of NSP file `index`, or of the container when it is a standalone NCA.
   inspectNca(index?: number): NcaInfo;
