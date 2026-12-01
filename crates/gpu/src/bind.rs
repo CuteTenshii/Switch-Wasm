@@ -1,7 +1,7 @@
 //! Bind groups and the textures and samplers they bind.
 
 use crate::builtin::{DEPTH_TO_COLOUR_WGSL, PACKED_DEPTH_WGSL};
-use crate::convert::{can_filter, sampled_texture_format, widen, Widen};
+use crate::convert::{can_filter, float_depth, sampled_texture_format, widen, Widen};
 use crate::held::{overwritten, spans_overlap};
 use crate::readback::{HeldGlobal, Scratch};
 use crate::{
@@ -688,8 +688,9 @@ impl Gpu {
                         layers.push((layer, HeldLayer::Shadow(held.texture.clone())));
                         continue;
                     }
-                    // A padded depth surface sampled at its drawn size goes through the shadow map pass.
-                    if (depth32 || depth16)
+                    // A padded depth surface sampled at its drawn size goes through the shadow
+                    // map pass, as does one held with its stencil, which no copy separates.
+                    if (float_depth(held.texture.format()) || depth16)
                         && upload.width <= width
                         && upload.height <= height
                         && same_rows(&held.target, &upload.key)
@@ -742,7 +743,9 @@ impl Gpu {
                         "packed {depth:?}, which is not the float it would be read as"
                     ))
                 } else if format != wanted
-                    || held.texture.format() != held_as
+                    || !(held.texture.format() == held_as
+                        || held_as == wgpu::TextureFormat::Depth32Float
+                            && float_depth(held.texture.format()))
                     || ((packed || unorm16) && held.texture.sample_count() != 1)
                 {
                     Some(format!(
@@ -1452,7 +1455,15 @@ impl Gpu {
                     ..Default::default()
                 })
             };
-            let words = layer_view(words);
+            // A surface held with its stencil gives the stencil byte instead of guest memory.
+            let words = match held.filter(|s| s.format().has_stencil_aspect()) {
+                Some(surface) => surface.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    aspect: wgpu::TextureAspect::StencilOnly,
+                    ..Default::default()
+                }),
+                None => layer_view(words),
+            };
             let depth = held.map(|surface| {
                 surface.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2),

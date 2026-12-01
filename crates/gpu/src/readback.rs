@@ -31,6 +31,9 @@ pub(crate) enum Readback {
         widened: bool,
         /// CPU pages the guest wrote over, which keep what the guest wrote.
         kept: Vec<u32>,
+        /// Where the stencil rows start in the staging buffer and their padded width, for a
+        /// depth surface held with its stencil.
+        stencil: Option<(u64, u32)>,
     },
     /// A buffer shaders wrote through, put back as the words that changed since `original`.
     /// `source` is what was written, kept until it lands for draws that read it meanwhile.

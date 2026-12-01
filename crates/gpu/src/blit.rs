@@ -2,7 +2,7 @@
 //! rendered frame through guest memory and back.
 
 use crate::builtin::{BLIT_WGSL, PACKED_DEPTH_WGSL};
-use crate::convert::device_attachment_format;
+use crate::convert::{device_attachment_format, float_depth};
 use crate::held::{spans_overlap as overlap, surface_span as span};
 use crate::Gpu;
 use crate::{Held, Scratch};
@@ -218,7 +218,11 @@ impl Gpu {
                 return self.blit_words_into_depth(blit, &source, &target, ctx);
             }
             let bgra = u32::from(target.format == Format::Bgra8Unorm);
-            ((PACKED_DEPTH_WGSL, "fs_blit"), [bgra, 0])
+            let entry = match self.holds_stencil_at(&source) {
+                true => "fs_blit_held",
+                false => "fs_blit",
+            };
+            ((PACKED_DEPTH_WGSL, entry), [bgra, 0])
         } else {
             let round = rounding(target.format)?;
             // The device's sRGB decode is not the engine's.
@@ -270,7 +274,8 @@ impl Gpu {
         }
         // Made once nothing can turn the blit away, which would drop it undestroyed. Source
         // and target do not overlap, so holding the target left the source's words as they were.
-        let stencil = if packed {
+        let held_stencil = packed && self.holds_stencil_at(&source);
+        let stencil = if packed && !held_stencil {
             Some(self.picked_stencil_texture(blit, ctx)?)
         } else {
             None
@@ -284,9 +289,15 @@ impl Gpu {
             },
             ..Default::default()
         });
-        let stencil_view = stencil
-            .as_ref()
-            .map(|words| words.create_view(&wgpu::TextureViewDescriptor::default()));
+        let stencil_view = match held_stencil {
+            true => Some(source_texture.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::StencilOnly,
+                ..Default::default()
+            })),
+            false => stencil
+                .as_ref()
+                .map(|words| words.create_view(&wgpu::TextureViewDescriptor::default())),
+        };
         let held = self.space.held.get_mut(&target.addr)?;
         held.dirty = true;
         held.writes += 1;
@@ -372,6 +383,14 @@ impl Gpu {
         self.switch_crop(&whole, true).ok().map(|_| ())
     }
 
+    /// Whether the depth surface at `surface`'s address is held with its stencil.
+    fn holds_stencil_at(&self, surface: &Target) -> bool {
+        self.space
+            .held
+            .get(&surface.addr)
+            .is_some_and(|held| held.texture.format().has_stencil_aspect())
+    }
+
     /// Whether `surface`'s words are an `S8D24` depth surface held on the device.
     fn holds_words_at(&self, surface: &Target) -> bool {
         self.space
@@ -381,7 +400,7 @@ impl Gpu {
     }
 
     /// The engine's move of `S8D24` words between two depth surfaces held on the device: the
-    /// depth is drawn there, and the stencil bytes, which the device never holds, are moved in
+    /// depth is drawn there, and the stencil bytes too where both hold their stencil, else in
     /// guest memory. A title copies its depth whole and at half size every frame.
     fn blit_words_into_depth(
         &mut self,
@@ -390,28 +409,34 @@ impl Gpu {
         target: &Target,
         ctx: &mut ExecCtx,
     ) -> Option<()> {
+        let on_device = self.holds_stencil_at(source) && self.holds_stencil_at(target);
         // A readback landing later would write over the stencil bytes moved now.
-        if self.in_flight_overlaps(&span(source)) || self.in_flight_overlaps(&span(target)) {
+        if !on_device
+            && (self.in_flight_overlaps(&span(source)) || self.in_flight_overlaps(&span(target)))
+        {
             return None;
         }
-        let picked = picked_stencil(blit, ctx)?;
-        let placed = placed_stencil(blit, ctx)?;
-        // Only bytes that change are written, so a blit repeated every frame dirties nothing.
-        let changed: Vec<(u64, u8)> = placed
-            .into_iter()
-            .zip(picked)
-            .filter(|&(at, byte)| ctx.mem.read_u8(at).ok() != Some(byte))
-            .collect();
-        if !changed.is_empty() {
-            self.writing_guest_memory(ctx, |_, ctx| {
-                changed
-                    .iter()
-                    .try_for_each(|&(at, byte)| ctx.mem.write_u8(at, byte))
-            })
-            .ok()?;
+        if !on_device {
+            let picked = picked_stencil(blit, ctx)?;
+            let placed = placed_stencil(blit, ctx)?;
+            // Only bytes that change are written, so a blit repeated every frame dirties nothing.
+            let changed: Vec<(u64, u8)> = placed
+                .into_iter()
+                .zip(picked)
+                .filter(|&(at, byte)| ctx.mem.read_u8(at).ok() != Some(byte))
+                .collect();
+            if !changed.is_empty() {
+                self.writing_guest_memory(ctx, |_, ctx| {
+                    changed
+                        .iter()
+                        .try_for_each(|&(at, byte)| ctx.mem.write_u8(at, byte))
+                })
+                .ok()?;
+            }
         }
 
-        let pipeline = self.blit_depth_pipeline();
+        let format = self.space.held.get(&target.addr)?.texture.format();
+        let pipeline = self.blit_depth_pipeline(format);
         let parameters = self.buffer(
             "blit",
             &blit_parameters(blit, source, [0, 0]),
@@ -478,12 +503,18 @@ impl Gpu {
             pass.draw(0..3, 0..1);
         }
         self.submit_with_batch(encoder);
+        if on_device {
+            let from = self.space.held.get(&source.addr)?.texture.clone();
+            let to = self.space.held.get(&target.addr)?.texture.clone();
+            let mapping = blit_parameters(blit, source, [0, 0]);
+            self.copy_stencil(&from, &to, &mapping, blit.dst_rect);
+        }
         Some(())
     }
 
-    /// The pipeline drawing `fs_blit_depth` into a `depth32float` surface.
-    fn blit_depth_pipeline(&mut self) -> wgpu::RenderPipeline {
-        let key = (wgpu::TextureFormat::Depth32Float, "fs_blit_depth");
+    /// The pipeline drawing `fs_blit_depth` into a float depth surface of `format`.
+    fn blit_depth_pipeline(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        let key = (format, "fs_blit_depth");
         if let Some(pipeline) = self.blit_pipelines.get(&key) {
             return pipeline.clone();
         }
@@ -626,7 +657,7 @@ fn holds_words_of(held: &Held, source: &Target) -> bool {
         source.layout,
         source.row_bytes,
         source.rows,
-    ) && held.texture.format() == wgpu::TextureFormat::Depth32Float
+    ) && float_depth(held.texture.format())
         && held.texture.sample_count() == 1
         && (held.texture.width(), held.texture.height()) == (source.width, source.height)
 }

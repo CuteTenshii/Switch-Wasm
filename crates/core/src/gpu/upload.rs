@@ -544,10 +544,34 @@ impl Target {
         Ok(out)
     }
 
-    /// Write device depth rows back in the guest packing, keeping stencil bytes. `values` holds
-    /// the leftmost `columns` texels of each row; the rest of a row is left alone.
-    pub fn write_depth(&self, ctx: &mut ExecCtx, values: &[u8], columns: u32) -> Result<()> {
+    /// The stencil byte of each of the leftmost `columns` texels of every row; zero for a
+    /// surface without one.
+    pub fn read_stencil(&self, ctx: &ExecCtx, columns: u32) -> Result<Vec<u8>> {
+        let (layout, _) = self.depth_parts()?;
+        let rows = self.read(ctx)?;
+        let unit = self.unit as usize;
+        let stride = (self.row_bytes as usize).max(1);
+        let keep = (columns as usize * unit).min(stride);
+        let shift = layout.stencil_shift;
+        Ok(rows
+            .chunks_exact(stride)
+            .flat_map(|row| row[..keep].chunks_exact(unit))
+            .map(|texel| shift.map_or(0, |shift| (le_depth_pixel(texel) >> shift) as u8))
+            .collect())
+    }
+
+    /// Write device depth rows back in the guest packing, with `stencil`'s bytes (one a texel, as
+    /// [`Target::read_stencil`] gives them) or else the stencil bytes already there. `values`
+    /// holds the leftmost `columns` texels of each row; the rest of a row is left alone.
+    pub fn write_depth(
+        &self,
+        ctx: &mut ExecCtx,
+        values: &[u8],
+        stencil: Option<&[u8]>,
+        columns: u32,
+    ) -> Result<()> {
         let (layout, kind) = self.depth_parts()?;
+        let stencil = stencil.filter(|_| layout.packs_stencil());
         let unit = kind.unit() as usize;
         let per_row = columns.min(self.row_bytes / self.unit.max(1));
         let want = per_row as usize * self.rows as usize * unit;
@@ -557,6 +581,20 @@ impl Target {
                 values.len()
             )));
         }
+        if stencil.is_some_and(|bytes| bytes.len() < want / unit) {
+            return Err(Error::Gpu(
+                "upload: writing back too few stencil bytes".into(),
+            ));
+        }
+        let packed = |pixel: u64, texel: usize, depth: f32| {
+            let pixel = layout.with_depth(pixel, depth);
+            match (stencil, layout.stencil_shift) {
+                (Some(bytes), Some(shift)) => {
+                    (pixel & !(0xFF << shift)) | u64::from(bytes[texel]) << shift
+                }
+                _ => pixel,
+            }
+        };
         // One translation when one mapping holds it; the stencil byte is then in `raw`.
         if let Some((cpu, mut raw)) = self.mapped(ctx)? {
             let texel = self.unit as usize;
@@ -578,7 +616,7 @@ impl Target {
                         let from = line + (x / texel + i) * unit;
                         let depth = kind.decode(&values[from..from + unit]);
                         let value = if layout.packs_stencil() {
-                            layout.with_depth(le_depth_pixel(dst), depth)
+                            packed(le_depth_pixel(dst), from / unit, depth)
                         } else {
                             layout.encode_depth(depth)
                         };
@@ -595,7 +633,7 @@ impl Target {
                 let from = (y * per_row + x) as usize * unit;
                 let depth = kind.decode(&values[from..from + unit]);
                 let value = if layout.packs_stencil() {
-                    layout.with_depth(ctx.read_pixel(at, self.unit)? as u64, depth)
+                    packed(ctx.read_pixel(at, self.unit)? as u64, from / unit, depth)
                 } else {
                     layout.encode_depth(depth)
                 };
@@ -2000,9 +2038,39 @@ mod tests {
         let device = target.read_depth(&h.ctx(), target.width).unwrap();
         assert_eq!(device.len(), 16 * 4);
         target
-            .write_depth(&mut h.ctx(), &device, target.width)
+            .write_depth(&mut h.ctx(), &device, None, target.width)
             .unwrap();
         assert_eq!(target.read(&h.ctx()).unwrap(), original);
+    }
+
+    #[test]
+    fn device_stencil_bytes_replace_the_guests_on_the_way_back() {
+        let mut h = Harness::new(0x1000);
+        let target = packed_depth_target(h.base);
+        let words: Vec<u8> = (0..16u32)
+            .flat_map(|i| ((i * 0x10_0000) << 8 | 0xAA).to_le_bytes())
+            .collect();
+        target.write(&mut h.ctx(), &words).unwrap();
+        assert_eq!(
+            target.read_stencil(&h.ctx(), target.width).unwrap(),
+            [0xAA; 16]
+        );
+        let device = target.read_depth(&h.ctx(), target.width).unwrap();
+        let stencil: Vec<u8> = (0..16).collect();
+        target
+            .write_depth(&mut h.ctx(), &device, Some(&stencil), target.width)
+            .unwrap();
+        let back = target.read(&h.ctx()).unwrap();
+        for (i, word) in back.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*word);
+            assert_eq!(word & 0xFF, i as u32, "stencil of texel {i}");
+            assert_eq!(word >> 8, i as u32 * 0x10_0000, "depth of texel {i}");
+        }
+        // Only the leftmost columns asked for.
+        assert_eq!(
+            target.read_stencil(&h.ctx(), 2).unwrap(),
+            [0, 1, 4, 5, 8, 9, 12, 13]
+        );
     }
 
     /// The device bytes `read_depth` makes of each guest packing, whole rows and a window.
@@ -2094,7 +2162,7 @@ mod tests {
             .collect();
         target.write(&mut h.ctx(), &original).unwrap();
         target
-            .write_depth(&mut h.ctx(), &[0u8; 16 * 4], target.width)
+            .write_depth(&mut h.ctx(), &[0u8; 16 * 4], None, target.width)
             .unwrap();
         let after = target.read(&h.ctx()).unwrap();
         for (i, pixel) in after.as_chunks::<4>().0.iter().enumerate() {
@@ -2114,7 +2182,7 @@ mod tests {
         target.write(&mut h.ctx(), &original).unwrap();
         // Two columns of four rows, all depth zero.
         target
-            .write_depth(&mut h.ctx(), &[0u8; 2 * 4 * 4], 2)
+            .write_depth(&mut h.ctx(), &[0u8; 2 * 4 * 4], None, 2)
             .unwrap();
         let after = target.read(&h.ctx()).unwrap();
         for (i, pixel) in after.as_chunks::<4>().0.iter().enumerate() {
@@ -2159,7 +2227,7 @@ mod tests {
             "a Z16 texel is already what the device holds"
         );
         target
-            .write_depth(&mut h.ctx(), &device, target.width)
+            .write_depth(&mut h.ctx(), &device, None, target.width)
             .unwrap();
         assert_eq!(target.read(&h.ctx()).unwrap(), original);
     }

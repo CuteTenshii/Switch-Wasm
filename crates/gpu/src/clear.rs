@@ -13,12 +13,19 @@ use switch_core::gpu::renderer::Renderer;
 use switch_core::gpu::upload::Target;
 use switch_core::Result;
 
+/// What a clear writes into a depth surface; `None` leaves that part alone.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DepthClear {
+    depth: Option<f32>,
+    stencil: Option<u32>,
+}
+
 impl Gpu {
     /// Clear part or all of the surfaces a `ClearBuffers` names; whole clears skip the upload.
     fn clear_on_device(
         &mut self,
         color: Option<(Target, [f32; 4], [bool; 4])>,
-        depth: Option<(Target, f32)>,
+        depth: Option<(Target, DepthClear)>,
         rect: state::ScissorRect,
         ctx: &ExecCtx,
     ) -> std::result::Result<(), String> {
@@ -54,18 +61,46 @@ impl Gpu {
                 (target, colour, channels)
             });
 
+        // A depth surface whose stencil stays as it was is not blank.
+        let depth_format =
+            depth.and_then(|(target, _)| depth_texture_format(&target, self.features()));
+        let blank_depth = depth.is_some_and(|(_, clear)| {
+            clear.depth.is_some()
+                && (clear.stencil.is_some()
+                    || !depth_format.is_some_and(|f| f.has_stencil_aspect()))
+        });
         let mut views = Vec::new();
         let mut textures = Vec::new();
-        for (target, blank) in [color.map(|(t, _, _)| t), depth.map(|(t, _)| t)]
-            .into_iter()
-            .flatten()
-            .map(|t| (t, whole))
+        for (target, blank) in [
+            color.map(|(t, _, _)| (t, whole)),
+            depth.map(|(t, _)| (t, whole && blank_depth)),
+        ]
+        .into_iter()
+        .flatten()
         {
+            // Depth cleared whole over a stencil kept: a surface not on the device takes only
+            // its stencil from guest memory.
+            let stencil_only = !blank
+                && whole
+                && target.depth.is_some()
+                && depth.is_some_and(|(_, clear)| clear.depth.is_some())
+                && !self.space.held.contains_key(&target.addr)
+                && !self.space.retired.iter().any(|r| r.held.target == target);
             // A surface about to be written whole need not be uploaded.
-            if blank {
+            if blank || stencil_only {
                 self.hold_blank(&target).map_err(|e| format!("{e:?}"))?;
                 // The companion is about to be overwritten, so drop it.
                 self.discard_companion(target.addr);
+                if stencil_only {
+                    let held = self
+                        .space
+                        .held
+                        .get(&target.addr)
+                        .ok_or("the surface was not held")?;
+                    let texture = held.texture.clone();
+                    self.write_stencil(&texture, &target, ctx)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
             } else {
                 self.hold(&target, ctx).map_err(|e| format!("{e:?}"))?;
                 // A partial clear keeps what the companion holds outside the rectangle.
@@ -93,10 +128,29 @@ impl Gpu {
             let clears = colour_clear
                 .map(PendingClear::Colour)
                 .into_iter()
-                .chain(depth.map(|(_, value)| PendingClear::Depth(value)));
-            for (texture, clear) in textures.into_iter().zip(clears) {
-                self.pending_clears
-                    .retain(|(pending, _)| *pending != texture);
+                .chain(depth.map(|(_, clear)| PendingClear::Depth {
+                    depth: clear.depth,
+                    stencil: clear.stencil,
+                }));
+            for (texture, mut clear) in textures.into_iter().zip(clears) {
+                if let Some(at) = self.pending_clears.iter().position(|(t, _)| *t == texture) {
+                    // A part this clear leaves alone keeps the clear waiting for it.
+                    if let (
+                        PendingClear::Depth { depth, stencil },
+                        (
+                            _,
+                            PendingClear::Depth {
+                                depth: was_depth,
+                                stencil: was_stencil,
+                            },
+                        ),
+                    ) = (&mut clear, &self.pending_clears[at])
+                    {
+                        *depth = depth.or(*was_depth);
+                        *stencil = stencil.or(*was_stencil);
+                    }
+                    self.pending_clears.remove(at);
+                }
                 self.pending_clears.push((texture, clear));
             }
             return Ok(());
@@ -107,16 +161,18 @@ impl Gpu {
 
         let key = ClearKey {
             color: held_as.map(|(format, _)| format),
-            depth: depth
-                .and_then(|(target, _)| target.depth_kind())
-                .map(depth_texture_format),
+            depth: depth_format,
+            depth_parts: depth.map_or((false, false), |(_, clear)| {
+                (clear.depth.is_some(), clear.stencil.is_some())
+            }),
             write_mask: color.map_or([true; 4], |(_, _, channels)| channels),
         };
         // Only a partial clear needs its value in a uniform.
         let uniform = (!whole).then(|| {
             let [r, g, b, a] = color.map_or([0.0; 4], |(_, colour, _)| colour);
+            let depth_value = depth.and_then(|(_, clear)| clear.depth).unwrap_or(0.0);
             let mut bytes = Vec::new();
-            for value in [r, g, b, a, depth.map_or(0.0, |(_, d)| d)] {
+            for value in [r, g, b, a, depth_value] {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             // A uniform binding is a multiple of sixteen bytes.
@@ -163,19 +219,17 @@ impl Gpu {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &attachments,
-                depth_stencil_attachment: depth_view.as_ref().map(|view| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: match (whole, depth) {
-                                (true, Some((_, value))) => wgpu::LoadOp::Clear(value),
-                                _ => wgpu::LoadOp::Load,
-                            },
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }
-                }),
+                depth_stencil_attachment: depth_view.as_ref().zip(depth_format).map(
+                    |(view, format)| {
+                        let clear = depth
+                            .filter(|_| whole)
+                            .map(|(_, clear)| PendingClear::Depth {
+                                depth: clear.depth,
+                                stencil: clear.stencil,
+                            });
+                        crate::depth_attachment(view, format, clear)
+                    },
+                ),
                 timestamp_writes: self.render_timestamps(timed),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -183,6 +237,9 @@ impl Gpu {
             if let (Some(pipeline), Some(group)) = (&pipeline, &group) {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, group, &[]);
+                if let Some(stencil) = depth.and_then(|(_, clear)| clear.stencil) {
+                    pass.set_stencil_reference(stencil);
+                }
                 pass.set_scissor_rect(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0);
                 pass.draw(0..3, 0..1);
             }
@@ -265,11 +322,13 @@ impl Gpu {
                 .any(|pending| pending.target().is_some_and(overlaps))
     }
 
-    /// Clear the depth surface, on the device.
+    /// Clear the depth surface's depth, its stencil or both, on the device.
     pub(super) fn clear_depth_here(
         &mut self,
         engine: &Engine3D,
         ctx: &mut ExecCtx,
+        depth: bool,
+        stencil: bool,
     ) -> std::result::Result<(), String> {
         let Some(surface) = Target::depth_surface(engine).map_err(|e| format!("{e:?}"))? else {
             return Ok(());
@@ -283,14 +342,17 @@ impl Gpu {
         // next draw's crop upload depth this clear has not reached guest memory with yet.
         if rect.x1 > cropped.width || rect.y1 > cropped.height {
             self.writing_guest_memory(ctx, |software, ctx| {
-                software.clear_depth_stencil(engine, ctx, true, false)
+                software.clear_depth_stencil(engine, ctx, depth, stencil)
             })
             .map_err(|e| format!("{e:?}"))?;
             rect.x1 = rect.x1.min(cropped.width);
             rect.y1 = rect.y1.min(cropped.height);
         }
-        let surface = cropped;
-        self.clear_on_device(None, Some((surface, engine.clear_depth_value())), rect, ctx)
+        let clear = DepthClear {
+            depth: depth.then(|| engine.clear_depth_value()),
+            stencil: stencil.then(|| engine.clear_stencil_value() & 0xFF),
+        };
+        self.clear_on_device(None, Some((cropped, clear)), rect, ctx)
     }
 
     /// The clear rectangle in texels: pixels scaled by the sample tile.
@@ -349,11 +411,12 @@ impl Gpu {
 
     /// A device texture for a surface, with nothing in it.
     pub(super) fn blank_target(&self, target: &Target) -> Result<wgpu::Texture> {
-        let (format, usage) = match target.depth_kind() {
-            Some(kind) => (
-                depth_texture_format(kind),
+        let (format, usage) = match depth_texture_format(target, self.features()) {
+            Some(format) => (
+                format,
                 wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::TEXTURE_BINDING,
             ),
             None => (
@@ -412,12 +475,29 @@ impl Gpu {
                     buffers: &[],
                 },
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: key.depth.map(|format| wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                depth_stencil: key.depth.map(|format| {
+                    let (depth, stencil) = key.depth_parts;
+                    let replace = wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::Always,
+                        fail_op: wgpu::StencilOperation::Replace,
+                        depth_fail_op: wgpu::StencilOperation::Replace,
+                        pass_op: wgpu::StencilOperation::Replace,
+                    };
+                    wgpu::DepthStencilState {
+                        format,
+                        depth_write_enabled: Some(depth),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: match stencil {
+                            true => wgpu::StencilState {
+                                front: replace,
+                                back: replace,
+                                read_mask: 0xFF,
+                                write_mask: 0xFF,
+                            },
+                            false => wgpu::StencilState::default(),
+                        },
+                        bias: wgpu::DepthBiasState::default(),
+                    }
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {

@@ -911,6 +911,7 @@ fn every_pass_the_backend_builds_for_itself_compiles() {
         gpu.clear_pipeline(super::ClearKey {
             color: None,
             depth: Some(depth),
+            depth_parts: (true, false),
             write_mask: [true; 4],
         })
         .expect("a depth clear pipeline");
@@ -919,6 +920,7 @@ fn every_pass_the_backend_builds_for_itself_compiles() {
         gpu.clear_pipeline(super::ClearKey {
             color: Some(colour),
             depth: None,
+            depth_parts: (false, false),
             write_mask,
         })
         .expect("a colour clear pipeline");

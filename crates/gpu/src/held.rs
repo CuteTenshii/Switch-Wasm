@@ -1,6 +1,6 @@
 //! Surfaces held on the device: uploads, depth loads, readbacks, and flushes.
 
-use crate::builtin::LOAD_DEPTH_WGSL;
+use crate::builtin::{COPY_STENCIL_WGSL, LOAD_DEPTH_WGSL};
 use crate::convert::{depth_texture_format, held_attachment_format, narrow, widen, Widen};
 use crate::readback::{Held, Pending, Readback, Scratch, MAP_FAILED, MAP_READY, MAP_WAITING};
 use crate::resources::guest_pages;
@@ -380,6 +380,74 @@ impl Gpu {
             pass.draw(0..3, 0..1);
         }
         self.restore_batch(encoder);
+        if from.format().has_stencil_aspect() && to.format().has_stencil_aspect() {
+            let mut mapping = Vec::with_capacity(32);
+            for value in [0.0, 0.0, 1.0, 1.0, 0.0, 0.0] {
+                mapping.extend_from_slice(&f32::to_le_bytes(value));
+            }
+            for value in [from.width(), from.height()] {
+                mapping.extend_from_slice(&(value.saturating_sub(1) as f32).to_le_bytes());
+            }
+            let rect = (
+                0,
+                0,
+                from.width().min(to.width()),
+                from.height().min(to.height()),
+            );
+            self.copy_stencil(from, to, &mapping, rect);
+        }
+    }
+
+    /// Draw `from`'s stencil into `to`'s over `rect` (x, y, width, height), each texel taking
+    /// the one `mapping` (the uniform [`COPY_STENCIL_WGSL`] reads) picks.
+    pub(super) fn copy_stencil(
+        &mut self,
+        from: &wgpu::Texture,
+        to: &wgpu::Texture,
+        mapping: &[u8],
+        (x, y, width, height): (u32, u32, u32, u32),
+    ) {
+        let pipelines = self.stencil_copiers(to.format());
+        let mapping = self.buffer("stencil copy", mapping, wgpu::BufferUsages::UNIFORM);
+        let source = from.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::StencilOnly,
+            ..Default::default()
+        });
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stencil copy"),
+            layout: &pipelines[0].get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mapping.as_entire_binding(),
+                },
+            ],
+        });
+        let view = to.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.take_batch();
+        {
+            let timed = self.time_pass(|| "stencil copy".into());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stencil copy"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(crate::depth_attachment(&view, to.format(), None)),
+                timestamp_writes: self.render_timestamps(timed),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_scissor_rect(x, y, width, height);
+            for (bit, pipeline) in pipelines.iter().enumerate() {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_stencil_reference(if bit == 0 { 0 } else { 0xFF });
+                pass.draw(0..3, 0..1);
+            }
+        }
+        self.restore_batch(encoder);
     }
 
     /// Write one held surface back into guest memory and stop holding it.
@@ -588,7 +656,8 @@ impl Gpu {
         kind: DepthKind,
         ctx: &ExecCtx,
     ) -> Result<wgpu::Texture> {
-        let format = depth_texture_format(kind);
+        let format = depth_texture_format(target, self.features())
+            .ok_or_else(|| Error::Gpu("upload: not a depth surface".into()))?;
         let size = wgpu::Extent3d {
             width: target.width,
             height: target.height,
@@ -664,7 +733,36 @@ impl Gpu {
         );
         self.load_depth(&texture, &staging, format)?;
         staging.destroy();
+        if format.has_stencil_aspect() {
+            self.write_stencil(&texture, target, ctx)?;
+        }
         Ok(texture)
+    }
+
+    /// Fill a held depth texture's stencil aspect from guest memory.
+    pub(super) fn write_stencil(
+        &self,
+        texture: &wgpu::Texture,
+        target: &Target,
+        ctx: &ExecCtx,
+    ) -> Result<()> {
+        let stencil = target.read_stencil(ctx, target.width)?;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::StencilOnly,
+            },
+            &stencil,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(target.width),
+                rows_per_image: Some(target.height),
+            },
+            texture.size(),
+        );
+        Ok(())
     }
 
     /// Draw `staging` into `texture`'s depth.
@@ -697,7 +795,14 @@ impl Gpu {
         };
         let pipeline = self.depth_loader(format);
         let layout = pipeline.get_bind_group_layout(0);
-        let view = staging.create_view(&one_layer(staging_layer));
+        // A held depth surface standing in for the staging image is read through its depth.
+        let view = staging.create_view(&wgpu::TextureViewDescriptor {
+            aspect: match staging.format().has_depth_aspect() {
+                true => wgpu::TextureAspect::DepthOnly,
+                false => wgpu::TextureAspect::All,
+            },
+            ..one_layer(staging_layer)
+        });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("depth upload"),
             layout: &layout,
@@ -735,6 +840,97 @@ impl Gpu {
         }
         self.submit_with_batch(encoder);
         Ok(())
+    }
+
+    /// [`COPY_STENCIL_WGSL`]'s nine pipelines for this format, built once.
+    fn stencil_copiers(&mut self, format: wgpu::TextureFormat) -> Vec<wgpu::RenderPipeline> {
+        if !self.stencil_copiers.is_empty() {
+            return self.stencil_copiers.clone();
+        }
+        let (_, module) = self.module("copy stencil", COPY_STENCIL_WGSL);
+        // One layout for all nine, so one bind group serves them.
+        let group_layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("copy stencil"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("copy stencil"),
+                bind_group_layouts: &[Some(&group_layout)],
+                immediate_size: 0,
+            });
+        let replace = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Replace,
+            depth_fail_op: wgpu::StencilOperation::Replace,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        self.stencil_copiers = (0..9u32)
+            .map(|step| {
+                let bit = if step == 0 { 0 } else { 1u32 << (step - 1) };
+                self.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("copy stencil"),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format,
+                            depth_write_enabled: Some(false),
+                            depth_compare: Some(wgpu::CompareFunction::Always),
+                            stencil: wgpu::StencilState {
+                                front: replace,
+                                back: replace,
+                                read_mask: 0xFF,
+                                write_mask: if step == 0 { 0xFF } else { bit },
+                            },
+                            bias: wgpu::DepthBiasState::default(),
+                        }),
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs_main"),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &[("bit", f64::from(bit))],
+                                ..Default::default()
+                            },
+                            targets: &[],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            })
+            .collect();
+        self.stencil_copiers.clone()
     }
 
     /// The depth loader for this format, built once.
@@ -795,9 +991,18 @@ impl Gpu {
             None => wgpu::TextureAspect::All,
         };
         let padded = row_bytes.div_ceil(COPY_ALIGNMENT) * COPY_ALIGNMENT;
+        // A stencil aspect follows the depth rows, one byte a texel.
+        let stencil = texture.format().has_stencil_aspect().then(|| {
+            let offset = u64::from(padded) * u64::from(target.rows);
+            (
+                offset,
+                target.width.div_ceil(COPY_ALIGNMENT) * COPY_ALIGNMENT,
+            )
+        });
+        let stencil_bytes = stencil.map_or(0, |(_, row)| u64::from(row) * u64::from(target.height));
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: u64::from(padded) * u64::from(target.rows),
+            size: u64::from(padded) * u64::from(target.rows) + stencil_bytes,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -827,6 +1032,29 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some((offset, row)) = stencil {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::StencilOnly,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(target.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: target.width,
+                    height: target.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.submit_with_batch(encoder);
 
         // Asked for, not waited on.
@@ -844,6 +1072,7 @@ impl Gpu {
                 padded,
                 widened,
                 kept,
+                stencil,
             },
             generation: self.space.asked,
             state,
@@ -911,6 +1140,7 @@ impl Gpu {
                 padded,
                 widened,
                 kept,
+                stencil,
             } => {
                 let page = 1usize << PAGE_BITS;
                 let mut guest = vec![0u8; kept.len() * page];
@@ -928,7 +1158,18 @@ impl Gpu {
                 match target.depth_kind() {
                     None if *widened => target.write(ctx, &narrow(&unpadded())),
                     None => target.write_strided(ctx, &mapped, *padded),
-                    Some(_) => Self::land_depth(target, &unpadded(), ctx),
+                    Some(_) => {
+                        let stencil = stencil.map(|(offset, row)| {
+                            let width = target.width as usize;
+                            (0..target.height as usize)
+                                .flat_map(|y| {
+                                    let at = offset as usize + y * row as usize;
+                                    mapped[at..at + width].iter().copied()
+                                })
+                                .collect::<Vec<u8>>()
+                        });
+                        target.write_depth(ctx, &unpadded(), stencil.as_deref(), target.width)
+                    }
                 }
                 .and_then(|()| {
                     guest
@@ -962,10 +1203,6 @@ impl Gpu {
     }
 
     /// Put a depth readback back, repacked. A cropped target holds the left of each row.
-    fn land_depth(target: &Target, rows: &[u8], ctx: &mut ExecCtx) -> Result<()> {
-        target.write_depth(ctx, rows, target.width)
-    }
-
     /// A new surface sharing memory with another at a different address only sees it through
     /// guest memory, which has to catch up.
     pub(super) fn note_aliases(&mut self, target: &Target) {

@@ -784,6 +784,20 @@ impl Harness {
         renderer.clear_color(engine, &mut ctx, 0, 0, channels)
     }
 
+    /// Clear the depth surface's stencil to `ClearStencil` (0x368).
+    pub fn clear_stencil_with(&mut self, renderer: &mut dyn Renderer) -> crate::Result<()> {
+        let engine = &self.engine;
+        let mut ctx = ExecCtx {
+            mem: &self.mem,
+            vmm: &self.vmm,
+            as_id: self.as_id,
+            host1x: &mut self.host1x,
+            stats: &mut self.stats,
+            trace: false,
+        };
+        renderer.clear_depth_stencil(engine, &mut ctx, false, true)
+    }
+
     /// Clear the depth surface to `ClearDepth` (0x364).
     pub fn clear_depth_with(&mut self, renderer: &mut dyn Renderer) -> crate::Result<()> {
         let engine = &self.engine;

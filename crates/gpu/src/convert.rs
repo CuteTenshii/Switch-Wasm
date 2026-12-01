@@ -2,7 +2,7 @@
 //! because not every guest format is available on the device.
 
 use switch_core::gpu::pipeline::{self as state, Format};
-use switch_core::gpu::upload::{DepthKind, IndexFormat};
+use switch_core::gpu::upload::{DepthKind, IndexFormat, Target};
 use switch_core::{Error, Result};
 use switch_shader::wgsl;
 
@@ -126,11 +126,58 @@ pub(crate) fn compare(compare: state::Compare) -> wgpu::CompareFunction {
     }
 }
 
-/// The device depth format for a guest surface (see [`switch_core::gpu::upload::DepthKind`]).
-pub(crate) fn depth_texture_format(kind: DepthKind) -> wgpu::TextureFormat {
-    match kind {
+/// The device depth format for a guest depth surface (see [`switch_core::gpu::upload::DepthKind`]),
+/// with the stencil aspect a surface packing a stencil byte keeps where the device has one.
+pub(crate) fn depth_texture_format(
+    target: &Target,
+    features: wgpu::Features,
+) -> Option<wgpu::TextureFormat> {
+    let layout = target.depth?;
+    Some(match DepthKind::of(layout) {
         DepthKind::Unorm16 => wgpu::TextureFormat::Depth16Unorm,
+        DepthKind::Float32
+            if layout.packs_stencil()
+                && features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) =>
+        {
+            wgpu::TextureFormat::Depth32FloatStencil8
+        }
         DepthKind::Float32 => wgpu::TextureFormat::Depth32Float,
+    })
+}
+
+/// A depth texture holding 32-bit float depth, with or without a stencil aspect.
+pub(crate) fn float_depth(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8
+    )
+}
+
+pub(crate) fn stencil_state(stencil: Option<state::Stencil>) -> wgpu::StencilState {
+    let Some(stencil) = stencil else {
+        return wgpu::StencilState::default();
+    };
+    let op = |op: state::StencilOp| match op {
+        state::StencilOp::Keep => wgpu::StencilOperation::Keep,
+        state::StencilOp::Zero => wgpu::StencilOperation::Zero,
+        state::StencilOp::Replace => wgpu::StencilOperation::Replace,
+        state::StencilOp::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+        state::StencilOp::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+        state::StencilOp::Invert => wgpu::StencilOperation::Invert,
+        state::StencilOp::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+        state::StencilOp::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+    };
+    let face = |face: state::StencilFaceOps| wgpu::StencilFaceState {
+        compare: compare(face.compare),
+        fail_op: op(face.fail),
+        depth_fail_op: op(face.depth_fail),
+        pass_op: op(face.pass),
+    };
+    wgpu::StencilState {
+        front: face(stencil.front),
+        back: face(stencil.back),
+        read_mask: u32::from(stencil.read_mask),
+        write_mask: u32::from(stencil.write_mask),
     }
 }
 

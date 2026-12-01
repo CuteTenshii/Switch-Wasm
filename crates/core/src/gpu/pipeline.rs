@@ -4,7 +4,8 @@
 //! back to the software rasterizer.
 
 use crate::gpu::engine::threed::{
-    BlendTarget, DepthLayout, DepthState, Engine3D, RenderTarget, VertexArray, ViewportTransform,
+    BlendTarget, CullState, DepthLayout, DepthState, Engine3D, RenderTarget, StencilFace,
+    StencilState, VertexArray, ViewportTransform,
 };
 // Re-exported for backends reading `Pipeline::scissor`.
 pub use crate::gpu::engine::threed::ScissorRect;
@@ -34,7 +35,7 @@ pub enum Unsupported {
     DepthCompare {
         code: u32,
     },
-    /// A stencil test against a surface whose stencil byte the device does not hold.
+    /// A stencil test whose drawn faces differ in reference or masks, which WebGPU shares.
     Stencil,
     /// A colour or depth surface format with no equivalent.
     Format {
@@ -62,7 +63,7 @@ impl fmt::Display for Unsupported {
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
             Unsupported::DepthCompare { code } => write!(f, "no depth comparison for {code:#x}"),
-            Unsupported::Stencil => write!(f, "a stencil test"),
+            Unsupported::Stencil => write!(f, "a stencil test with a reference or mask per face"),
             Unsupported::Format { raw } => write!(f, "no surface format for {raw:#x}"),
             Unsupported::VertexFormat { size, ty } => {
                 write!(f, "no vertex format for size {size:#x} type {ty}")
@@ -410,6 +411,38 @@ pub struct Depth {
     pub write_enabled: bool,
     /// `Always` when the test is off.
     pub compare: Compare,
+    /// Only for a surface that packs a stencil byte.
+    pub stencil: Option<Stencil>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StencilOp {
+    Keep,
+    Zero,
+    Replace,
+    IncrementClamp,
+    DecrementClamp,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StencilFaceOps {
+    pub compare: Compare,
+    pub fail: StencilOp,
+    pub depth_fail: StencilOp,
+    pub pass: StencilOp,
+}
+
+/// The stencil test in WebGPU's shape: one reference and one pair of masks for both faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Stencil {
+    pub front: StencilFaceOps,
+    pub back: StencilFaceOps,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub reference: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -566,7 +599,12 @@ impl Pipeline {
         }
         let blend_constant = blend_constant.unwrap_or(given_constant);
         let depth = match dt {
-            Some(dt) => Some(self::depth(dt.format, engine.depth_state())?),
+            Some(dt) => Some(self::depth(
+                dt.format,
+                engine.depth_state(),
+                engine.stencil_state(),
+                drawn_faces(primitive, cull),
+            )?),
             None => None,
         };
 
@@ -835,10 +873,25 @@ pub fn depth_format(layout: DepthLayout) -> Result<Format, Unsupported> {
     )
 }
 
-fn depth(layout: DepthLayout, state: DepthState) -> Result<Depth, Unsupported> {
-    if state.stencil_enabled && layout.packs_stencil() {
-        return Err(Unsupported::Stencil);
+/// Which faces a draw rasterizes, front then back: lines and points face front.
+fn drawn_faces(primitive: Primitive, cull: CullState) -> (bool, bool) {
+    if !primitive.is_triangles() {
+        return (true, false);
     }
+    let culls = |face: bool| cull.enabled && face;
+    (!culls(cull.cull_front), !culls(cull.cull_back))
+}
+
+fn depth(
+    layout: DepthLayout,
+    state: DepthState,
+    stencil: StencilState,
+    faces: (bool, bool),
+) -> Result<Depth, Unsupported> {
+    let stencil = match state.stencil_enabled && layout.packs_stencil() {
+        true => Some(self::stencil(stencil, faces)?),
+        false => None,
+    };
     Ok(Depth {
         format: depth_format(layout)?,
         write_enabled: state.write_enabled,
@@ -847,7 +900,64 @@ fn depth(layout: DepthLayout, state: DepthState) -> Result<Depth, Unsupported> {
         } else {
             Compare::Always
         },
+        stencil,
     })
+}
+
+fn stencil(state: StencilState, (front, back): (bool, bool)) -> Result<Stencil, Unsupported> {
+    // Each of reference, read mask and write mask, where a drawn face reads it.
+    let used = |face: StencilFace| -> Result<[Option<u8>; 3], Unsupported> {
+        let compares = !matches!(depth_compare(face.func)?, Compare::Always | Compare::Never);
+        let ops = [face.fail, face.zfail, face.zpass].map(stencil_op);
+        let replaces = ops.contains(&StencilOp::Replace);
+        let writes = ops.iter().any(|&op| op != StencilOp::Keep);
+        Ok([
+            (compares || replaces).then_some(face.reference),
+            compares.then_some(face.compare_mask),
+            writes.then_some(face.write_mask),
+        ])
+    };
+    let none = [None; 3];
+    let front_uses = if front { used(state.front)? } else { none };
+    let back_uses = if back { used(state.back)? } else { none };
+    let mut shared = [0u8; 3];
+    for (i, value) in shared.iter_mut().enumerate() {
+        *value = match (front_uses[i], back_uses[i]) {
+            (Some(a), Some(b)) if a != b => return Err(Unsupported::Stencil),
+            (Some(v), _) | (None, Some(v)) => v,
+            (None, None) => 0,
+        };
+    }
+    let [reference, read_mask, write_mask] = shared;
+    let ops = |face: StencilFace| -> Result<StencilFaceOps, Unsupported> {
+        Ok(StencilFaceOps {
+            compare: depth_compare(face.func)?,
+            fail: stencil_op(face.fail),
+            depth_fail: stencil_op(face.zfail),
+            pass: stencil_op(face.zpass),
+        })
+    };
+    Ok(Stencil {
+        front: ops(state.front)?,
+        back: ops(state.back)?,
+        read_mask,
+        write_mask,
+        reference,
+    })
+}
+
+/// Both numberings, as `StencilFace::apply` reads them; an unknown code keeps.
+fn stencil_op(code: u32) -> StencilOp {
+    match code {
+        0 | 2 => StencilOp::Zero,
+        0x1E01 | 3 => StencilOp::Replace,
+        0x1E02 | 4 => StencilOp::IncrementClamp,
+        0x1E03 | 5 => StencilOp::DecrementClamp,
+        0x150A | 6 => StencilOp::Invert,
+        0x8507 | 7 => StencilOp::IncrementWrap,
+        0x8508 | 8 => StencilOp::DecrementWrap,
+        _ => StencilOp::Keep,
+    }
 }
 
 /// The WebGPU format for a colour code, following [`crate::gpu::surface`]'s
@@ -1240,6 +1350,26 @@ mod tests {
         );
     }
 
+    fn face(reference: u8, func: u32, ops: [u32; 3]) -> StencilFace {
+        StencilFace {
+            func,
+            reference,
+            compare_mask: 0xff,
+            write_mask: 0xff,
+            fail: ops[0],
+            zfail: ops[1],
+            zpass: ops[2],
+        }
+    }
+
+    fn no_stencil() -> StencilState {
+        StencilState {
+            enabled: false,
+            front: face(0, 8, [1; 3]),
+            back: face(0, 8, [1; 3]),
+        }
+    }
+
     #[test]
     fn a_depth_test_that_is_off_compares_always() {
         // A disabled test is `Always`; `func` is never read.
@@ -1256,11 +1386,12 @@ mod tests {
             stencil_enabled: false,
         };
         assert_eq!(
-            depth(layout, off),
+            depth(layout, off, no_stencil(), (true, true)),
             Ok(Depth {
                 format: Format::Depth24PlusStencil8,
                 write_enabled: true,
-                compare: Compare::Always
+                compare: Compare::Always,
+                stencil: None,
             })
         );
     }
@@ -1281,7 +1412,9 @@ mod tests {
                 func,
                 stencil_enabled: false,
             };
-            depth(layout, on).unwrap().compare
+            depth(layout, on, no_stencil(), (true, true))
+                .unwrap()
+                .compare
         };
         for (d3d, gl) in (1..=8u32).zip(0x0200..=0x0207u32) {
             assert_eq!(of(d3d), of(gl), "D3D {d3d} against GL {gl:#x}");
@@ -1296,13 +1429,13 @@ mod tests {
             stencil_enabled: false,
         };
         assert_eq!(
-            depth(layout, on),
+            depth(layout, on, no_stencil(), (true, true)),
             Err(Unsupported::DepthCompare { code: 0x40 })
         );
     }
 
     #[test]
-    fn a_stencil_test_is_unsupported_only_where_the_surface_has_a_stencil_byte() {
+    fn a_stencil_test_takes_both_numberings_only_where_the_surface_has_a_stencil_byte() {
         let layout = |stencil_shift| DepthLayout {
             bytes: 4,
             depth_bits: 24,
@@ -1315,13 +1448,105 @@ mod tests {
             func: 4,
             stencil_enabled: true,
         };
-        assert_eq!(depth(layout(Some(0)), state), Err(Unsupported::Stencil));
-        assert!(depth(layout(None), state).is_ok());
+        // GL ops on the front (zero, incr, invert), D3D on the back (replace, decr wrap, keep).
+        let stencil = StencilState {
+            enabled: true,
+            front: face(5, 0x0205, [0, 0x1E02, 0x150A]),
+            back: face(5, 3, [3, 8, 1]),
+        };
+        let got = depth(layout(Some(0)), state, stencil, (true, true))
+            .unwrap()
+            .stencil;
+        assert_eq!(
+            got,
+            Some(Stencil {
+                front: StencilFaceOps {
+                    compare: Compare::NotEqual,
+                    fail: StencilOp::Zero,
+                    depth_fail: StencilOp::IncrementClamp,
+                    pass: StencilOp::Invert,
+                },
+                back: StencilFaceOps {
+                    compare: Compare::Equal,
+                    fail: StencilOp::Replace,
+                    depth_fail: StencilOp::DecrementWrap,
+                    pass: StencilOp::Keep,
+                },
+                read_mask: 0xff,
+                write_mask: 0xff,
+                reference: 5,
+            })
+        );
+        let unpacked = depth(layout(None), state, stencil, (true, true)).unwrap();
+        assert_eq!(unpacked.stencil, None);
         let off = DepthState {
             stencil_enabled: false,
             ..state
         };
-        assert!(depth(layout(Some(0)), off).is_ok());
+        let off = depth(layout(Some(0)), off, stencil, (true, true)).unwrap();
+        assert_eq!(off.stencil, None);
+    }
+
+    #[test]
+    fn faces_with_their_own_reference_need_one_of_them_culled() {
+        let layout = DepthLayout {
+            bytes: 4,
+            depth_bits: 24,
+            depth_shift: 8,
+            stencil_shift: Some(0),
+        };
+        let state = DepthState {
+            test_enabled: false,
+            write_enabled: false,
+            func: 8,
+            stencil_enabled: true,
+        };
+        // Both compare against their reference (D3D Equal).
+        let stencil = StencilState {
+            enabled: true,
+            front: face(1, 3, [1; 3]),
+            back: face(2, 3, [1; 3]),
+        };
+        let reference = |stencil, faces| {
+            depth(layout, state, stencil, faces).map(|d| d.stencil.map(|s| s.reference))
+        };
+        assert_eq!(reference(stencil, (true, true)), Err(Unsupported::Stencil));
+        assert_eq!(reference(stencil, (true, false)), Ok(Some(1)));
+        assert_eq!(reference(stencil, (false, true)), Ok(Some(2)));
+        // A back face that always passes and keeps never reads its reference (Echoes of
+        // Wisdom's front replaces with 64 over a back reference of 0).
+        let unread = StencilState {
+            back: face(0, 8, [1; 3]),
+            ..stencil
+        };
+        assert_eq!(reference(unread, (true, true)), Ok(Some(1)));
+    }
+
+    #[test]
+    fn lines_draw_only_front_faces_and_culling_removes_a_face() {
+        let cull = |cull_front, cull_back| CullState {
+            enabled: true,
+            front_ccw: true,
+            cull_front,
+            cull_back,
+        };
+        assert_eq!(
+            drawn_faces(Primitive::Lines, cull(true, false)),
+            (true, false)
+        );
+        assert_eq!(
+            drawn_faces(Primitive::Triangles, cull(false, true)),
+            (true, false)
+        );
+        assert_eq!(
+            drawn_faces(Primitive::Triangles, cull(true, false)),
+            (false, true)
+        );
+        let off = CullState {
+            enabled: false,
+            ..cull(true, true)
+        };
+        assert_eq!(drawn_faces(Primitive::Triangles, off), (true, true));
     }
 
     fn shape(format: Format) -> (u32, bool) {

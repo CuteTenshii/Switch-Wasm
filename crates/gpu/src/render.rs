@@ -1,8 +1,8 @@
 //! The draw pass: pipeline, encoding, and attachments.
 
 use crate::convert::{
-    blend, compare, depth_texture_format, held_attachment_format, index_format, topology,
-    vertex_format, write_mask, Widen,
+    blend, compare, depth_texture_format, held_attachment_format, index_format, stencil_state,
+    topology, vertex_format, write_mask, Widen,
 };
 use crate::readback::Scratch;
 use crate::{
@@ -88,10 +88,11 @@ impl Gpu {
                 "colour outputs of {bytes} bytes a sample, past the device's {limit}"
             ));
         }
-        let depth_format = p
-            .depth
-            .and_then(|d| d.depth_kind())
-            .map(depth_texture_format);
+        let depth_format = p.depth.and_then(|d| depth_texture_format(&d, features));
+        let stencil = p.state.depth.and_then(|d| d.stencil);
+        if stencil.is_some() && !depth_format.is_some_and(|f| f.has_stencil_aspect()) {
+            return Err("a stencil test, on a device without depth32float-stencil8".into());
+        }
         // Sample mask and alpha-to-coverage are the device's only on the companion route.
         let multisample = match p.render {
             Render::Companion(Shape::Multisampled(count)) => wgpu::MultisampleState {
@@ -168,9 +169,10 @@ impl Gpu {
                 fs: fs_key,
                 target: target_format,
                 extra_targets: extra_targets.clone(),
-                depth: depth_format
-                    .zip(p.state.depth)
-                    .map(|(format, d)| (format, d.write_enabled, d.compare)),
+                depth: depth_format.zip(p.state.depth).map(|(format, d)| {
+                    let stencil = d.stencil.map(|s| state::Stencil { reference: 0, ..s });
+                    (format, d.write_enabled, d.compare, stencil)
+                }),
                 samples: multisample.count,
                 sample_mask: multisample.mask,
                 alpha_to_coverage: multisample.alpha_to_coverage_enabled,
@@ -299,13 +301,12 @@ impl Gpu {
                 buffers: &buffers,
             },
             primitive: recipe.primitive,
-            depth_stencil: key.depth.map(|(format, write_enabled, test)| {
+            depth_stencil: key.depth.map(|(format, write_enabled, test, stencil)| {
                 wgpu::DepthStencilState {
                     format,
                     depth_write_enabled: Some(write_enabled),
                     depth_compare: Some(compare(test)),
-                    // Neither renderer tests stencil.
-                    stencil: wgpu::StencilState::default(),
+                    stencil: stencil_state(stencil),
                     bias: wgpu::DepthBiasState::default(),
                 }
             }),
@@ -720,6 +721,11 @@ impl Gpu {
             .flatten()
             .any(|t| t.blend.is_some());
         let blend_constant = blends.then_some(p.state.blend_constant);
+        let stencil_reference = p
+            .state
+            .depth
+            .and_then(|d| d.stencil)
+            .map(|s| u32::from(s.reference));
         let index_buffer = index
             .as_ref()
             .map(|(buffer, format, _, offset)| (buffer, *format, *offset));
@@ -775,9 +781,11 @@ impl Gpu {
         }
         let merges = mergeable
             && self.pass.as_ref().is_some_and(|open| {
-                open.pending
-                    .as_ref()
-                    .is_some_and(|d| d.continued_by(&call, &instanced))
+                stencil_reference.is_none_or(|r| open.set.stencil_reference == Some(r))
+                    && open
+                        .pending
+                        .as_ref()
+                        .is_some_and(|d| d.continued_by(&call, &instanced))
                     && open.set.holds(
                         [&groups.vs, &groups.fs],
                         &groups.offsets,
@@ -856,6 +864,12 @@ impl Gpu {
                     set.blend_constant = Some(constant);
                 }
             }
+            if let Some(reference) = stencil_reference {
+                if fresh(set.stencil_reference != Some(reference)) {
+                    pass.set_stencil_reference(reference);
+                    set.stencil_reference = Some(reference);
+                }
+            }
             if let Some((buffer, format, offset)) = index_buffer {
                 let now = Some((buffer.clone(), format));
                 if offset != 0 {
@@ -906,10 +920,7 @@ impl Gpu {
                 },
             )
             .collect();
-        let depth_load = match depth_target.as_ref().and_then(|t| self.take_clear(t)) {
-            Some(PendingClear::Depth(value)) => wgpu::LoadOp::Clear(value),
-            _ => wgpu::LoadOp::Load,
-        };
+        let depth_clear = depth_target.as_ref().and_then(|t| self.take_clear(t));
         let mut encoder = self.take_batch();
         // Copied in once per pass; draws joining it render on, and `end_pass` copies it back.
         if let Some((held, texture, size)) = &scratch {
@@ -967,16 +978,10 @@ impl Gpu {
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("draws"),
             color_attachments: &colour,
-            depth_stencil_attachment: depth_view.as_ref().map(|view| {
-                wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: depth_load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }
-            }),
+            depth_stencil_attachment: depth_view
+                .as_ref()
+                .zip(depth_target.as_ref())
+                .map(|(view, t)| crate::depth_attachment(view, t.format(), depth_clear)),
             timestamp_writes: self.render_timestamps(timed),
             occlusion_query_set: None,
             multiview_mask: None,
@@ -1125,17 +1130,14 @@ impl Gpu {
                         store: wgpu::StoreOp::Store,
                     },
                 }),
-                PendingClear::Depth(_) => None,
+                PendingClear::Depth { .. } => None,
             };
             let depth = match clear {
-                PendingClear::Depth(value) => Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(value),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
+                PendingClear::Depth { .. } => Some(crate::depth_attachment(
+                    &view,
+                    texture.format(),
+                    Some(clear),
+                )),
                 PendingClear::Colour(_) => None,
             };
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

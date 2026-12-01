@@ -219,6 +219,38 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 {
 }
 ";
 
+/// A stencil aspect drawn into another, one bit a draw since a fragment cannot write stencil:
+/// `bit` 0 replaces every texel's stencil with the reference, any other discards where the
+/// source lacks it, so a reference of all ones under a write mask of that bit sets it. Source
+/// texels are picked as `PACKED_DEPTH_WGSL`'s `fs_blit_depth` picks them.
+pub(crate) const COPY_STENCIL_WGSL: &str = "\
+@group(0) @binding(0) var src: texture_2d<u32>;
+struct Blit {
+  origin: vec2<f32>,
+  step: vec2<f32>,
+  first: vec2<f32>,
+  last: vec2<f32>,
+}
+@group(0) @binding(1) var<uniform> blit: Blit;
+override bit: u32;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+  let x = f32(i32(vertex) / 2) * 4.0 - 1.0;
+  let y = f32(i32(vertex) & 1) * 4.0 - 1.0;
+  return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4<f32>) {
+  let c = max(blit.origin + blit.step * (floor(position.xy) - blit.first), vec2<f32>(0.0));
+  let at = vec2<u32>(min(floor(c), blit.last));
+  if (bit != 0u && (textureLoad(src, at, 0).x & bit) == 0u) {
+    discard;
+  }
+}
+";
+
 /// A depth surface's values written as the red of a colour target.
 pub(crate) const DEPTH_TO_COLOUR_WGSL: &str = "\
 @group(0) @binding(0) var src: texture_depth_2d;
@@ -316,6 +348,17 @@ fn fs_blit(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
   let c = max(blit.origin + blit.step * (floor(position.xy) - blit.first), vec2<f32>(0.0));
   let at = vec2<u32>(min(floor(c), blit.last));
   let stencil = textureLoad(words, vec2<u32>(floor(position.xy) - blit.first), 0).x & 0xffu;
+  let word = stencil | (unorm24(textureLoad(depth, at, 0)) << 8u);
+  let bytes = unpack4x8unorm(word);
+  return select(bytes, bytes.zyxw, blit.bgra != 0u);
+}
+
+// `fs_blit` with `words` the source's stencil aspect, read where its depth is.
+@fragment
+fn fs_blit_held(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+  let c = max(blit.origin + blit.step * (floor(position.xy) - blit.first), vec2<f32>(0.0));
+  let at = vec2<u32>(min(floor(c), blit.last));
+  let stencil = textureLoad(words, at, 0).x & 0xffu;
   let word = stencil | (unorm24(textureLoad(depth, at, 0)) << 8u);
   let bytes = unpack4x8unorm(word);
   return select(bytes, bytes.zyxw, blit.bgra != 0u);

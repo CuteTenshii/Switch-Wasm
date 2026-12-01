@@ -6595,3 +6595,86 @@ fn the_point_coordinate_is_the_same_on_both_renderers() {
     );
     agrees_shading(point_coord, |_| {}, |h| h.triangle([0.0; 4]));
 }
+
+const STENCIL_ENABLE: u32 = 0x4E0;
+const STENCIL_FRONT_OP: u32 = 0x4E1;
+const STENCIL_FRONT_REF: u32 = 0x4E5;
+const CLEAR_STENCIL: u32 = 0x368;
+
+/// Test stencil with `func` against `reference`, running `ops` (fail, zfail, zpass), every mask
+/// all ones.
+fn stencil(h: &mut Harness, func: u32, reference: u32, ops: [u32; 3]) {
+    h.engine.regs.set(STENCIL_ENABLE, 1);
+    for (i, op) in ops.into_iter().enumerate() {
+        h.engine.regs.set(STENCIL_FRONT_OP + i as u32, op);
+    }
+    h.engine.regs.set(STENCIL_FRONT_OP + 3, func);
+    h.engine.regs.set(STENCIL_FRONT_REF, reference);
+    h.engine.regs.set(STENCIL_FRONT_REF + 1, 0xFF);
+    h.engine.regs.set(STENCIL_FRONT_REF + 2, 0xFF);
+}
+
+/// Give the depth surface stencil 7 on even texels and 0 on odd ones, under depth 0.5.
+fn checkered_stencil(h: &mut Harness) {
+    let target = h.engine.depth_target().unwrap().expect("bound");
+    let addr = target.addr;
+    let mut ctx = h.ctx();
+    for y in 0..target.height {
+        for x in 0..target.width {
+            let offset = target.layout.offset(x * 4, y, target.width * 4);
+            let stencil = if (x + y) % 2 == 0 { 7 } else { 0 };
+            ctx.write_u32(addr + u64::from(offset), 0x80_0000 << 8 | stencil)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_stencil_test_on_stencil_from_guest_memory_agrees() {
+    // GL codes: Equal, Less; Incr wrap, Invert, Replace.
+    for depth_func in [0x0207, 0x0201] {
+        agrees(|h| {
+            h.depth_target(depth_func);
+            checkered_stencil(h);
+            stencil(h, 0x0202, 7, [0x8507, 0x150A, 0x1E01]);
+            h.triangle([0.0, 1.0, 0.0, 1.0]);
+        });
+    }
+}
+
+#[test]
+fn stencil_cleared_and_written_on_the_device_is_tested_by_the_next_draw() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let frame = |h: &mut Harness, renderer: &mut dyn Renderer| {
+        h.depth_target(0x0207);
+        h.engine.regs.set(CLEAR_STENCIL, 3);
+        h.clear_stencil_with(renderer).expect("the stencil clear");
+        // Replace with 5 where the triangle lands, then draw only where it did not.
+        stencil(h, 0x0207, 5, [0x1E00, 0x1E00, 0x1E01]);
+        h.triangle([1.0, 0.0, 0.0, 1.0]);
+        h.draw_with(renderer).expect("the first draw");
+        stencil(h, 0x0205, 5, [0x1E00, 0x1E00, 0x1E02]);
+        h.write_vertex(0, [1.0, -1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        h.draw_with(renderer).expect("the second draw");
+    };
+    let mut h = Harness::new();
+    frame(&mut h, &mut Software);
+    let want = (h.target(), h.depth());
+    let mut h = Harness::new();
+    frame(&mut h, &mut gpu);
+    h.flush_with(&mut gpu);
+    let got = (h.target(), h.depth());
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the frame");
+    assert!(
+        want.1.iter().any(|w| w & 0xFF == 4),
+        "the second draw incremented"
+    );
+    assert_eq!(got.0, want.0, "the colour surface differs");
+    assert_eq!(got.1, want.1, "the depth surface differs");
+}

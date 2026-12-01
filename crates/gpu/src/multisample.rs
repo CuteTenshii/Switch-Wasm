@@ -20,7 +20,12 @@ impl Gpu {
         if state.grid.is_single() {
             return Ok(Render::Direct);
         }
+        // A companion is resampled from the surface's depth alone.
+        let stencil = state.depth.is_some_and(|d| d.stencil.is_some());
         if state.per_pixel_coverage {
+            if stencil {
+                return Err("a stencil test with coverage per pixel".into());
+            }
             // Every texel of a pixel's tile takes the same value, so a partial mask cannot apply.
             let all = (1u64 << state.samples) - 1;
             if u64::from(state.sample_mask) & all != all || state.alpha_to_coverage {
@@ -36,7 +41,7 @@ impl Gpu {
                 ),
                 None => None,
             },
-            depth.and_then(|d| d.depth_kind()).map(depth_texture_format),
+            depth.and_then(|d| depth_texture_format(&d, self.features())),
         ];
         // All attachments of a pass share one sample count.
         let offered = self.device_msaa
@@ -44,7 +49,7 @@ impl Gpu {
                 .into_iter()
                 .flatten()
                 .all(|format| self.samples_supported(format, state.samples));
-        if offered {
+        if offered && !stencil {
             return Ok(Render::Companion(Shape::Multisampled(state.samples)));
         }
         Ok(Render::Expanded)
@@ -201,7 +206,13 @@ impl Gpu {
         let pipeline = self.resample_pipeline(key)?;
         let layout = pipeline.get_bind_group_layout(0);
         let buffer = self.buffer("grid", &grid_bytes(grid), wgpu::BufferUsages::STORAGE);
-        let source = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let source = src.create_view(&wgpu::TextureViewDescriptor {
+            aspect: match key.depth {
+                true => wgpu::TextureAspect::DepthOnly,
+                false => wgpu::TextureAspect::All,
+            },
+            ..Default::default()
+        });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("resample"),
             layout: &layout,

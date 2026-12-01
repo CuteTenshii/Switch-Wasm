@@ -35,7 +35,9 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
         // Blending into 32-bit float targets.
         | wgpu::Features::FLOAT32_BLENDABLE
         // The debug panel's device time.
-        | wgpu::Features::TIMESTAMP_QUERY;
+        | wgpu::Features::TIMESTAMP_QUERY
+        // Stencil held beside 32-bit float depth.
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8;
     // Raise the storage buffer limit to the adapter's: a shader may read more than the guaranteed
     // eight banks. Sampled textures too, past 16, and storage textures past 4; samplers stay at
     // 16, which is all a browser gives, so textures share them past that (`Gpu::share_samplers`)
@@ -188,6 +190,8 @@ enum Shape {
 struct ClearKey {
     color: Option<wgpu::TextureFormat>,
     depth: Option<wgpu::TextureFormat>,
+    /// Which of the depth surface's parts the clear writes, depth then stencil.
+    depth_parts: (bool, bool),
     write_mask: [bool; 4],
 }
 
@@ -254,8 +258,14 @@ struct PipelineKey {
     target: Option<wgpu::TextureFormat>,
     /// Colour outputs 1 onward, `None` where unattached.
     extra_targets: Vec<Option<ExtraTargetKey>>,
-    /// Device depth format, whether depth is written, and the compare function.
-    depth: Option<(wgpu::TextureFormat, bool, state::Compare)>,
+    /// Device depth format, whether depth is written, the compare function, and the stencil
+    /// test with its reference zeroed, since the pass sets that.
+    depth: Option<(
+        wgpu::TextureFormat,
+        bool,
+        state::Compare,
+        Option<state::Stencil>,
+    )>,
     samples: u32,
     sample_mask: u64,
     alpha_to_coverage: bool,
@@ -554,7 +564,35 @@ struct OpenPass {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PendingClear {
     Colour(wgpu::Color),
-    Depth(f32),
+    /// Either part may be left alone.
+    Depth {
+        depth: Option<f32>,
+        stencil: Option<u32>,
+    },
+}
+
+/// A depth attachment's operations: a waiting clear's values, else what it holds, and its
+/// stencil kept only where the format has one.
+fn depth_attachment<'a>(
+    view: &'a wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    clear: Option<PendingClear>,
+) -> wgpu::RenderPassDepthStencilAttachment<'a> {
+    let (depth, stencil) = match clear {
+        Some(PendingClear::Depth { depth, stencil }) => (depth, stencil),
+        _ => (None, None),
+    };
+    wgpu::RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(wgpu::Operations {
+            load: depth.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+            store: wgpu::StoreOp::Store,
+        }),
+        stencil_ops: format.has_stencil_aspect().then_some(wgpu::Operations {
+            load: stencil.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+            store: wgpu::StoreOp::Store,
+        }),
+    }
 }
 
 /// One draw call: vertices or indices, the base vertex of an indexed one, and its instances.
@@ -654,6 +692,7 @@ struct PassState {
     scissor: Option<[u32; 4]>,
     viewport: Option<[f32; 6]>,
     blend_constant: Option<[f32; 4]>,
+    stencil_reference: Option<u32>,
 }
 
 impl PassState {
@@ -881,6 +920,8 @@ pub struct Gpu {
         std::collections::HashMap<Vec<wgpu::BindGroupLayoutEntry>, wgpu::BindGroupLayout>,
     /// Depth upload pipelines by depth format. See [`LOAD_DEPTH_WGSL`].
     depth_loaders: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// See [`builtin::COPY_STENCIL_WGSL`]: the clearing draw, then one a bit.
+    stencil_copiers: Vec<wgpu::RenderPipeline>,
     /// Depth to colour pipelines by colour format. See [`builtin::DEPTH_TO_COLOUR_WGSL`].
     depth_readers: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// See [`builtin::PACKED_DEPTH_WGSL`], by whether a held surface supplies the depth.
@@ -1576,23 +1617,29 @@ impl Renderer for Gpu {
                 .software
                 .clear_depth_stencil(engine, ctx, depth, stencil);
         }
-        // The device holds no stencil, so a stencil clear goes straight to guest memory.
-        if stencil {
+        // Without a stencil aspect the device holds no stencil, which stays in guest memory.
+        let held_stencil = Target::depth_surface(engine)?.is_some_and(|surface| {
+            convert::depth_texture_format(&surface, self.features())
+                .is_some_and(|format| format.has_stencil_aspect())
+        });
+        if stencil && !held_stencil {
             self.writing_guest_memory(ctx, |software, ctx| {
                 software.clear_depth_stencil(engine, ctx, false, true)
             })?;
         }
-        if !depth {
+        let stencil = stencil && held_stencil;
+        if !depth && !stencil {
             return Ok(());
         }
-        let attempt = self.clear_depth_here(engine, ctx);
+        let attempt = self.clear_depth_here(engine, ctx, depth, stencil);
         self.release_scratch();
         match attempt {
             Ok(()) => Ok(()),
             Err(why) => {
                 self.fall_back(why);
                 self.flush(ctx)?;
-                self.software.clear_depth_stencil(engine, ctx, true, false)
+                self.software
+                    .clear_depth_stencil(engine, ctx, depth, stencil)
             }
         }
     }

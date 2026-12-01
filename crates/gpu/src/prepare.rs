@@ -33,10 +33,10 @@ impl Gpu {
         let color = targets
             .color
             .filter(|_| engine.program(ShaderStage::Fragment).is_some());
-        // Attach depth only for draws that test or write it.
-        let uses_depth = state
-            .depth
-            .is_some_and(|d| d.write_enabled || d.compare != state::Compare::Always);
+        // Attach depth only for draws that test or write it, or test stencil.
+        let uses_depth = state.depth.is_some_and(|d| {
+            d.write_enabled || d.compare != state::Compare::Always || d.stencil.is_some()
+        });
         let depth = targets.depth.filter(|_| uses_depth);
         // A target every channel of which is masked off takes nothing, so a draw with depth to
         // render to leaves it unattached, free for its fragment stage to store to as an image.
