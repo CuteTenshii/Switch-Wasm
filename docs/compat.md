@@ -31,7 +31,7 @@ Every entry was measured on a MacBook Air (M4, 24 GB of RAM); speeds and frame r
 | Title | Status | How far it gets | Measured |
 |---|---|---|---|
 | `hbmenu.nro` | Menus | Its full menu, entry label included. | 2026-11-14 |
-| `NX-Shell.nro` | Menus | Its file browser, presenting steadily. It asks `sm` for command 65100 (an Atmosphère extension), which is unimplemented. | 2026-11-14 |
+| `NX-Shell.nro` | Menus | Its file browser, presenting steadily. | 2026-11-14 |
 | `JKSV.nro` | Menus | Its full UI. | 2026-11-14 |
 | `Checkpoint.nro` | Menus | Its full UI, text included. | 2026-11-14 |
 | `sysinfo.nro` | Menus | Its system information screen. | 2026-11-14 |

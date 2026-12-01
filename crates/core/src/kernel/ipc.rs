@@ -78,6 +78,146 @@ pub(crate) struct HipcHeader {
     pub recv_statics: u32,
 }
 
+/// The `sm` names this emulator answers, for `HasService`; sub-interfaces are not registered.
+const SM_SERVICES: &[&str] = &[
+    "acc:su",
+    "acc:u0",
+    "acc:u1",
+    "aoc:u",
+    "apm",
+    "apm:am",
+    "apm:p",
+    "apm:sys",
+    "appletAE",
+    "appletOE",
+    "audctl",
+    "audout:a",
+    "audout:d",
+    "audout:u",
+    "audren:u",
+    "bcat:a",
+    "bcat:m",
+    "bcat:s",
+    "bcat:u",
+    "bsd:s",
+    "bsd:u",
+    "btm:core",
+    "btm:sys",
+    "caps:a",
+    "clkrst",
+    "clkrst:i",
+    "csrng",
+    "erpt:c",
+    "erpt:r",
+    "es",
+    "fatal:p",
+    "fatal:u",
+    "friend:a",
+    "friend:m",
+    "friend:s",
+    "friend:u",
+    "friend:v",
+    "fsp-srv",
+    "gpio",
+    "hid",
+    "hid:dbg",
+    "hid:server",
+    "hid:sys",
+    "hwopus",
+    "lbl",
+    "ldn:m",
+    "ldn:u",
+    "ldr:ro",
+    "lm",
+    "lp2p:m",
+    "mii:e",
+    "mii:u",
+    "miiimg",
+    "mm:u",
+    "news:a",
+    "news:c",
+    "news:m",
+    "news:p",
+    "news:v",
+    "nfc:sys",
+    "nfp:sys",
+    "nfp:user",
+    "ngc:u",
+    "ngct:s",
+    "ngct:u",
+    "nifm:a",
+    "nifm:s",
+    "nifm:u",
+    "nim:eca",
+    "notif:a",
+    "notif:s",
+    "npns:s",
+    "npns:u",
+    "ns:am",
+    "ns:am2",
+    "ns:dev",
+    "ns:ec",
+    "ns:rid",
+    "ns:ro",
+    "ns:rt",
+    "ns:su",
+    "ns:vm",
+    "ns:web",
+    "nsd:a",
+    "nsd:u",
+    "ntc",
+    "nvdrv",
+    "nvdrv:a",
+    "nvdrv:s",
+    "nvdrv:t",
+    "olsc:s",
+    "ovln:rcv",
+    "ovln:snd",
+    "pctl",
+    "pctl:a",
+    "pctl:r",
+    "pctl:s",
+    "pcv",
+    "pdm:info",
+    "pdm:ntfy",
+    "pdm:qry",
+    "pl:s",
+    "pl:u",
+    "pm:bm",
+    "pm:dmnt",
+    "pm:info",
+    "pm:shell",
+    "prepo:a",
+    "prepo:a2",
+    "prepo:m",
+    "prepo:s",
+    "prepo:u",
+    "psc:m",
+    "psm",
+    "set",
+    "set:sys",
+    "sfdnsres",
+    "sm:",
+    "spl:",
+    "spl:es",
+    "spl:fs",
+    "spl:manu",
+    "spl:mig",
+    "spl:ssl",
+    "ssl",
+    "ssl:s",
+    "time:a",
+    "time:r",
+    "time:s",
+    "time:u",
+    "ts",
+    "usb:ds",
+    "usb:hs",
+    "vi:m",
+    "vi:s",
+    "vi:u",
+];
+
 impl Cpu {
     pub(crate) fn ipc_message_type(&self, tls: u64) -> u32 {
         self.mem.read_u32(tls).unwrap_or(0) & 0xFFFF
@@ -996,8 +1136,13 @@ impl Cpu {
                 self.write_ipc_response(tls, 0, &[handle], &[], &[])
             }
             Some(3) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            // Atmosphère's HasService(name) -> bool.
+            Some(65100) => {
+                let name_raw = self.mem.read_u64(self.ipc_request_data(tls)).unwrap_or(0);
+                let known = SM_SERVICES.contains(&self.u64_to_service_name(name_raw).as_str());
+                self.write_ipc_response(tls, 0, &[], &[u8::from(known)], &[])
+            }
             _ if self.ipc_is_control_request(tls) => self.write_ipc_response(tls, 0, &[], &[], &[]),
-            // Atmosphère's `HasService` (65100) included: an empty success leaves its bool unwritten.
             _ => self.unimplemented_command(tls, "sm:", cmd_id),
         }
     }
@@ -1809,11 +1954,17 @@ pub(crate) mod testing {
     }
 
     #[test]
-    fn sm_refuses_a_command_it_does_not_implement() {
-        // Atmosphère's `HasService("fsp-usb")`: an empty success left its bool unwritten.
-        let mut cpu = request(false, 65100, b"fsp-usb\0");
-        cpu.sm_request(TLS, Some(65100), 0).unwrap();
-        assert_ne!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+    fn sm_has_service_answers_only_for_services_it_implements() {
+        for (name, expected) in [
+            (&b"fsp-srv\0"[..], 1u8),
+            (b"fsp-usb\0", 0),
+            (b"tx\0\0\0\0\0\0", 0),
+        ] {
+            let mut cpu = request(false, 65100, name);
+            cpu.sm_request(TLS, Some(65100), 0).unwrap();
+            assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+            assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), expected, "{name:?}");
+        }
     }
 
     #[test]

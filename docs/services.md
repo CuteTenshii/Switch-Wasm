@@ -6,7 +6,7 @@ Section headings are paths under `crates/core/src/services/`; a heading that sta
 
 ## The services
 
-- **`sm:`** - `GetService` (1) hands out a handle for any name, an empty one included; a name with no implementation then gets fabricated replies (`kernel/ipc.rs` in [kernel.md](kernel.md)). Commands it does not implement are refused, Atmosphère's `HasService` (65100) included.
+- **`sm:`** - `GetService` (1) hands out a handle for any name, an empty one included; a name with no implementation then gets fabricated replies (`kernel/ipc.rs` in [kernel.md](kernel.md)). Atmosphère's `HasService` (65100) answers whether a name is one this emulator implements (`SM_SERVICES` in `kernel/ipc.rs`): NX-Shell's libusbhsfs asks about `fsp-usb` and `tx` and gets false. Other commands it does not implement are refused.
 - **`nvdrv`** - the real `INvDrvServices`, dispatched into `gpu::nvdrv`. Each fd belongs to the process that opened it: another process's ioctl or close is refused, and a process's files close when it ends, with their channels and address spaces.
 - **`hid`** is the negotiation, not the input: the data lives in a 256 KiB shared memory region the guest reads with no IPC per frame (`CreateAppletResource` → `GetSharedMemoryHandle`). The region is one console-wide `SharedPages` block every process maps, so input is written once and the Home Menu and a running applet read the same pad. The `Set*`/`Get*` pairs must read back.
 - **`pl:u`/`pl:s`** - the shared fonts; see `pl.rs` below.
