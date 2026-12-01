@@ -112,10 +112,9 @@ async function reportPanicContext(): Promise<void> {
 // Stops the loop for Stop without waiting for the slice; freeing the session ends it.
 export function abortRun(): void {
   aborted = true;
-  running = false;
+  loopEnded();
   dropKeyboard();
   dropErrors();
-  setRunButton(false);
 }
 
 $('btn-run').addEventListener('click', run);
