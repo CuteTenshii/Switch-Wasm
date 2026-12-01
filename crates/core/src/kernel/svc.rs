@@ -42,6 +42,8 @@ impl Cpu {
         self.horizon_syscall(imm)?;
         if let Some(ending) = self.process_ending.take() {
             self.end_process(self.pid, ending);
+        } else if !self.machine.cores.is_empty() {
+            self.send_home();
         }
         Ok(())
     }

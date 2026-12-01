@@ -265,6 +265,19 @@ impl Cpu {
         }
     }
 
+    /// After core 0 issued an `svc` for a thread pinned to other cores: run a thread of its
+    /// own and lend that one back, since its instructions here would cost core 0's clock.
+    pub(crate) fn send_home(&mut self) {
+        let away = self
+            .process()
+            .threads
+            .get(self.current_thread)
+            .is_some_and(|t| t.ready() && !self.runs_here(t));
+        if away && self.switch_to_next_runnable() {
+            self.service_cores();
+        }
+    }
+
     /// Whether core 0 may run `thread`: it waits on the kernel, its mask
     /// names core 0, or no other core it names is here to run it.
     pub(crate) fn runs_here(&self, thread: &ThreadContext) -> bool {
@@ -461,6 +474,53 @@ mod tests {
             2,
             "the ended process's translation ran"
         );
+    }
+
+    /// Core 0 running main in a loop, a priority-43 worker for core 1 that issues
+    /// `svc #0x1e` (GetSystemTick), and a core 1 that nothing serves.
+    fn pinned_worker() -> (Cpu, usize) {
+        const SPIN: u32 = 0x14000000; // b .
+        let mut cpu = Cpu::new();
+        cpu.mem.map(0x1000, &words(&[SPIN])).unwrap();
+        cpu.mem.map(0x1100, &words(&[0xd40003c1, SPIN])).unwrap();
+        cpu.mem.map_zero(0x10_0000, 0x1000).unwrap();
+        cpu.set_pc(0x1000);
+        let worker = cpu.create_thread(0x1100, 0, 0x10_1000, 43, 1);
+        assert!(cpu.start_thread(worker));
+        cpu.add_core();
+        let index = cpu
+            .process()
+            .threads
+            .iter()
+            .position(|t| t.handle == worker)
+            .unwrap();
+        (cpu, index)
+    }
+
+    /// Core 0 issues the `svc` a pinned thread handed back, then runs its own thread and
+    /// lends that one to its core again.
+    #[test]
+    fn a_pinned_thread_goes_home_after_its_svc() {
+        let (mut cpu, worker) = pinned_worker();
+        cpu.process_mut().threads[worker].kernel_pending = true;
+        assert!(cpu.switch_to_next_runnable());
+        assert_eq!(cpu.current_thread, worker);
+
+        cpu.step().unwrap();
+        assert_eq!(cpu.current_thread, 0, "the worker kept core 0");
+        assert!(cpu.process().threads[worker].lent);
+    }
+
+    /// A pinned thread on core 0 gives way to core 0's own thread, even a less urgent one.
+    #[test]
+    fn a_pinned_thread_yields_core_0_to_its_own_thread() {
+        let (mut cpu, worker) = pinned_worker();
+        cpu.process_mut().threads[worker].kernel_pending = true;
+        assert!(cpu.switch_to_next_runnable());
+        cpu.process_mut().threads[worker].kernel_pending = false;
+
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread, 0, "the worker kept core 0");
     }
 
     /// A thread made for core 1 runs there, beside core 0's, and their

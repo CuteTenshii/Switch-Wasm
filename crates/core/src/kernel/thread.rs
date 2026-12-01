@@ -368,7 +368,8 @@ impl Cpu {
         let current = self.current_thread;
         let still_runnable = self.process().threads[current].state == ThreadState::Runnable
             && !self.process().threads[current].paused;
-        if still_runnable {
+        // A thread pinned to other cores never keeps core 0 from one of its own.
+        if still_runnable && self.runs_here(&self.process().threads[current]) {
             if let Some((pid, next)) = self.pick_next() {
                 let other = &self.processes[&pid].threads[next];
                 if other.passed_over < STARVE_DECISIONS
@@ -385,40 +386,34 @@ impl Cpu {
     /// Next thread to run, as `(pid, index)`: a starved one first, then by priority,
     /// round-robin among equals across every process.
     pub(crate) fn pick_next(&self) -> Option<(u64, usize)> {
-        let order: Vec<(u64, usize)> = self
-            .processes
-            .iter()
-            .flat_map(|(&pid, process)| (0..process.threads.len()).map(move |i| (pid, i)))
-            .collect();
-        let count = order.len();
-        // The running thread is not a candidate, when it has a slot yet.
-        let (start, steps) = match order
-            .iter()
-            .position(|&at| at == (self.pid, self.current_thread))
-        {
-            Some(at) => (at, 1..count),
-            None => (0, 0..count),
-        };
-        let thread = |(pid, index): (u64, usize)| &self.processes[&pid].threads[index];
-        let mut best: Option<(u64, usize)> = None;
-        for step in steps {
-            let candidate = order[(start + step) % count];
-            let t = thread(candidate);
-            if !t.ready() || !self.runs_here(t) {
-                continue;
-            }
-            // Its own core would take the `svc` at once.
-            if t.kernel_pending {
-                return Some(candidate);
-            }
-            if t.passed_over >= STARVE_DECISIONS {
-                return Some(candidate);
-            }
-            if best.is_none_or(|b| t.priority < thread(b).priority) {
-                best = Some(candidate);
+        let running = (self.pid, self.current_thread);
+        // Round-robin position: the threads after the running one, then those before it.
+        let mut past_running = false;
+        let mut ordinal = 0usize;
+        let (mut due, mut due_at) = (None, (true, usize::MAX));
+        let (mut best, mut best_at) = (None, (u8::MAX, true, usize::MAX));
+        for (&pid, process) in &self.processes {
+            for (index, t) in process.threads.iter().enumerate() {
+                ordinal += 1;
+                if (pid, index) == running {
+                    past_running = true;
+                    continue;
+                }
+                if !t.ready() || !self.runs_here(t) {
+                    continue;
+                }
+                let at = (!past_running, ordinal);
+                // A kernel-pending thread's own core would take the `svc` at once.
+                if t.kernel_pending || t.passed_over >= STARVE_DECISIONS {
+                    if at < due_at {
+                        (due, due_at) = (Some((pid, index)), at);
+                    }
+                } else if (t.priority, at.0, at.1) < best_at {
+                    (best, best_at) = (Some((pid, index)), (t.priority, at.0, at.1));
+                }
             }
         }
-        best
+        due.or(best)
     }
 
     /// Count a passed-over decision against every runnable thread except `chosen`.
