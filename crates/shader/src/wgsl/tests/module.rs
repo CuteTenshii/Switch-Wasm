@@ -2468,3 +2468,84 @@ fn a_level_query_and_a_gradient_sample_name_their_level_functions() {
     );
     assert!(gradient.source.contains("vec3<f32>("));
 }
+
+/// The `bitcast<f32>(...)` arguments in `source` made only of literals with a NaN's or an
+/// infinity's bits, which WGSL rejects as constant expressions.
+fn constant_bitcasts(source: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices("bitcast<f32>(") {
+        let rest = &source[at + "bitcast<f32>(".len()..];
+        let mut depth = 1;
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let argument = &rest[..end];
+        let literal = argument
+            .replace("select", "")
+            .replace("true", "")
+            .replace("false", "")
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || "xu(), ".contains(c));
+        let non_finite = argument
+            .split(|c: char| "(), ".contains(c))
+            .filter_map(|word| word.strip_suffix('u'))
+            .filter_map(|n| match n.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => n.parse().ok(),
+            })
+            .any(|bits| !f32::from_bits(bits).is_finite());
+        if literal && non_finite {
+            found.push(argument);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_wide_point_module_bitcasts_no_constant() {
+    let p = program(&[(Op::Exit, ALWAYS)]);
+    let translated = translate(&p).unwrap();
+    let points = WidePoints {
+        viewport: [16.0f32, 8.0].map(f32::to_bits),
+        size: 3.0f32.to_bits(),
+        from_program: true,
+        instance: 0,
+    };
+    for stage in [Stage::Vertex, Stage::Fragment] {
+        let mut layout = Layout::of(&translated, stage);
+        layout.wide_points = Some(points);
+        let source = module(&translated, stage, &layout).unwrap();
+        assert_eq!(constant_bitcasts(&source), Vec::<&str>::new(), "{source}");
+    }
+}
+
+/// A NaN `PointSize` is written as the one pixel it draws, and an infinite one as a width
+/// past any target's: WGSL has no literal for either.
+#[test]
+fn a_non_finite_point_size_is_written_as_a_finite_width() {
+    let p = program(&[(Op::Exit, ALWAYS)]);
+    let translated = translate(&p).unwrap();
+    for (size, want) in [
+        (f32::NAN, "let point_size = 1.0;"),
+        (f32::INFINITY, "let point_size = 1e30;"),
+        (f32::NEG_INFINITY, "let point_size = -1e30;"),
+    ] {
+        let mut layout = Layout::of(&translated, Stage::Vertex);
+        layout.wide_points = Some(WidePoints {
+            viewport: [16.0f32, 8.0].map(f32::to_bits),
+            size: size.to_bits(),
+            from_program: false,
+            instance: 0,
+        });
+        let source = module(&translated, Stage::Vertex, &layout).unwrap();
+        assert!(source.contains(want), "{size}: {source}");
+    }
+}

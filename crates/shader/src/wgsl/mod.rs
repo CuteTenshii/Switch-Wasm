@@ -27,8 +27,8 @@ mod texture;
 use emitter::Emitter;
 pub use layout::{
     ComputeShape, Coverage, Crop, Fold, Global, ImageBinding, Layout, Stage, StorageFormat,
-    StorageNumeric, TextureBinding, WordImage, WordPack, CONSTANTS_BINDING, CONSTANT_BANKS,
-    GLOBAL_BINDING, IDENTITY_SWIZZLE, IMAGE_BINDING,
+    StorageNumeric, TextureBinding, WidePoints, WordImage, WordPack, CONSTANTS_BINDING,
+    CONSTANT_BANKS, GLOBAL_BINDING, IDENTITY_SWIZZLE, IMAGE_BINDING,
 };
 pub use module::module;
 

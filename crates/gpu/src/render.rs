@@ -27,6 +27,12 @@ impl Gpu {
         if p.count == 0 {
             return Ok(());
         }
+        // A wide point is an instance, and an indirect draw's count is not known here.
+        if p.state.wide_points.is_some()
+            && (self.indirect.is_some() || p.uploads.indirect_index.is_some())
+        {
+            return Err("an indirect draw of points wider than a pixel".into());
+        }
         let target = match p.color {
             Some(color) => Some(
                 held_attachment_format(self.features(), color.format)
@@ -156,6 +162,8 @@ impl Gpu {
         // An assembled topology is always `u32` indices.
         let draw_index_format = match &p.assembled {
             Some(_) => Some(wgpu::IndexFormat::Uint32),
+            // Wide points read their vertices by instance, gathered by index in `vertex_feeds`.
+            None if p.state.wide_points.is_some() => None,
             None => p.uploads.index.as_ref().map(|i| index_format(i.format)),
         };
         // WebGPU requires the strip index format on strip pipelines and forbids it otherwise.
@@ -464,6 +472,7 @@ impl Gpu {
                 *base,
                 0,
             )),
+            None if p.state.wide_points.is_some() => None,
             None => match (p.uploads.index.as_ref(), p.uploads.indirect_index) {
                 // An indirect draw's indices, left in guest memory: kept in their pool's window.
                 (Some(index), Some((addr, _))) => {
@@ -749,11 +758,16 @@ impl Gpu {
                 (pipeline, rect)
             })
             .collect();
-        // One instance, numbered so `instance_index` matches `gl_InstanceID`.
+        // One instance, numbered so `instance_index` matches `gl_InstanceID`; or a square's
+        // four corners an instance per wide point, whose shader is given `gl_InstanceID`.
+        let (count, instances) = match p.state.wide_points {
+            Some(_) => (4, 0..p.count),
+            None => (p.count, p.instance..p.instance + 1),
+        };
         let mut call = crate::DrawCall {
-            count: p.count,
+            count,
             base_vertex: index.as_ref().map(|(_, _, base, _)| *base),
-            instances: p.instance..p.instance + 1,
+            instances,
             instanced: Vec::new(),
             recipe: None,
             indirect: indirect.clone(),
@@ -762,7 +776,8 @@ impl Gpu {
         // instanced arrays' elements laid out after the earlier instances'.
         let max_stride = u64::from(self.device_limits.max_vertex_buffer_array_stride);
         let mut instanced = Vec::new();
-        let mut mergeable = passes.len() == 1 && indirect.is_none();
+        let mut mergeable =
+            passes.len() == 1 && indirect.is_none() && p.state.wide_points.is_none();
         for (slot, b) in bound.iter().enumerate() {
             if b.step != wgpu::VertexStepMode::Instance {
                 continue;
@@ -1284,6 +1299,16 @@ fn vertex_feeds(
     let mut feeds: Vec<Feed> = Vec::new();
     // The array each feed reads, while feeds are not folded together.
     let mut feed_arrays: Vec<Option<&state::VertexBuffer>> = Vec::new();
+    let wide_points = p.state.wide_points.is_some();
+    // An indexed draw of wide points reads each point's vertex as an instance, so its
+    // per-vertex arrays are gathered into point order: each index's element of the upload,
+    // which starts at the lowest.
+    let gathered: Option<Vec<u32>> = p
+        .uploads
+        .index
+        .as_ref()
+        .filter(|_| wide_points)
+        .map(|index| index.indices().iter().map(|i| i - index.lowest).collect());
     for buffer in &p.state.vertex_buffers {
         let attributes: Vec<wgpu::VertexAttribute> = buffer
             .attributes
@@ -1309,15 +1334,18 @@ fn vertex_feeds(
             state::StepMode::Instance => 0,
             state::StepMode::Vertex => u64::from(buffer.stride),
         };
-        // Metal drops a vertex whose stride runs past the end of the buffer.
         let mut bytes = std::borrow::Cow::Borrowed(&upload.bytes[..]);
+        if let (Some(indices), true) = (&gathered, stride != 0) {
+            bytes = std::borrow::Cow::Owned(gather_elements(upload, indices)?);
+        }
+        // Metal drops a vertex whose stride runs past the end of the buffer.
         let whole = bytes.len().next_multiple_of(stride.max(1) as usize);
         if whole != bytes.len() {
             bytes.to_mut().resize(whole, 0);
         }
         let step = match buffer.step {
-            state::StepMode::Instance => wgpu::VertexStepMode::Instance,
-            state::StepMode::Vertex => wgpu::VertexStepMode::Vertex,
+            state::StepMode::Vertex if !wide_points => wgpu::VertexStepMode::Vertex,
+            _ => wgpu::VertexStepMode::Instance,
         };
         let read = upload.addr..upload.addr + upload.inside;
         for (bytes, attributes, shift, part_stride) in
@@ -1326,6 +1354,7 @@ fn vertex_feeds(
             let (bytes, widened) = crate::aligned_stride(bytes, part_stride);
             // Widening moves every element but the first.
             let origin = shift
+                .filter(|_| gathered.is_none() || stride == 0)
                 .filter(|_| widened == stride || bytes.len() <= stride as usize)
                 .map(|shift| (upload.addr + shift, upload.inside.saturating_sub(shift)));
             feeds.push(Feed {
@@ -1371,4 +1400,25 @@ fn vertex_feeds(
         });
     }
     Ok((feeds, feed_arrays))
+}
+
+/// The elements of `upload` at `elements`, in their order.
+fn gather_elements(
+    upload: &switch_core::gpu::upload::VertexUpload,
+    elements: &[u32],
+) -> std::result::Result<Vec<u8>, String> {
+    let stride = upload.stride as usize;
+    let mut out = Vec::with_capacity(elements.len() * stride);
+    for &element in elements {
+        let at = element as usize * stride;
+        // The array's last element may be cut short where the attributes end.
+        let element = upload
+            .bytes
+            .get(at..)
+            .ok_or("a wide point's index past its vertex upload")?;
+        let element = &element[..stride.min(element.len())];
+        out.extend_from_slice(element);
+        out.resize(out.len().next_multiple_of(stride), 0);
+    }
+    Ok(out)
 }

@@ -6407,28 +6407,6 @@ fn a_point_lands_on_the_same_pixel_on_both_renderers() {
     });
 }
 
-/// WebGPU draws every point a pixel wide, so a wider one is the rasterizer's.
-#[test]
-fn a_point_wider_than_a_pixel_falls_back_to_the_rasterizer() {
-    let Some((_serial, mut gpu)) = device() else {
-        return;
-    };
-    let build = |renderer: &mut dyn Renderer| {
-        let mut h = Harness::new();
-        h.engine.regs.set(0x546, 3.0f32.to_bits());
-        h.write_vertex(0, at_window(5.5, 2.5), [1.0, 0.0, 0.0, 1.0]);
-        points(&mut h, 1);
-        h.draw_with(renderer).expect("the draw");
-        h.flush_with(renderer);
-        h.target()
-    };
-    let want = build(&mut Software);
-    let before = gpu.fallbacks;
-    let got = build(&mut gpu);
-    assert_eq!(gpu.fallbacks, before + 1, "the device drew a wide point");
-    assert_eq!(got, want);
-}
-
 /// A fragment program whose header maps no output writes no colour on either renderer.
 #[test]
 fn a_fragment_program_mapping_no_output_writes_no_colour_on_either_renderer() {
@@ -6839,4 +6817,77 @@ fn a_compressed_texture_over_a_held_integer_target_reads_its_words_as_blocks() {
     let _ = gpu.device.poll(wgpu::PollType::Poll);
     assert_eq!(gpu.device_error(), None, "the device rejected the pass");
     assert_eq!(got, want);
+}
+
+/// Three points of three colours, one hanging off the target's corner. No square edge of the
+/// widths drawn lies on a pixel centre, where the renderers break ties apart.
+fn three_points(h: &mut Harness, count: u32) {
+    h.write_vertex(0, at_window(5.25, 2.75), [1.0, 0.0, 0.0, 1.0]);
+    h.write_vertex(1, at_window(0.25, 7.25), [0.0, 1.0, 0.0, 1.0]);
+    h.write_vertex(2, at_window(12.25, 4.25), [0.0, 0.0, 1.0, 1.0]);
+    h.engine.last_draw.primitive = 0;
+    h.engine.last_draw.count = count;
+}
+
+/// Points as wide as `PointSize` says, odd widths centred on a pixel and even ones on a
+/// corner, are the squares the rasterizer draws, on the device.
+#[test]
+fn wide_points_draw_the_rasterizers_squares() {
+    for size in [3.0f32, 2.0, 0.25] {
+        agrees(|h| {
+            three_points(h, 3);
+            h.engine.regs.set(0x546, size.to_bits());
+        });
+    }
+}
+
+/// A point the vertex program sizes is as wide as it says once `PointSizeAttribute` is set.
+#[test]
+fn a_point_the_program_sizes_is_as_wide_on_the_device() {
+    agrees(|h| {
+        h.set_vertex_shader(&testing::point_size_vertex_shader(3.0));
+        three_points(h, 3);
+        h.engine.regs.set(0x644, 1);
+    });
+}
+
+/// An indexed draw of wide points draws each index's vertex, in index order.
+#[test]
+fn an_indexed_draw_of_wide_points_draws_each_indexed_vertex() {
+    agrees(|h| {
+        three_points(h, 2);
+        h.engine.regs.set(0x546, 3.0f32.to_bits());
+        let indices = h.base + 0x3000;
+        let mut ctx = h.ctx();
+        for (i, index) in [2u16, 0].into_iter().enumerate() {
+            ctx.write_run(indices + i as u64 * 2, &index.to_le_bytes())
+                .unwrap();
+        }
+        let end = indices + 3;
+        for (reg, value) in [
+            (0x5F2, (indices >> 32) as u32),
+            (0x5F3, indices as u32),
+            (0x5F4, (end >> 32) as u32),
+            (0x5F5, end as u32),
+        ] {
+            h.engine.regs.set(reg, value);
+        }
+        h.engine.last_draw.indexed = true;
+        h.engine.last_draw.index_format = 1;
+    });
+}
+
+/// A wide point's fragments read `gl_PointCoord` across its square as the rasterizer's do.
+#[test]
+fn a_wide_point_feeds_its_fragments_the_rasterizers_point_coordinates() {
+    agrees_shading(
+        || Harness::with_fragment_shader(testing::point_coord_fragment_shader()),
+        |_| {},
+        |h| {
+            h.write_vertex(0, at_window(8.0, 4.0), [0.0; 4]);
+            h.engine.last_draw.primitive = 0;
+            h.engine.last_draw.count = 1;
+            h.engine.regs.set(0x546, 4.0f32.to_bits());
+        },
+    );
 }

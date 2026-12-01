@@ -7,8 +7,8 @@ use crate::gpu::engine::threed::{
     BlendTarget, CullState, DepthLayout, DepthState, Engine3D, RenderTarget, StencilFace,
     StencilState, VertexArray, ViewportTransform,
 };
-// Re-exported for backends reading `Pipeline::scissor`.
-pub use crate::gpu::engine::threed::ScissorRect;
+// Re-exported for backends reading `Pipeline::scissor` and `Pipeline::wide_points`.
+pub use crate::gpu::engine::threed::{PointSize, ScissorRect};
 use crate::gpu::raster::Primitive;
 use crate::gpu::surface::{ColorFormat, SampleGrid};
 use std::fmt;
@@ -20,8 +20,6 @@ pub enum Unsupported {
     /// A topology WebGPU lacks and that is not assembled into triangles (line loops);
     /// fans, quads and polygons go through [`Pipeline::expand`].
     Topology(Primitive),
-    /// Points wider than a pixel, or as wide as the vertex program says: WebGPU's are one pixel.
-    PointSize,
     /// Lines wider than a pixel: WebGPU's are one pixel.
     LineWidth,
     /// A blend factor with no equivalent, or an unknown code.
@@ -58,7 +56,6 @@ impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unsupported::Topology(primitive) => write!(f, "no topology for {primitive:?}"),
-            Unsupported::PointSize => write!(f, "points wider than a pixel"),
             Unsupported::LineWidth => write!(f, "lines wider than a pixel"),
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
@@ -500,6 +497,9 @@ pub struct Pipeline {
     pub topology: Topology,
     /// The requested topology when it becomes a triangle list by index rewriting.
     pub expand: Option<Primitive>,
+    /// Points wider than a pixel, or as wide as the vertex program says, which WebGPU draws
+    /// only one pixel wide: each is drawn as a square, a [`Topology::TriangleStrip`] instance.
+    pub wide_points: Option<PointSize>,
     pub front_face: FrontFace,
     pub cull: Cull,
     /// Colour target 0, or `None` for a depth-only pass.
@@ -629,12 +629,13 @@ impl Pipeline {
 
         let (vertex_buffers, fixed_attributes) = vertex_buffers(engine)?;
 
-        let (topology, expand) = topology(primitive)?;
-        if primitive == Primitive::Points {
-            let size = engine.point_size();
-            if size.from_program || size.fixed > 1.0 {
-                return Err(Unsupported::PointSize);
-            }
+        let (mut topology, expand) = topology(primitive)?;
+        let size = engine.point_size();
+        let wide_points = (primitive == Primitive::Points
+            && (size.from_program || size.fixed > 1.0))
+            .then_some(size);
+        if wide_points.is_some() {
+            topology = Topology::TriangleStrip;
         }
         if matches!(primitive, Primitive::Lines | Primitive::LineStrip) && engine.line_width() > 1.0
         {
@@ -643,6 +644,7 @@ impl Pipeline {
         Ok(Pipeline {
             topology,
             expand,
+            wide_points,
             // Facing is judged in window space like `raster::culls`, so it carries over.
             front_face: if cull.front_ccw {
                 FrontFace::Ccw
@@ -651,8 +653,8 @@ impl Pipeline {
             },
             cull: match (cull.enabled, cull.cull_front, cull.cull_back) {
                 (false, _, _) | (_, false, false) => Cull::None,
-                // Culling applies to triangles only.
-                (_, true, true) if !primitive.is_triangles() => Cull::None,
+                // Culling applies to triangles only, not the squares wide points are drawn as.
+                _ if !primitive.is_triangles() => Cull::None,
                 (_, true, true) => {
                     // A draw that culls both faces draws nothing, which WebGPU can't say;
                     // see [`culls_every_triangle`].

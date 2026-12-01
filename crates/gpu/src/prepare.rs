@@ -15,7 +15,7 @@ use switch_core::gpu::upload::{Banks, Cached, Target, Targets, TexturePools, Upl
 use switch_shader::attribute::AttributeBase;
 use switch_shader::compiled::Compiled;
 use switch_shader::texture::TextureSlot;
-use switch_shader::wgsl::{self, Coverage, Layout, Stage, Translation};
+use switch_shader::wgsl::{self, Coverage, Layout, Stage, Translation, WidePoints};
 
 /// Triangle list indices as little-endian `u32` bytes, and the base vertex.
 type Assembled = (Arc<[u8]>, i32);
@@ -205,6 +205,24 @@ impl Gpu {
         vs_layout.flip_y = !state.viewport.flip_y;
         vs_layout.depth_minus_one_to_one = state.viewport.depth_minus_one_to_one();
         vs_layout.window_coordinates = state.viewport.window_coordinates;
+        if let Some(size) = state.wide_points {
+            // The square's corner is one more varying.
+            let limit = limits.max_inter_stage_shader_variables as usize;
+            if vs_layout.varyings.len() >= limit {
+                return Err(format!(
+                    "points wider than a pixel with {} varyings, the device's limit",
+                    vs_layout.varyings.len()
+                ));
+            }
+            let points = Some(WidePoints {
+                viewport: [state.viewport.width, state.viewport.height].map(f32::to_bits),
+                size: size.fixed.to_bits(),
+                from_program: size.from_program,
+                instance: engine.instance_id(),
+            });
+            vs_layout.wide_points = points;
+            fs_layout.wide_points = points;
+        }
         // On the expanded route the shader applies the sample mask and alpha-to-coverage.
         if render == Render::Expanded {
             fs_layout.coverage = Some(Coverage {

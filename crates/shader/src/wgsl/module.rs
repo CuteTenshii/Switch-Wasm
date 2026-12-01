@@ -4,7 +4,7 @@ use super::layout::{
     attribute_scalar, unpack_1010102, Coverage, Crop, Fold, Global, Layout, Stage, StorageNumeric,
     TextureBinding, Update, WordImage, WordPack, ATOMS, ATTRIBUTE_WORDS, CONSTANTS_BINDING,
     CONSTANT_BANKS, FRONT_FACING, GENERIC_BASE, GENERIC_STRIDE, GLOBAL_BINDING, IDENTITY_SWIZZLE,
-    INSTANCE_ID, POINT_COORD, POSITION, TEXTURE_BINDING, VERTEX_ID,
+    INSTANCE_ID, POINT_COORD, POINT_SIZE, POSITION, TEXTURE_BINDING, VERTEX_ID,
 };
 use super::{Translation, Unsupported};
 use crate::attribute::AttributeBase;
@@ -444,9 +444,20 @@ fn attribute_and_constant_functions(out: &mut String, layout: &Layout) {
     out.push_str(&format!(
         "fn attrIn(offset: u32) -> f32 {{ return attr_in[(offset >> 2u) & {mask}u]; }}\n"
     ));
-    out.push_str(&format!(
-        "fn attrOut(offset: u32, value: f32) {{ attr_out[(offset >> 2u) & {mask}u] = value; }}\n\n"
-    ));
+    if layout.wide_points.is_some_and(|points| points.from_program) {
+        out.push_str(&format!(
+            "var<private> point_size_written: bool;\n\n\
+             fn attrOut(offset: u32, value: f32) {{\n  \
+             let word = (offset >> 2u) & {mask}u;\n  \
+             attr_out[word] = value;\n  \
+             point_size_written = point_size_written || word == {}u;\n}}\n\n",
+            POINT_SIZE / 4
+        ));
+    } else {
+        out.push_str(&format!(
+            "fn attrOut(offset: u32, value: f32) {{ attr_out[(offset >> 2u) & {mask}u] = value; }}\n\n"
+        ));
+    }
 
     // An unbound bank, or a read past the end of one, is zero; a branch here doubled the
     // driver's compile of large vertex shaders (docs/gpu-backend.md).
@@ -1214,6 +1225,9 @@ fn vertex_entry(layout: &Layout) -> String {
             layout.sampling(*slot)
         ));
     }
+    if layout.wide_points.is_some() {
+        out.push_str(&point_coord_member(layout));
+    }
     out.push_str("}\n\n@vertex\nfn vs_main(\n");
     if !layout.attributes.is_empty() {
         out.push_str("  input: VertexInput,\n");
@@ -1223,8 +1237,13 @@ fn vertex_entry(layout: &Layout) -> String {
          \x20 @builtin(instance_index) instance: u32,\n\
          ) -> VertexOutput {\n",
     );
+    // A wide point's instance index numbers the point and its vertex index names the corner.
+    let (instance, vertex) = match layout.wide_points {
+        Some(points) => (format!("{}u", points.instance), "instance"),
+        None => ("instance".to_string(), "vertex"),
+    };
     out.push_str(&format!(
-        "  attr_in[{}u] = bitcast<f32>(instance);\n  attr_in[{}u] = bitcast<f32>(vertex);\n",
+        "  attr_in[{}u] = bitcast<f32>({instance});\n  attr_in[{}u] = bitcast<f32>({vertex});\n",
         INSTANCE_ID / 4,
         VERTEX_ID / 4
     ));
@@ -1289,6 +1308,9 @@ fn vertex_entry(layout: &Layout) -> String {
         out.push_str("  // negative viewport height to mirror it with.\n");
         out.push_str("  out.position.y = -out.position.y;\n");
     }
+    if let Some(points) = layout.wide_points {
+        out.push_str(&wide_point_corner(points));
+    }
     if !layout.varyings.is_empty() {
         // The fragment stage receives value/w.
         out.push_str("  let over_w = 1.0 / out.position.w;\n");
@@ -1301,6 +1323,47 @@ fn vertex_entry(layout: &Layout) -> String {
     }
     out.push_str("  return out;\n}\n");
     out
+}
+
+/// The interpolated corner of a wide point's square, after the varyings.
+fn point_coord_member(layout: &Layout) -> String {
+    format!(
+        "  @location({}) @interpolate(linear) point_coord: vec2<f32>,\n",
+        layout.varyings.len()
+    )
+}
+
+/// Moves the vertex to its corner of the square `points` draws it as, centred on it and as wide
+/// in window pixels as `raster`'s: at least one pixel, and one for a NaN.
+fn wide_point_corner(points: super::WidePoints) -> String {
+    // WGSL has no NaN or infinite literal; a NaN width draws one pixel, and past any target's
+    // size a wider square covers nothing more.
+    let size = f32::from_bits(points.size);
+    let size = format!(
+        "{:?}",
+        if size.is_nan() {
+            1.0
+        } else {
+            size.clamp(-1e30, 1e30)
+        }
+    );
+    let size = if points.from_program {
+        format!(
+            "select({size}, attr_out[{}u], point_size_written)",
+            POINT_SIZE / 4
+        )
+    } else {
+        size
+    };
+    let [width, height] = points.viewport.map(f32::from_bits);
+    format!(
+        "  let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));\n  \
+         let point_size = {size};\n  \
+         let point_width = select(1.0, point_size, point_size >= 1.0);\n  \
+         out.position.x += (corner.x * 2.0 - 1.0) * point_width / {width:?} * out.position.w;\n  \
+         out.position.y += (1.0 - corner.y * 2.0) * point_width / {height:?} * out.position.w;\n  \
+         out.point_coord = corner;\n"
+    )
 }
 
 fn fragment_entry(translated: &Translation, layout: &Layout) -> String {
@@ -1370,6 +1433,9 @@ fn fragment_entry(translated: &Translation, layout: &Layout) -> String {
             layout.sampling(*slot)
         ));
     }
+    if layout.wide_points.is_some() {
+        out.push_str(&point_coord_member(layout));
+    }
     out.push_str("}\n\n");
     let targets = layout.targets;
     if targets > 1 {
@@ -1415,15 +1481,26 @@ fn fragment_entry(translated: &Translation, layout: &Layout) -> String {
         .coverage
         .as_ref()
         .map_or((1, 1), |c| (c.samples_x, c.samples_y));
-    // `a[0x3fc]`: all ones on a front face, as the rasterizer seeds it.
+    // `a[0x3fc]`: all ones on a front face, as the rasterizer seeds it; a point faces front,
+    // its all-ones NaN bound to a `let` since WGSL rejects one as a constant expression.
+    let front = match layout.wide_points {
+        Some(_) => {
+            out.push_str("  let front_bits = 0xffffffffu;\n");
+            "front_bits"
+        }
+        None => "select(0u, 0xffffffffu, input.front)",
+    };
     out.push_str(&format!(
-        "  attr_in[{}u] = bitcast<f32>(select(0u, 0xffffffffu, input.front));\n",
+        "  attr_in[{}u] = bitcast<f32>({front});\n",
         FRONT_FACING / 4
     ));
-    // `gl_PointCoord`: the centre, as the rasterizer seeds it for all but a point wider
-    // than a pixel, which the device never draws.
+    // `gl_PointCoord`: across a wide point's square from its upper left, else the centre.
+    let (s, t) = match layout.wide_points {
+        Some(_) => ("input.point_coord.x", "input.point_coord.y"),
+        None => ("0.5", "0.5"),
+    };
     out.push_str(&format!(
-        "  attr_in[{}u] = 0.5;\n  attr_in[{}u] = 0.5;\n",
+        "  attr_in[{}u] = {s};\n  attr_in[{}u] = {t};\n",
         POINT_COORD / 4,
         POINT_COORD / 4 + 1
     ));

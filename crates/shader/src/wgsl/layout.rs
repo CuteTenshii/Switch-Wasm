@@ -17,6 +17,20 @@ pub struct Global {
     pub base: u32,
 }
 
+/// Points drawn as squares of window pixels, one instance of a four-vertex strip each, whose
+/// vertex index names the corner and whose instance index numbers the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidePoints {
+    /// The viewport's width and height in window pixels, as `f32` bits.
+    pub viewport: [u32; 2],
+    /// The width in pixels where the program writes none, as `f32` bits.
+    pub size: u32,
+    /// Whether a width the vertex program writes replaces [`WidePoints::size`].
+    pub from_program: bool,
+    /// The draw's `gl_InstanceID`.
+    pub instance: u32,
+}
+
 /// Which pipeline stage a module is built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -91,6 +105,8 @@ pub struct Layout {
     pub window_height: Option<u32>,
     /// Set by the backend for a compute module.
     pub compute: Option<ComputeShape>,
+    /// Set by the backend for a draw of wide points, in both stages.
+    pub wide_points: Option<WidePoints>,
 }
 
 /// Per-sample coverage for an expanded multisample surface: sample mask and
@@ -290,6 +306,8 @@ pub(super) const POSITION: usize = 0x70;
 pub(super) const FRONT_FACING: usize = 0x3fc;
 /// `gl_PointCoord`'s s, then t (Eden's `PointSpriteS` and `PointSpriteT`).
 pub(super) const POINT_COORD: usize = 0x2e0;
+/// `gl_PointSize`, the width a vertex program gives its point.
+pub(super) const POINT_SIZE: usize = 0x6c;
 /// `InstanceId` then `VertexId`.
 pub(super) const INSTANCE_ID: usize = 0x2f8;
 pub(super) const VERTEX_ID: usize = 0x2fc;
@@ -443,6 +461,7 @@ impl Layout {
             coverage: None,
             window_height: None,
             compute: None,
+            wide_points: None,
         }
     }
 
