@@ -565,6 +565,84 @@ fn report_semaphore_release_writes_the_payload() {
 }
 
 #[test]
+fn a_counter_report_overwrites_its_slot_with_the_count_and_a_timestamp() {
+    let mut h = Harness::new(0x1000);
+    let base = h.base;
+    let mut engine = Engine3D::new();
+    engine
+        .regs
+        .set(REPORT_SEMAPHORE_OFFSET, (base >> 32) as u32);
+    engine.regs.set(REPORT_SEMAPHORE_OFFSET + 1, base as u32);
+    engine.regs.set(REPORT_SEMAPHORE_PAYLOAD, 0x1234_5678);
+    h.mem.write_u64(0x3000_0000, u64::MAX).unwrap();
+    h.mem.write_u64(0x3000_0008, u64::MAX).unwrap();
+    h.mem.write_u32(0x3000_0010, u32::MAX).unwrap();
+    h.stats.submissions = 9;
+
+    const REPORT_ONLY: u32 = 2;
+    const SAMPLES_PASSED: u32 = 21 << 23;
+    let mut ctx = h.ctx();
+    engine
+        .write(
+            REPORT_SEMAPHORE,
+            REPORT_ONLY | SAMPLES_PASSED,
+            true,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        h.mem.read_u64(0x3000_0000).unwrap(),
+        0,
+        "counter, not payload"
+    );
+    assert_eq!(h.mem.read_u64(0x3000_0008).unwrap(), 9, "timestamp");
+    assert_eq!(
+        h.mem.read_u32(0x3000_0010).unwrap(),
+        u32::MAX,
+        "past the report"
+    );
+
+    h.mem.write_u64(0x3000_0000, u64::MAX).unwrap();
+    let mut ctx = h.ctx();
+    engine
+        .write(
+            REPORT_SEMAPHORE,
+            REPORT_ONLY | SAMPLES_PASSED | (1 << 28),
+            true,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        h.mem.read_u64(0x3000_0000).unwrap(),
+        0xFFFF_FFFF_0000_0000,
+        "one word"
+    );
+}
+
+#[test]
+fn a_condition_on_two_counter_reports_sees_equal_counts() {
+    let (mut h, mut engine) = conditional_target([5, 7], [6, 7]);
+    let at = h.base + CONDITION_AT;
+    let mut ctx = h.ctx();
+    for slot in [0, 16] {
+        let at = at + slot;
+        engine.regs.set(REPORT_SEMAPHORE_OFFSET, (at >> 32) as u32);
+        engine.regs.set(REPORT_SEMAPHORE_OFFSET + 1, at as u32);
+        engine
+            .write(REPORT_SEMAPHORE, 2 | (21 << 23), true, &mut ctx)
+            .unwrap();
+    }
+    assert!(
+        !clears_under(&mut h, &mut engine, 4),
+        "not-equal skips equal counts"
+    );
+    assert!(
+        clears_under(&mut h, &mut engine, 3),
+        "equal runs on equal counts"
+    );
+}
+
+#[test]
 fn syncpt_action_increments_the_counter() {
     let mut h = Harness::new(0x1000);
     let mut engine = Engine3D::new();

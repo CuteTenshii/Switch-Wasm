@@ -174,21 +174,29 @@ impl Engine3D {
         Ok(())
     }
 
-    /// `SetReportSemaphore`: the 3D class's fence release.
+    /// `SetReportSemaphore`: a fence release, or a counter report of 16 bytes (the counter, then a
+    /// timestamp), or the counter alone when the structure is one word.
     fn report_semaphore(&mut self, arg: u32, ctx: &mut ExecCtx) -> Result<()> {
         const OPERATION_RELEASE: u32 = 0;
+        const OPERATION_REPORT_ONLY: u32 = 2;
         const STRUCTURE_ONE_WORD: u32 = 1;
         let operation = field(arg, 0, 1);
-        if operation != OPERATION_RELEASE {
-            // Acquire/counter/trap: work is already retired.
+        if operation != OPERATION_RELEASE && operation != OPERATION_REPORT_ONLY {
+            // Acquire/trap: work is already retired.
             return Ok(());
         }
         let addr = self.regs.iova(REPORT_SEMAPHORE_OFFSET);
         let payload = self.regs.get(REPORT_SEMAPHORE_PAYLOAD);
-        if field(arg, 28, 28) == STRUCTURE_ONE_WORD {
-            ctx.write_u32(addr, payload)?;
+        // No counter is measured: a report reads 0, as a query that saw nothing.
+        let value = if operation == OPERATION_RELEASE {
+            payload
         } else {
-            ctx.write_u64(addr, payload as u64)?;
+            0
+        };
+        if field(arg, 28, 28) == STRUCTURE_ONE_WORD {
+            ctx.write_u32(addr, value)?;
+        } else {
+            ctx.write_u64(addr, value as u64)?;
             ctx.write_u64(addr + 8, ctx.stats.submissions)?;
         }
         Ok(())
