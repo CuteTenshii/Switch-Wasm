@@ -1042,18 +1042,22 @@ fn mip_chain(
     Ok(chain)
 }
 
-/// [`read_image`] of each level, back to back.
+/// [`read_image`] of each level, back to back, all in the base's units: a level smaller than
+/// a block stays a whole block, as the device's mip chain holds it.
 fn read_levels(ctx: &ExecCtx, levels: &[Texture]) -> Result<std::sync::Arc<[u8]>> {
+    let Some(base) = levels.first() else {
+        return Ok(std::sync::Arc::from(Vec::new()));
+    };
+    let copy = image_copy(base)?;
     let mut bytes = Vec::new();
     for level in levels {
-        bytes.extend(read_image(ctx, level)?);
+        bytes.extend(read_image(ctx, level, copy)?);
     }
     Ok(std::sync::Arc::from(bytes))
 }
 
-/// Every layer of `image` as linear rows, back to back, in the units [`image_copy`] chose.
-fn read_image(ctx: &ExecCtx, image: &Texture) -> Result<Vec<u8>> {
-    let copy = image_copy(image)?;
+/// Every layer of `image` as linear rows, back to back, in `copy`'s units.
+fn read_image(ctx: &ExecCtx, image: &Texture, copy: Copy) -> Result<Vec<u8>> {
     let (_, row_bytes, rows) = copy.shape(image);
     let source_row_bytes = copy.source_row_bytes(row_bytes);
     let layers = image.layers.max(1);
@@ -1820,6 +1824,27 @@ mod tests {
             block_depth_gobs: 1,
             levels: 1,
         }
+    }
+
+    #[test]
+    fn mip_levels_smaller_than_a_block_stay_whole_blocks() {
+        let mut h = Harness::new(0x10000);
+        let base = Texture {
+            addr: h.base,
+            layout: Layout::BlockLinear {
+                block_height_gobs: 1,
+                block_depth_gobs: 1,
+            },
+            levels: 4,
+            ..image(TexelKind::Block(Codec::Bc5Unorm), 8, 8, false)
+        };
+        let levels: Vec<Texture> = std::iter::once(base)
+            .chain((1..4).map(|level| base.level(level).unwrap()))
+            .collect();
+        assert_eq!((levels[3].width, levels[3].height), (1, 1));
+        let bytes = read_levels(&h.ctx(), &levels).unwrap();
+        // 2x2 blocks, then one block for each of 4x4, 2x2 and 1x1.
+        assert_eq!(bytes.len(), 16 * (4 + 1 + 1 + 1));
     }
 
     #[test]
