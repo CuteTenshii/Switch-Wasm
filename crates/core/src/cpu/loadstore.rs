@@ -11,6 +11,7 @@ use switch_arm::regs::{x_slot, zr_write_slot};
 
 impl Cpu {
     /// SIMD&FP loads and stores (V=1).
+    #[allow(clippy::too_many_lines, reason = "one arm per encoding")]
     pub(super) fn try_simd_load_store(&mut self, insn: u32) -> Result<bool> {
         let grp = (insn >> 27) & 0b111;
         // Scalar SIMD&FP LDR/STR: unsigned-offset (mode 01) and unscaled (mode 00).

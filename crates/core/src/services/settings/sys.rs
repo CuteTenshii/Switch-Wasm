@@ -55,16 +55,8 @@ impl Cpu {
             Some(18) => stored!(account_settings = self.ipc_arg_u32(tls, 0)),
             // GetEulaVersions -> s32 count plus an output buffer (clamped to what
             // fits); SetEulaVersions replaces the list.
-            Some(21) => {
-                let eula: Vec<u8> = self.system_settings().eula_versions.concat();
-                let count = self.write_whole_entries(tls, &eula, EULA_VERSION_SIZE) as i32;
-                self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
-            }
-            Some(22) => {
-                let eula = self.request_list::<EULA_VERSION_SIZE>(tls);
-                self.store_system_settings(|settings| settings.eula_versions = eula);
-                self.write_ipc_response(tls, 0, &[], &[], &[])
-            }
+            Some(21) => self.set_sys_get_eula_versions(tls),
+            Some(22) => self.set_sys_set_eula_versions(tls),
             // Get/SetColorSetId -> ColorSet.
             Some(23) => {
                 let color_set = self.system_settings().color_set;
@@ -90,23 +82,8 @@ impl Cpu {
             }
             Some(30) => stored!(notification_settings = self.request_block(tls)),
             // Get/SetAccountNotificationSettings: a count and a buffer, like the EULA pair.
-            Some(31) => {
-                let overrides: Vec<u8> = self
-                    .system_settings()
-                    .account_notification_settings
-                    .concat();
-                let count =
-                    self.write_whole_entries(tls, &overrides, ACCOUNT_NOTIFICATION_SETTINGS_SIZE)
-                        as i32;
-                self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
-            }
-            Some(32) => {
-                let overrides = self.request_list::<ACCOUNT_NOTIFICATION_SETTINGS_SIZE>(tls);
-                self.store_system_settings(|settings| {
-                    settings.account_notification_settings = overrides
-                });
-                self.write_ipc_response(tls, 0, &[], &[], &[])
-            }
+            Some(31) => self.set_sys_get_account_notification_settings(tls),
+            Some(32) => self.set_sys_set_account_notification_settings(tls),
             // Get/SetVibrationMasterVolume(float).
             Some(35) => {
                 let volume = self.system_settings().vibration_master_volume;
@@ -328,8 +305,25 @@ impl Cpu {
                 self.write_ipc_response(tls, 0, &[], &mode.to_le_bytes(), &[])
             }
             Some(204) => stored!(panel_crc_mode = self.ipc_arg_u32(tls, 0) as i32),
+            // Get/SetThemeSettings (8 bytes) and Get/SetThemeKey (16), as the Home Menu's client
+            // stubs send and read them.
+            Some(175) => {
+                let settings = self.system_settings().theme_settings;
+                self.write_ipc_response(tls, 0, &[], &settings, &[])
+            }
+            Some(176) => stored!(theme_settings = self.request_block(tls)),
+            Some(177) => {
+                let key = self.system_settings().theme_key;
+                self.write_ipc_response(tls, 0, &[], &key, &[])
+            }
+            Some(178) => stored!(theme_key = self.request_block(tls)),
+            _ => self.set_sys_fixed_request(tls, cmd_id),
+        }
+    }
 
-            // ---- what this console has no choice about ----
+    /// The answers this console has no choice about, and the fallback for unknown commands.
+    fn set_sys_fixed_request(&mut self, tls: u64, cmd_id: Option<u32>) -> Result<()> {
+        match cmd_id {
             // GetFirmwareVersion / GetFirmwareVersion2 -> `SetSysFirmwareVersion` in a buffer.
             Some(3) | Some(4) => {
                 let version = Self::firmware_version();
@@ -378,18 +372,6 @@ impl Cpu {
             // GetWirelessCertificationFileSize / GetWirelessCertificationFile -> u64 size: the
             // PRODINFOF file does not exist here, so it is empty and the buffer stays untouched.
             Some(55) | Some(56) => self.write_ipc_response(tls, 0, &[], &0u64.to_le_bytes(), &[]),
-            // Get/SetThemeSettings (8 bytes) and Get/SetThemeKey (16), as the Home Menu's client
-            // stubs send and read them.
-            Some(175) => {
-                let settings = self.system_settings().theme_settings;
-                self.write_ipc_response(tls, 0, &[], &settings, &[])
-            }
-            Some(176) => stored!(theme_settings = self.request_block(tls)),
-            Some(177) => {
-                let key = self.system_settings().theme_key;
-                self.write_ipc_response(tls, 0, &[], &key, &[])
-            }
-            Some(178) => stored!(theme_key = self.request_block(tls)),
             _ => {
                 self.warn_stub(
                     "set:sys",
@@ -400,6 +382,38 @@ impl Cpu {
                 self.write_ipc_response(tls, 0, &[], &[], &[])
             }
         }
+    }
+
+    /// GetEulaVersions: the count that fit, entries in the output buffer.
+    fn set_sys_get_eula_versions(&mut self, tls: u64) -> Result<()> {
+        let eula: Vec<u8> = self.system_settings().eula_versions.concat();
+        let count = self.write_whole_entries(tls, &eula, EULA_VERSION_SIZE) as i32;
+        self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
+    }
+
+    /// SetEulaVersions: replaces the list.
+    fn set_sys_set_eula_versions(&mut self, tls: u64) -> Result<()> {
+        let eula = self.request_list::<EULA_VERSION_SIZE>(tls);
+        self.store_system_settings(|settings| settings.eula_versions = eula);
+        self.write_ipc_response(tls, 0, &[], &[], &[])
+    }
+
+    /// GetAccountNotificationSettings: a count and a buffer.
+    fn set_sys_get_account_notification_settings(&mut self, tls: u64) -> Result<()> {
+        let overrides: Vec<u8> = self
+            .system_settings()
+            .account_notification_settings
+            .concat();
+        let count =
+            self.write_whole_entries(tls, &overrides, ACCOUNT_NOTIFICATION_SETTINGS_SIZE) as i32;
+        self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
+    }
+
+    /// SetAccountNotificationSettings: replaces the list.
+    fn set_sys_set_account_notification_settings(&mut self, tls: u64) -> Result<()> {
+        let overrides = self.request_list::<ACCOUNT_NOTIFICATION_SETTINGS_SIZE>(tls);
+        self.store_system_settings(|settings| settings.account_notification_settings = overrides);
+        self.write_ipc_response(tls, 0, &[], &[], &[])
     }
 
     /// `GetSettingsItemValueSize` (37) and `GetSettingsItemValue` (38). Unknown

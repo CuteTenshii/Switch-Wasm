@@ -181,6 +181,10 @@ pub fn predict(plane: &mut [u8], pos: usize, stride: usize, mode: u8, tx_size: u
     );
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per prediction mode and block size"
+)]
 pub fn predict_from(
     plane: &mut [u8],
     pos: usize,

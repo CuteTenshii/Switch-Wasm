@@ -260,6 +260,7 @@ pub fn idct16(input: &[i32], output: &mut [i32]) {
     output[15] = (wraplow(step2[0] - step2[15])) as i32;
 }
 
+#[allow(clippy::too_many_lines, reason = "a straight-line butterfly")]
 pub fn idct32(input: &[i32], output: &mut [i32]) {
     let mut step1 = [0i64; 32];
     let mut step2 = [0i64; 32];

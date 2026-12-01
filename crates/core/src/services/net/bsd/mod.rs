@@ -302,11 +302,6 @@ impl Cpu {
             };
         }
         let data = self.ipc_request_data(tls);
-        let word = |cpu: &Cpu, index: u32| {
-            cpu.mem
-                .read_u32(data.wrapping_add(u64::from(index * 4)))
-                .unwrap_or(0)
-        };
         match cmd_id {
             // RegisterClient(BsdInitConfig, pid, tmem_size, tmem) -> u64, and
             // RegisterClientShared, the same without the transfer memory.
@@ -317,237 +312,91 @@ impl Cpu {
             Some(7) => self.bsd_reply_len(tls, -1, BSD_ENOENT, 0),
             // RecvMMsg(fd, vlen, flags, padding, timespec) and SendMMsg(fd, vlen, flags).
             Some(29) => {
-                let (fd, count, flags) = (word(self, 0) as i32, word(self, 1), word(self, 2));
+                let (fd, count, flags) = (
+                    self.bsd_word(data, 0) as i32,
+                    self.bsd_word(data, 1),
+                    self.bsd_word(data, 2),
+                );
                 self.bsd_receive_messages(tls, fd, count, flags)
             }
             Some(30) => {
-                let (fd, count, flags) = (word(self, 0) as i32, word(self, 1), word(self, 2));
+                let (fd, count, flags) = (
+                    self.bsd_word(data, 0) as i32,
+                    self.bsd_word(data, 1),
+                    self.bsd_word(data, 2),
+                );
                 self.bsd_send_messages(tls, fd, count, flags)
             }
             // EventFd(u64 initval, s32 flags).
-            Some(31) => {
-                let counter = self.mem.read_u64(data).unwrap_or(0);
-                let flags = word(self, 2);
-                let mut socket = BsdSocket::new(0, 0);
-                socket.eventfd = Some(EventFd {
-                    counter,
-                    semaphore: flags & BSD_EFD_SEMAPHORE != 0,
-                });
-                let fd = self.alloc_bsd_fd();
-                self.process_mut().bsd_sockets.insert(fd, socket);
-                self.bsd_reply(tls, fd, 0)
-            }
+            Some(31) => self.bsd_eventfd(tls, data),
             // Cmd36(pid, version, pid_reserved) -> u32: a stub that returns 0 on the Switch.
             Some(36) => self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[]),
             // StartMonitoring(pid).
             Some(1) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             // Socket(domain, type, protocol) / SocketExempt. The family is not validated.
             Some(2) | Some(3) => {
-                let socket = BsdSocket::new(word(self, 0), word(self, 1));
+                let socket = BsdSocket::new(self.bsd_word(data, 0), self.bsd_word(data, 1));
                 let fd = self.alloc_bsd_fd();
                 self.process_mut().bsd_sockets.insert(fd, socket);
                 self.bsd_reply(tls, fd, 0)
             }
             // Select(nfds, timeval timeout, bool null_timeout), sets in buffers 0, 1 and 2.
             // The out-sets are always written.
-            Some(5) => {
-                let nfds = word(self, 0).min(BSD_MAX_SELECT_FDS);
-                let seconds = self.mem.read_u64(data.wrapping_add(8)).unwrap_or(0);
-                let micros = self.mem.read_u64(data.wrapping_add(16)).unwrap_or(0);
-                let timeout = if self.mem.read_u8(data.wrapping_add(24)).unwrap_or(0) != 0 {
-                    -1
-                } else {
-                    seconds
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(micros.saturating_mul(1_000))
-                        .min(i64::MAX as u64) as i64
-                };
-                let mut ready = 0;
-                for index in 0..3 {
-                    ready += self.bsd_select_set(tls, index, nfds)?;
-                }
-                if ready == 0 {
-                    self.bsd_park(timeout);
-                }
-                self.bsd_reply(tls, ready, 0)
-            }
+            Some(5) => self.bsd_select(tls, data),
             // Poll(nfds, timeout): copies the fds to the output buffer with fresh `revents`.
             // A wait that finds nothing parks, since threads only switch at blocking syscalls.
-            Some(6) => {
-                let timeout = word(self, 1) as i32;
-                let mut ready = 0;
-                if let (Some((src, src_size)), Some((dst, dst_size))) = (
-                    self.ipc_input_buffer(tls, 0),
-                    self.ipc_output_buffer(tls, 0),
-                ) {
-                    // struct pollfd { s32 fd; s16 events; s16 revents; }
-                    for offset in (0..src_size.min(dst_size)).step_by(8) {
-                        let fd = self
-                            .mem
-                            .read_u32(src.wrapping_add(u64::from(offset)))
-                            .unwrap_or(0);
-                        let events = self
-                            .mem
-                            .read_u16(src.wrapping_add(u64::from(offset + 4)))
-                            .unwrap_or(0);
-                        let revents = self.bsd_poll_revents(fd as i32, events);
-                        ready += u32::from(revents != 0);
-                        self.mem
-                            .write_u32(dst.wrapping_add(u64::from(offset)), fd)?;
-                        self.mem
-                            .write_u16(dst.wrapping_add(u64::from(offset + 4)), events)?;
-                        self.mem
-                            .write_u16(dst.wrapping_add(u64::from(offset + 6)), revents)?;
-                    }
-                }
-                if ready == 0 {
-                    self.bsd_park(i64::from(timeout).saturating_mul(1_000_000));
-                }
-                self.bsd_reply(tls, ready as i32, 0)
-            }
+            Some(6) => self.bsd_poll(tls, data),
             // Recv(fd, flags) / Read(fd).
             Some(8) => {
-                let (fd, flags) = (word(self, 0) as i32, word(self, 1));
+                let (fd, flags) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
                 self.bsd_receive(tls, fd, flags, None)
             }
             Some(25) => {
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 self.bsd_receive(tls, fd, 0, None)
             }
             // RecvFrom(fd, flags), with the sender's address in the second buffer.
             Some(9) => {
-                let (fd, flags) = (word(self, 0) as i32, word(self, 1));
+                let (fd, flags) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
                 self.bsd_receive(tls, fd, flags, Some(1))
             }
             // Send(fd, flags) / SendTo(fd, flags, sockaddr) / Write(fd). See [`Cpu::bsd_send`].
             Some(10) => {
-                let (fd, flags) = (word(self, 0) as i32, word(self, 1));
+                let (fd, flags) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
                 self.bsd_send(tls, fd, flags, None)
             }
             Some(24) => {
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 self.bsd_send(tls, fd, 0, None)
             }
             Some(11) => {
-                let (fd, flags) = (word(self, 0) as i32, word(self, 1));
+                let (fd, flags) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
                 self.bsd_send(tls, fd, flags, Some(1))
             }
             // Accept(fd): head of the listener's queue, address in the output buffer and its
             // length in the third reply word. EAGAIN when empty.
-            Some(12) => {
-                let fd = word(self, 0) as i32;
-                let accepted = match self.process_mut().bsd_sockets.get_mut(&fd) {
-                    None => return self.bsd_reply(tls, -1, BSD_EBADF),
-                    Some(socket) if !socket.listening => {
-                        return self.bsd_reply(tls, -1, BSD_EINVAL)
-                    }
-                    Some(socket) => socket.incoming.pop_front(),
-                };
-                let Some(accepted) = accepted else {
-                    if self.bsd_waits(fd, None, false) {
-                        return Ok(());
-                    }
-                    return self.bsd_reply(tls, -1, BSD_EAGAIN);
-                };
-                self.bsd_end_wait(fd);
-                let address = self.bsd_peer_address(accepted);
-                let written = self.bsd_write_address(tls, 0, &address)?;
-                self.bsd_reply_len(tls, accepted, 0, written)
-            }
+            Some(12) => self.bsd_accept(tls, data),
             // Bind(fd, sockaddr): kept, normalized, for `GetSockName`.
-            Some(13) => {
-                let address = match self.ipc_input_buffer(tls, 0) {
-                    Some((addr, size)) => self.read_bytes(addr, size.min(0x80)),
-                    None => Vec::new(),
-                };
-                let fd = word(self, 0) as i32;
-                if !self.process().bsd_sockets.contains_key(&fd) {
-                    return self.bsd_reply(tls, -1, BSD_EBADF);
-                }
-                if self.bsd_port_taken(fd, &address) {
-                    return self.bsd_reply(tls, -1, BSD_EADDRINUSE);
-                }
-                let address = self.bsd_normalize_bind(address);
-                let outside = sockaddr_in(&address).is_some_and(|(ip, _)| ip != BSD_LOOPBACK_IP);
-                if let Some(socket) = self.process_mut().bsd_sockets.get_mut(&fd) {
-                    socket.bound = address;
-                }
-                // A datagram socket that may hear from outside gets its host socket now, so it
-                // hears before it has sent anything.
-                if outside {
-                    self.bsd_udp_host(fd);
-                }
-                self.bsd_reply(tls, 0, 0)
-            }
+            Some(13) => self.bsd_bind(tls, data),
             // Connect(fd, sockaddr): to a listener of this process, or refused.
             Some(14) => {
                 let address = match self.ipc_input_buffer(tls, 0) {
                     Some((addr, size)) => self.read_bytes(addr, size.min(0x80)),
                     None => Vec::new(),
                 };
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 self.bsd_connect(tls, fd, &address)
             }
             // GetPeerName(fd).
-            Some(15) => {
-                let fd = word(self, 0) as i32;
-                match self.process().bsd_sockets.get(&fd) {
-                    None => return self.bsd_reply(tls, -1, BSD_EBADF),
-                    Some(socket)
-                        if socket.peer.is_none()
-                            && socket.datagram.default_peer.is_none()
-                            && socket.stream_state() != Some(StreamState::Open) =>
-                    {
-                        return self.bsd_reply(tls, -1, BSD_ENOTCONN)
-                    }
-                    Some(_) => {}
-                }
-                let address = self.bsd_peer_address(fd);
-                let written = self.bsd_write_address(tls, 0, &address)?;
-                self.bsd_reply_len(tls, 0, 0, written)
-            }
+            Some(15) => self.bsd_get_peer_name(tls, data),
             // GetSockName(fd): the bound address, or the console's own. The third reply word
             // (length) is required; nnSdk passes it on to the next call.
-            Some(16) => {
-                let fd = word(self, 0) as i32;
-                let address = match self.process().bsd_sockets.get(&fd) {
-                    None => return self.bsd_reply(tls, -1, BSD_EBADF),
-                    Some(socket) if !socket.bound.is_empty() => socket.bound.clone(),
-                    Some(_) => Self::bsd_local_address(),
-                };
-                let written = self.bsd_write_address(tls, 0, &address)?;
-                self.bsd_reply_len(tls, 0, 0, written)
-            }
+            Some(16) => self.bsd_get_sock_name(tls, data),
             // GetSockOpt(fd, level, option): stored value in the output buffer, length in the third word.
-            Some(17) => {
-                let (fd, level, option) = (word(self, 0) as i32, word(self, 1), word(self, 2));
-                if !self.process().bsd_sockets.contains_key(&fd) {
-                    return self.bsd_reply(tls, -1, BSD_EBADF);
-                }
-                let value = if (level, option) == (BSD_SOL_SOCKET, BSD_SO_ERROR) {
-                    self.bsd_take_stream_error(fd).to_le_bytes().to_vec()
-                } else {
-                    self.process()
-                        .bsd_socket_options
-                        .get(&(fd, level, option))
-                        .cloned()
-                        .unwrap_or_else(|| vec![0; 4])
-                };
-                let mut written = 0;
-                if let Some((addr, size)) = self.ipc_output_buffer(tls, 0) {
-                    if size as usize >= value.len() {
-                        for (offset, &byte) in value.iter().enumerate() {
-                            self.mem
-                                .write_u8(addr.wrapping_add(u64::from(offset as u32)), byte)?;
-                        }
-                        written = value.len() as u32;
-                    }
-                }
-                self.bsd_reply_len(tls, 0, 0, written)
-            }
+            Some(17) => self.bsd_get_sock_opt(tls, data),
             // Listen(fd, backlog).
             Some(18) => {
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 match self.process_mut().bsd_sockets.get_mut(&fd) {
                     None => self.bsd_reply(tls, -1, BSD_EBADF),
                     Some(socket) => {
@@ -559,99 +408,15 @@ impl Cpu {
             }
             // Ioctl(fd, request, bufcount): FIONBIO, folded into the `fcntl` flags word, and
             // FIONREAD, into the first output buffer.
-            Some(19) if word(self, 1) == BSD_FIONREAD => {
-                let fd = word(self, 0) as i32;
-                let Some(socket) = self.process().bsd_sockets.get(&fd) else {
-                    return self.bsd_reply(tls, -1, BSD_EBADF);
-                };
-                let queued = socket.rx.len() + socket.datagram.queued_bytes();
-                let queued = u32::try_from(queued).unwrap_or(u32::MAX);
-                match self.ipc_output_buffer(tls, 0) {
-                    Some((addr, size)) if size >= 4 => {
-                        self.mem.write_u32(addr, queued)?;
-                        self.bsd_reply(tls, 0, 0)
-                    }
-                    _ => self.bsd_reply(tls, -1, BSD_EINVAL),
-                }
-            }
-            Some(19) => {
-                let (fd, request) = (word(self, 0) as i32, word(self, 1));
-                let nonblocking = match self.ipc_input_buffer(tls, 0) {
-                    Some((addr, size)) if size >= 4 => self.mem.read_u32(addr).unwrap_or(0) != 0,
-                    _ => false,
-                };
-                match self.process_mut().bsd_sockets.get_mut(&fd) {
-                    None => self.bsd_reply(tls, -1, BSD_EBADF),
-                    Some(socket) if request == BSD_FIONBIO || request == BSD_FIONBIO_LINUX => {
-                        if nonblocking {
-                            socket.flags |= BSD_O_NONBLOCK;
-                        } else {
-                            socket.flags &= !BSD_O_NONBLOCK;
-                        }
-                        self.bsd_reply(tls, 0, 0)
-                    }
-                    Some(_) => self.bsd_reply(tls, -1, BSD_EINVAL),
-                }
-            }
+            Some(19) if self.bsd_word(data, 1) == BSD_FIONREAD => self.bsd_fionread(tls, data),
+            Some(19) => self.bsd_ioctl(tls, data),
             // Fcntl(fd, cmd, arg): F_GETFL / F_SETFL, flags stored verbatim since `O_NONBLOCK`
             // differs between FreeBSD, newlib and Linux.
-            Some(20) => {
-                let (fd, command, arg) = (word(self, 0) as i32, word(self, 1), word(self, 2));
-                match self.process_mut().bsd_sockets.get_mut(&fd) {
-                    None => self.bsd_reply(tls, -1, BSD_EBADF),
-                    Some(socket) => match command {
-                        BSD_F_GETFL => {
-                            let flags = socket.flags as i32;
-                            self.bsd_reply(tls, flags, 0)
-                        }
-                        BSD_F_SETFL => {
-                            socket.flags = arg;
-                            self.bsd_reply(tls, 0, 0)
-                        }
-                        _ => self.bsd_reply(tls, -1, BSD_EINVAL),
-                    },
-                }
-            }
+            Some(20) => self.bsd_fcntl(tls, data),
             // SetSockOpt(fd, level, option, value).
-            Some(21) => {
-                let (fd, level, option) = (word(self, 0) as i32, word(self, 1), word(self, 2));
-                if !self.process().bsd_sockets.contains_key(&fd) {
-                    return self.bsd_reply(tls, -1, BSD_EBADF);
-                }
-                let value = match self.ipc_input_buffer(tls, 0) {
-                    Some((addr, size)) if size >= 4 => {
-                        self.read_bytes(addr, size.min(BSD_MAX_OPTION))
-                    }
-                    _ => vec![0; 4],
-                };
-                self.process_mut()
-                    .bsd_socket_options
-                    .insert((fd, level, option), value);
-                self.bsd_reply(tls, 0, 0)
-            }
+            Some(21) => self.bsd_set_sock_opt(tls, data),
             // Shutdown(fd, how): `SHUT_WR` and `SHUT_RDWR` end the peer's reading.
-            Some(22) => {
-                const SHUT_RD: u32 = 0;
-                const SHUT_WR: u32 = 1;
-                const SHUT_RDWR: u32 = 2;
-                let (fd, how) = (word(self, 0) as i32, word(self, 1));
-                let Some(socket) = self.process_mut().bsd_sockets.get_mut(&fd) else {
-                    return self.bsd_reply(tls, -1, BSD_EBADF);
-                };
-                if how > SHUT_RDWR {
-                    return self.bsd_reply(tls, -1, BSD_EINVAL);
-                }
-                if how != SHUT_WR {
-                    socket.shut_read = true;
-                    socket.rx.clear();
-                    socket.datagram.received.clear();
-                }
-                if how != SHUT_RD {
-                    socket.shut_write = true;
-                    self.bsd_orphan_peer(fd);
-                }
-                self.bsd_reply(tls, 0, 0)
-            }
+            Some(22) => self.bsd_shutdown(tls, data),
             // ShutdownAllSockets(how).
             Some(23) => {
                 let fds: Vec<i32> = self.bsd_descriptors();
@@ -665,17 +430,17 @@ impl Cpu {
                 if !self
                     .process()
                     .bsd_sockets
-                    .contains_key(&(word(self, 0) as i32))
+                    .contains_key(&(self.bsd_word(data, 0) as i32))
                 {
                     return self.bsd_reply(tls, -1, BSD_EBADF);
                 }
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 self.bsd_close(fd);
                 self.bsd_reply(tls, 0, 0)
             }
             // DuplicateSocket(fd): copies local state (family, address, flags), not the connection.
             Some(27) => {
-                let fd = word(self, 0) as i32;
+                let fd = self.bsd_word(data, 0) as i32;
                 match self.bsd_duplicate(fd) {
                     Some(duplicate) => self.bsd_reply(tls, duplicate, 0),
                     None => self.bsd_reply(tls, -1, BSD_EBADF),
@@ -683,6 +448,298 @@ impl Cpu {
             }
             _ => self.unimplemented_command(tls, "bsd:u", cmd_id),
         }
+    }
+
+    /// EventFd(u64 initval, s32 flags).
+    fn bsd_eventfd(&mut self, tls: u64, data: u64) -> Result<()> {
+        let counter = self.mem.read_u64(data).unwrap_or(0);
+        let flags = self.bsd_word(data, 2);
+        let mut socket = BsdSocket::new(0, 0);
+        socket.eventfd = Some(EventFd {
+            counter,
+            semaphore: flags & BSD_EFD_SEMAPHORE != 0,
+        });
+        let fd = self.alloc_bsd_fd();
+        self.process_mut().bsd_sockets.insert(fd, socket);
+        self.bsd_reply(tls, fd, 0)
+    }
+
+    /// Select: the out-sets are always written.
+    fn bsd_select(&mut self, tls: u64, data: u64) -> Result<()> {
+        let nfds = self.bsd_word(data, 0).min(BSD_MAX_SELECT_FDS);
+        let seconds = self.mem.read_u64(data.wrapping_add(8)).unwrap_or(0);
+        let micros = self.mem.read_u64(data.wrapping_add(16)).unwrap_or(0);
+        let timeout = if self.mem.read_u8(data.wrapping_add(24)).unwrap_or(0) != 0 {
+            -1
+        } else {
+            seconds
+                .saturating_mul(1_000_000_000)
+                .saturating_add(micros.saturating_mul(1_000))
+                .min(i64::MAX as u64) as i64
+        };
+        let mut ready = 0;
+        for index in 0..3 {
+            ready += self.bsd_select_set(tls, index, nfds)?;
+        }
+        if ready == 0 {
+            self.bsd_park(timeout);
+        }
+        self.bsd_reply(tls, ready, 0)
+    }
+
+    /// Poll: copies the fds to the output buffer with fresh `revents`.
+    fn bsd_poll(&mut self, tls: u64, data: u64) -> Result<()> {
+        let timeout = self.bsd_word(data, 1) as i32;
+        let mut ready = 0;
+        if let (Some((src, src_size)), Some((dst, dst_size))) = (
+            self.ipc_input_buffer(tls, 0),
+            self.ipc_output_buffer(tls, 0),
+        ) {
+            // struct pollfd { s32 fd; s16 events; s16 revents; }
+            for offset in (0..src_size.min(dst_size)).step_by(8) {
+                let fd = self
+                    .mem
+                    .read_u32(src.wrapping_add(u64::from(offset)))
+                    .unwrap_or(0);
+                let events = self
+                    .mem
+                    .read_u16(src.wrapping_add(u64::from(offset + 4)))
+                    .unwrap_or(0);
+                let revents = self.bsd_poll_revents(fd as i32, events);
+                ready += u32::from(revents != 0);
+                self.mem
+                    .write_u32(dst.wrapping_add(u64::from(offset)), fd)?;
+                self.mem
+                    .write_u16(dst.wrapping_add(u64::from(offset + 4)), events)?;
+                self.mem
+                    .write_u16(dst.wrapping_add(u64::from(offset + 6)), revents)?;
+            }
+        }
+        if ready == 0 {
+            self.bsd_park(i64::from(timeout).saturating_mul(1_000_000));
+        }
+        self.bsd_reply(tls, ready as i32, 0)
+    }
+
+    /// Accept: head of the listener's queue, EAGAIN when empty.
+    fn bsd_accept(&mut self, tls: u64, data: u64) -> Result<()> {
+        let fd = self.bsd_word(data, 0) as i32;
+        let accepted = match self.process_mut().bsd_sockets.get_mut(&fd) {
+            None => return self.bsd_reply(tls, -1, BSD_EBADF),
+            Some(socket) if !socket.listening => return self.bsd_reply(tls, -1, BSD_EINVAL),
+            Some(socket) => socket.incoming.pop_front(),
+        };
+        let Some(accepted) = accepted else {
+            if self.bsd_waits(fd, None, false) {
+                return Ok(());
+            }
+            return self.bsd_reply(tls, -1, BSD_EAGAIN);
+        };
+        self.bsd_end_wait(fd);
+        let address = self.bsd_peer_address(accepted);
+        let written = self.bsd_write_address(tls, 0, &address)?;
+        self.bsd_reply_len(tls, accepted, 0, written)
+    }
+
+    /// Bind: the address is kept, normalized, for `GetSockName`.
+    fn bsd_bind(&mut self, tls: u64, data: u64) -> Result<()> {
+        let address = match self.ipc_input_buffer(tls, 0) {
+            Some((addr, size)) => self.read_bytes(addr, size.min(0x80)),
+            None => Vec::new(),
+        };
+        let fd = self.bsd_word(data, 0) as i32;
+        if !self.process().bsd_sockets.contains_key(&fd) {
+            return self.bsd_reply(tls, -1, BSD_EBADF);
+        }
+        if self.bsd_port_taken(fd, &address) {
+            return self.bsd_reply(tls, -1, BSD_EADDRINUSE);
+        }
+        let address = self.bsd_normalize_bind(address);
+        let outside = sockaddr_in(&address).is_some_and(|(ip, _)| ip != BSD_LOOPBACK_IP);
+        if let Some(socket) = self.process_mut().bsd_sockets.get_mut(&fd) {
+            socket.bound = address;
+        }
+        // A datagram socket that may hear from outside gets its host socket now, so it
+        // hears before it has sent anything.
+        if outside {
+            self.bsd_udp_host(fd);
+        }
+        self.bsd_reply(tls, 0, 0)
+    }
+
+    /// GetPeerName.
+    fn bsd_get_peer_name(&mut self, tls: u64, data: u64) -> Result<()> {
+        let fd = self.bsd_word(data, 0) as i32;
+        match self.process().bsd_sockets.get(&fd) {
+            None => return self.bsd_reply(tls, -1, BSD_EBADF),
+            Some(socket)
+                if socket.peer.is_none()
+                    && socket.datagram.default_peer.is_none()
+                    && socket.stream_state() != Some(StreamState::Open) =>
+            {
+                return self.bsd_reply(tls, -1, BSD_ENOTCONN)
+            }
+            Some(_) => {}
+        }
+        let address = self.bsd_peer_address(fd);
+        let written = self.bsd_write_address(tls, 0, &address)?;
+        self.bsd_reply_len(tls, 0, 0, written)
+    }
+
+    /// GetSockName: the bound address, or the console's own.
+    fn bsd_get_sock_name(&mut self, tls: u64, data: u64) -> Result<()> {
+        let fd = self.bsd_word(data, 0) as i32;
+        let address = match self.process().bsd_sockets.get(&fd) {
+            None => return self.bsd_reply(tls, -1, BSD_EBADF),
+            Some(socket) if !socket.bound.is_empty() => socket.bound.clone(),
+            Some(_) => Self::bsd_local_address(),
+        };
+        let written = self.bsd_write_address(tls, 0, &address)?;
+        self.bsd_reply_len(tls, 0, 0, written)
+    }
+
+    /// GetSockOpt: stored value in the output buffer, length in the third word.
+    fn bsd_get_sock_opt(&mut self, tls: u64, data: u64) -> Result<()> {
+        let (fd, level, option) = (
+            self.bsd_word(data, 0) as i32,
+            self.bsd_word(data, 1),
+            self.bsd_word(data, 2),
+        );
+        if !self.process().bsd_sockets.contains_key(&fd) {
+            return self.bsd_reply(tls, -1, BSD_EBADF);
+        }
+        let value = if (level, option) == (BSD_SOL_SOCKET, BSD_SO_ERROR) {
+            self.bsd_take_stream_error(fd).to_le_bytes().to_vec()
+        } else {
+            self.process()
+                .bsd_socket_options
+                .get(&(fd, level, option))
+                .cloned()
+                .unwrap_or_else(|| vec![0; 4])
+        };
+        let mut written = 0;
+        if let Some((addr, size)) = self.ipc_output_buffer(tls, 0) {
+            if size as usize >= value.len() {
+                for (offset, &byte) in value.iter().enumerate() {
+                    self.mem
+                        .write_u8(addr.wrapping_add(u64::from(offset as u32)), byte)?;
+                }
+                written = value.len() as u32;
+            }
+        }
+        self.bsd_reply_len(tls, 0, 0, written)
+    }
+
+    /// Fcntl: `F_GETFL` and `F_SETFL`.
+    fn bsd_fcntl(&mut self, tls: u64, data: u64) -> Result<()> {
+        let (fd, command, arg) = (
+            self.bsd_word(data, 0) as i32,
+            self.bsd_word(data, 1),
+            self.bsd_word(data, 2),
+        );
+        match self.process_mut().bsd_sockets.get_mut(&fd) {
+            None => self.bsd_reply(tls, -1, BSD_EBADF),
+            Some(socket) => match command {
+                BSD_F_GETFL => {
+                    let flags = socket.flags as i32;
+                    self.bsd_reply(tls, flags, 0)
+                }
+                BSD_F_SETFL => {
+                    socket.flags = arg;
+                    self.bsd_reply(tls, 0, 0)
+                }
+                _ => self.bsd_reply(tls, -1, BSD_EINVAL),
+            },
+        }
+    }
+
+    /// SetSockOpt.
+    fn bsd_set_sock_opt(&mut self, tls: u64, data: u64) -> Result<()> {
+        let (fd, level, option) = (
+            self.bsd_word(data, 0) as i32,
+            self.bsd_word(data, 1),
+            self.bsd_word(data, 2),
+        );
+        if !self.process().bsd_sockets.contains_key(&fd) {
+            return self.bsd_reply(tls, -1, BSD_EBADF);
+        }
+        let value = match self.ipc_input_buffer(tls, 0) {
+            Some((addr, size)) if size >= 4 => self.read_bytes(addr, size.min(BSD_MAX_OPTION)),
+            _ => vec![0; 4],
+        };
+        self.process_mut()
+            .bsd_socket_options
+            .insert((fd, level, option), value);
+        self.bsd_reply(tls, 0, 0)
+    }
+
+    /// Shutdown: `SHUT_WR` and `SHUT_RDWR` end the peer's reading.
+    fn bsd_shutdown(&mut self, tls: u64, data: u64) -> Result<()> {
+        const SHUT_RD: u32 = 0;
+        const SHUT_WR: u32 = 1;
+        const SHUT_RDWR: u32 = 2;
+        let (fd, how) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
+        let Some(socket) = self.process_mut().bsd_sockets.get_mut(&fd) else {
+            return self.bsd_reply(tls, -1, BSD_EBADF);
+        };
+        if how > SHUT_RDWR {
+            return self.bsd_reply(tls, -1, BSD_EINVAL);
+        }
+        if how != SHUT_WR {
+            socket.shut_read = true;
+            socket.rx.clear();
+            socket.datagram.received.clear();
+        }
+        if how != SHUT_RD {
+            socket.shut_write = true;
+            self.bsd_orphan_peer(fd);
+        }
+        self.bsd_reply(tls, 0, 0)
+    }
+
+    /// FIONREAD: bytes waiting, into the first output buffer.
+    fn bsd_fionread(&mut self, tls: u64, data: u64) -> Result<()> {
+        let fd = self.bsd_word(data, 0) as i32;
+        let Some(socket) = self.process().bsd_sockets.get(&fd) else {
+            return self.bsd_reply(tls, -1, BSD_EBADF);
+        };
+        let queued = socket.rx.len() + socket.datagram.queued_bytes();
+        let queued = u32::try_from(queued).unwrap_or(u32::MAX);
+        match self.ipc_output_buffer(tls, 0) {
+            Some((addr, size)) if size >= 4 => {
+                self.mem.write_u32(addr, queued)?;
+                self.bsd_reply(tls, 0, 0)
+            }
+            _ => self.bsd_reply(tls, -1, BSD_EINVAL),
+        }
+    }
+
+    /// Ioctl: FIONBIO, folded into the `fcntl` flags word.
+    fn bsd_ioctl(&mut self, tls: u64, data: u64) -> Result<()> {
+        let (fd, request) = (self.bsd_word(data, 0) as i32, self.bsd_word(data, 1));
+        let nonblocking = match self.ipc_input_buffer(tls, 0) {
+            Some((addr, size)) if size >= 4 => self.mem.read_u32(addr).unwrap_or(0) != 0,
+            _ => false,
+        };
+        match self.process_mut().bsd_sockets.get_mut(&fd) {
+            None => self.bsd_reply(tls, -1, BSD_EBADF),
+            Some(socket) if request == BSD_FIONBIO || request == BSD_FIONBIO_LINUX => {
+                if nonblocking {
+                    socket.flags |= BSD_O_NONBLOCK;
+                } else {
+                    socket.flags &= !BSD_O_NONBLOCK;
+                }
+                self.bsd_reply(tls, 0, 0)
+            }
+            Some(_) => self.bsd_reply(tls, -1, BSD_EINVAL),
+        }
+    }
+
+    /// The `index`th 32-bit word of the request data.
+    fn bsd_word(&self, data: u64, index: u32) -> u32 {
+        self.mem
+            .read_u32(data.wrapping_add(u64::from(index * 4)))
+            .unwrap_or(0)
     }
 
     /// A new descriptor with `fd`'s family, address and flags, and none of its connection.

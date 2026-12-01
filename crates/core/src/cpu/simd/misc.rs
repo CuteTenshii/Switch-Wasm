@@ -4,6 +4,7 @@ use super::*;
 
 impl Cpu {
     /// Two-register misc. FP forms are keyed by `(U, size<1>, opcode)`.
+    #[allow(clippy::too_many_lines, reason = "one arm per encoding")]
     pub(super) fn simd_two_reg_misc(&mut self, insn: u32, scalar: bool) -> Result<bool> {
         let q = (insn >> 30) & 1 == 1;
         let u = (insn >> 29) & 1;

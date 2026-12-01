@@ -29,3 +29,4 @@ opt-level = 1
 # Hardware encodings are written field by field, including zero fields.
 identity_op = "allow"
 unusual_byte_groupings = "allow"
+too_many_lines = "warn"

@@ -4,3 +4,6 @@
 # list rather than shortening it, so the threshold is set where those
 # functions sit instead of exempting them one by one.
 too-many-arguments-threshold = 10
+
+# A decoder or emitter is one match over the encoding, so long functions are expected there; this catches a runaway.
+too-many-lines-threshold = 300

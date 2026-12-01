@@ -123,164 +123,8 @@ impl Gpu {
             vs.and_then(|vs| fs.map(|fs| (vs, fs)))
         })?;
 
-        // Vertex buffers the shader reads; the stride travels with each buffer.
-        let mut feeds: Vec<Feed> = Vec::new();
-        // The array each feed reads, while feeds are not folded together.
-        let mut feed_arrays: Vec<Option<&state::VertexBuffer>> = Vec::new();
-        for buffer in &p.state.vertex_buffers {
-            let attributes: Vec<wgpu::VertexAttribute> = buffer
-                .attributes
-                .iter()
-                .filter(|a| p.vs_layout.attributes.contains(&(a.location as usize)))
-                .map(|a| wgpu::VertexAttribute {
-                    format: vertex_format(a.format),
-                    offset: u64::from(a.offset),
-                    shader_location: a.location,
-                })
-                .collect();
-            if attributes.is_empty() {
-                continue;
-            }
-            let upload = p
-                .uploads
-                .vertex
-                .iter()
-                .find(|v| v.array == buffer.index)
-                .ok_or("a bound vertex array with no bytes")?;
-            // An instanced array uploads only this instance's element, so its stride is zero.
-            let stride = match buffer.step {
-                state::StepMode::Instance => 0,
-                state::StepMode::Vertex => u64::from(buffer.stride),
-            };
-            // Metal drops a vertex whose stride runs past the end of the buffer.
-            let mut bytes = std::borrow::Cow::Borrowed(&upload.bytes[..]);
-            let whole = bytes.len().next_multiple_of(stride.max(1) as usize);
-            if whole != bytes.len() {
-                bytes.to_mut().resize(whole, 0);
-            }
-            let step = match buffer.step {
-                state::StepMode::Instance => wgpu::VertexStepMode::Instance,
-                state::StepMode::Vertex => wgpu::VertexStepMode::Vertex,
-            };
-            let read = upload.addr..upload.addr + upload.inside;
-            for (bytes, attributes, shift, part_stride) in
-                crate::within_stride(bytes, attributes, stride)
-            {
-                let (bytes, widened) = crate::aligned_stride(bytes, part_stride);
-                // Widening moves every element but the first.
-                let origin = shift
-                    .filter(|_| widened == stride || bytes.len() <= stride as usize)
-                    .map(|shift| (upload.addr + shift, upload.inside.saturating_sub(shift)));
-                feeds.push(Feed {
-                    bytes,
-                    origin,
-                    read: read.clone(),
-                    attributes,
-                    stride: widened,
-                    step,
-                });
-                feed_arrays.push(Some(buffer));
-            }
-        }
-        // Unbound locations read a constant buffer of the two default vectors.
-        let fed: Vec<usize> = feeds
-            .iter()
-            .flat_map(|f| f.attributes.iter().map(|a| a.shader_location as usize))
-            .collect();
-        let unfed: Vec<wgpu::VertexAttribute> = p
-            .vs_layout
-            .attributes
-            .iter()
-            .filter(|l| !fed.contains(l))
-            .map(|&location| wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: if p.state.fixed_attributes.contains(&(location as u32)) {
-                    DEFAULT_ATTRIBUTE
-                } else {
-                    ABSENT_ATTRIBUTE
-                },
-                shader_location: location as u32,
-            })
-            .collect();
-        if !unfed.is_empty() {
-            feed_arrays.push(None);
-            feeds.push(Feed {
-                bytes: std::borrow::Cow::Borrowed(&ATTRIBUTE_DEFAULTS),
-                origin: None,
-                read: 0..0,
-                attributes: unfed,
-                stride: 0,
-                step: wgpu::VertexStepMode::Vertex,
-            });
-        }
-        // What compute launches wrote on the device is copied over the stale guest bytes.
-        let patches: Vec<Vec<crate::Patch>> = feeds
-            .iter()
-            .map(|feed| self.vertex_patches(feed))
-            .collect::<std::result::Result<_, String>>()?;
-        // Bound in the order fed, each an array's bytes as read, so an instance's element is
-        // what it reads from its arrays.
-        let in_place =
-            patches.iter().all(Vec::is_empty) && feeds.len() <= self.vertex_buffer_limit as usize;
-        // Folding rearranges bytes on the CPU, so arrays with patches keep buffers of their own
-        // and only the rest are folded into what the limit leaves.
-        let (patched, plain): (Vec<_>, Vec<_>) = feeds
-            .into_iter()
-            .zip(patches)
-            .partition(|(_, patches)| !patches.is_empty());
-        let room = (self.vertex_buffer_limit as usize).saturating_sub(patched.len());
-        let plain: Vec<_> = plain.into_iter().map(|(feed, _)| feed).collect();
-        // An indirect draw's arrays stay in guest memory, which folding would rearrange.
-        if self.indirect.is_some()
-            && (!patched.is_empty() || plain.len() > self.vertex_buffer_limit as usize)
-        {
-            return Err("an indirect draw's vertex arrays cannot be bound as they are".into());
-        }
-        let folded = fit_vertex_buffers(plain, room as u32);
-        if patched.len() + folded.len() > self.vertex_buffer_limit as usize {
-            return Err("folds a vertex array a compute launch wrote on the device".into());
-        }
-        let feeds = patched
-            .into_iter()
-            .chain(folded.into_iter().map(|feed| (feed, Vec::new())));
-        let bound: Vec<Bound> = feeds
-            .map(|(f, patches)| {
-                // The patches are copied into it, so it is this draw's alone.
-                let (buffer, offset) = if self.indirect.is_some() && f.bytes.is_empty() {
-                    // An indirect draw's array, left in guest memory: kept in its pool's window.
-                    let Some((addr, _)) =
-                        f.origin.filter(|_| f.step == wgpu::VertexStepMode::Vertex)
-                    else {
-                        return Err("an indirect draw reads a vertex array it cannot keep".into());
-                    };
-                    let (pool, offset) = self.kept_window(addr, wgpu::BufferUsages::VERTEX, ctx)?;
-                    if !offset.is_multiple_of(4) {
-                        return Err("an indirect draw's vertex array is not word aligned".into());
-                    }
-                    (pool, offset)
-                } else if patches.is_empty() {
-                    let buffer = self.shared_buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX);
-                    (buffer, 0)
-                } else {
-                    (
-                        self.buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX),
-                        0,
-                    )
-                };
-                // Kept so the next instances can be laid out beside it; see `Gpu::emit_pending`.
-                let element = (f.step == wgpu::VertexStepMode::Instance && patches.is_empty())
-                    .then(|| f.bytes.to_vec());
-                Ok(Bound {
-                    buffer,
-                    offset,
-                    patches,
-                    attributes: f.attributes,
-                    stride: f.stride,
-                    step: f.step,
-                    element,
-                })
-            })
-            .collect::<std::result::Result<_, String>>()?;
+        let (feeds, feed_arrays) = vertex_feeds(p)?;
+        let (bound, in_place) = self.bind_vertex_buffers(feeds, ctx)?;
         let next_arrays: Option<Vec<(usize, state::VertexBuffer)>> = in_place
             .then(|| {
                 bound
@@ -713,315 +557,34 @@ impl Gpu {
             }
         };
         let joins = split.is_none();
+        let targets = PassTargets {
+            colour: colour_target,
+            extra_colours,
+            depth: depth_target,
+            globals: held_globals,
+            scratch,
+        };
         if let Some(why) = split {
             *self.pass_splits.entry(why).or_default() += 1;
         }
         if joins {
             self.passes_joined += 1;
             if let Some(open) = self.pass.as_mut() {
-                for global in held_globals {
+                for global in targets.globals {
                     if !open.globals.contains(&global) {
                         open.globals.push(global);
                     }
                 }
             }
         } else {
-            // Its own targets' waiting clears it makes as it begins; `take_batch` records the rest.
-            let colour_loads: Vec<wgpu::LoadOp<wgpu::Color>> = std::iter::once(&colour_target)
-                .chain(&extra_colours)
-                .map(
-                    |target| match target.as_ref().and_then(|t| self.take_clear(t)) {
-                        Some(PendingClear::Colour(colour)) => wgpu::LoadOp::Clear(colour),
-                        _ => wgpu::LoadOp::Load,
-                    },
-                )
-                .collect();
-            let depth_load = match depth_target.as_ref().and_then(|t| self.take_clear(t)) {
-                Some(PendingClear::Depth(value)) => wgpu::LoadOp::Clear(value),
-                _ => wgpu::LoadOp::Load,
-            };
-            let mut encoder = self.take_batch();
-            // Copied in once per pass; draws joining it render on, and `end_pass` copies it back.
-            if let Some((held, texture, size)) = &scratch {
-                encoder.copy_texture_to_texture(
-                    held.as_image_copy(),
-                    texture.as_image_copy(),
-                    *size,
-                );
-            }
-            for (_, layers) in &p.images {
-                for layer in layers {
-                    layer.copy_in(&mut encoder);
-                }
-            }
-            let vertex_patches = bound.iter().map(|b| (&b.buffer, &b.patches));
-            let group_patches = groups.patched.iter().map(|(b, p)| (b, p));
-            for (buffer, patches) in vertex_patches.chain(group_patches) {
-                for patch in patches {
-                    encoder.copy_buffer_to_buffer(
-                        &patch.source,
-                        patch.from,
-                        buffer,
-                        patch.to,
-                        patch.len,
-                    );
-                }
-            }
-            let colour_view = colour_target.as_ref().map(|t| self.view(t, None));
-            let extra_views: Vec<Option<wgpu::TextureView>> = extra_colours
-                .iter()
-                .map(|t| t.as_ref().map(|t| self.view(t, None)))
-                .collect();
-            let depth_view = depth_target.as_ref().map(|t| self.view(t, None));
-            // Output 0 first, at its location even when only later ones attach.
-            let colour: Vec<Option<wgpu::RenderPassColorAttachment>> =
-                std::iter::once(colour_view.as_ref())
-                    .chain(extra_views.iter().map(Option::as_ref))
-                    .zip(colour_loads)
-                    .take(colour_locations(colour_view.is_some(), &extra_views))
-                    .map(|(view, load)| {
-                        view.map(|view| wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })
-                    })
-                    .collect();
-            let timed = self.time_pass(|| {
-                let targets = colour_target
-                    .iter()
-                    .chain(extra_colours.iter().flatten())
-                    .chain(&depth_target);
-                format!("draws {}", crate::timing::attachments(targets))
-            });
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("draws"),
-                color_attachments: &colour,
-                depth_stencil_attachment: depth_view.as_ref().map(|view| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: depth_load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }
-                }),
-                timestamp_writes: self.render_timestamps(timed),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            // Kept open beside its encoder, which stays locked until `end_pass`.
-            let pass = pass.forget_lifetime();
-            self.restore_batch(encoder);
-            self.pass = Some(crate::OpenPass {
-                pass,
-                colour: colour_target,
-                extra_colours,
-                depth: depth_target,
-                globals: held_globals,
-                set: crate::PassState::default(),
-                pending: None,
-                timed,
-                scratch: scratch.clone(),
-            });
+            self.begin_pass(p, bound, groups, targets);
         }
-        let held_back;
         let timed = self.pass.as_ref().and_then(|open| open.timed);
         self.note_shaders(timed, || {
             format!("vs {:016x} fs {:016x}", shaders.0, shaders.1)
         });
-        {
-            // In pixels, except on the expanded route where the attachment is in texels.
-            let (sx, sy) = match p.render {
-                Render::Expanded => (p.state.grid.samples_x, p.state.grid.samples_y),
-                _ => (1, 1),
-            };
-            let viewport = &p.state.viewport;
-            let scissor = p.state.scissor;
-            let scissor = [
-                scissor.x0 * sx,
-                scissor.y0 * sy,
-                scissor.x1.saturating_sub(scissor.x0) * sx,
-                scissor.y1.saturating_sub(scissor.y0) * sy,
-            ];
-            let blends = std::iter::once(&p.state.target)
-                .chain(&p.state.extra_targets)
-                .flatten()
-                .any(|t| t.blend.is_some());
-            let blend_constant = blends.then_some(p.state.blend_constant);
-            let index_buffer = index
-                .as_ref()
-                .map(|(buffer, format, _, offset)| (buffer, *format, *offset));
-            // One pipeline, or one per sample with the geometry moved onto it.
-            let passes: Vec<(&wgpu::RenderPipeline, [f32; 6])> = pipelines
-                .iter()
-                .enumerate()
-                .map(|(sample, pipeline)| {
-                    let (shift_x, shift_y) = match pipelines.len() {
-                        1 => (0.0, 0.0),
-                        _ => p.state.grid.texel_shift(sample as u32),
-                    };
-                    let rect = [
-                        viewport.x * sx as f32 + shift_x,
-                        viewport.y * sy as f32 + shift_y,
-                        viewport.width * sx as f32,
-                        viewport.height * sy as f32,
-                        viewport.min_depth.clamp(0.0, 1.0),
-                        viewport.max_depth.clamp(0.0, 1.0),
-                    ];
-                    (pipeline, rect)
-                })
-                .collect();
-            // One instance, numbered so `instance_index` matches `gl_InstanceID`.
-            // One instance, numbered so `instance_index` matches `gl_InstanceID`.
-            let mut call = crate::DrawCall {
-                count: p.count,
-                base_vertex: index.as_ref().map(|(_, _, base, _)| *base),
-                instances: p.instance..p.instance + 1,
-                instanced: Vec::new(),
-                recipe: None,
-                indirect: indirect.clone(),
-            };
-            // The next instance of the draw before, in the state it left, widens that draw, its
-            // instanced arrays' elements laid out after the earlier instances'.
-            let max_stride = u64::from(self.device_limits.max_vertex_buffer_array_stride);
-            let mut instanced = Vec::new();
-            let mut mergeable = passes.len() == 1 && indirect.is_none();
-            for (slot, b) in bound.iter().enumerate() {
-                if b.step != wgpu::VertexStepMode::Instance {
-                    continue;
-                }
-                let Some(element) = b.element.as_deref() else {
-                    mergeable = false;
-                    continue;
-                };
-                let stride = crate::instance_stride(element.len());
-                mergeable &= !element.is_empty()
-                    && stride <= max_stride
-                    && b.attributes
-                        .iter()
-                        .all(|a| a.offset + a.format.size() <= stride);
-                instanced.push((slot, element));
-            }
-            let merges = mergeable
-                && self.pass.as_ref().is_some_and(|open| {
-                    open.pending
-                        .as_ref()
-                        .is_some_and(|d| d.continued_by(&call, &instanced))
-                        && open.set.holds(
-                            [&groups.vs, &groups.fs],
-                            &groups.offsets,
-                            bound.iter().map(|b| {
-                                (b.step == wgpu::VertexStepMode::Vertex).then_some(&b.buffer)
-                            }),
-                            scissor,
-                            blend_constant,
-                            index_buffer.map(|(buffer, format, _)| (buffer, format)),
-                            passes[0],
-                        )
-                });
-            if merges {
-                let open = self.pass.as_mut().expect("a pass was opened or joined");
-                if let Some(pending) = open.pending.as_mut() {
-                    pending.instances.end += 1;
-                    for ((_, _, elements), (_, element)) in
-                        pending.instanced.iter_mut().zip(&instanced)
-                    {
-                        elements.extend_from_slice(element);
-                    }
-                }
-                self.instances_merged += 1;
-            } else {
-                self.emit_pending();
-                if mergeable && !instanced.is_empty() {
-                    call.instanced = instanced
-                        .iter()
-                        .map(|(slot, element)| (*slot, element.len(), element.to_vec()))
-                        .collect();
-                    call.recipe = Some(Box::new(recipe));
-                }
-                let open = self.pass.as_mut().expect("a pass was opened or joined");
-                let (pass, set) = (&mut open.pass, &mut open.set);
-                let mut skipped = 0u64;
-                let mut fresh = |changed: bool| {
-                    skipped += u64::from(!changed);
-                    changed
-                };
-                for (slot, (group, offsets)) in [&groups.vs, &groups.fs]
-                    .into_iter()
-                    .zip(&groups.offsets)
-                    .enumerate()
-                {
-                    let now = Some((group.clone(), offsets.clone()));
-                    if fresh(set.groups[slot] != now) {
-                        pass.set_bind_group(slot as u32, group, offsets);
-                        set.groups[slot] = now;
-                    }
-                }
-                for (slot, b) in bound.iter().enumerate() {
-                    if set.vertex.len() <= slot {
-                        set.vertex.resize(slot + 1, None);
-                    }
-                    // Bound at an offset, it is set every time and named for no later draw.
-                    if b.offset != 0 {
-                        pass.set_vertex_buffer(slot as u32, b.buffer.slice(b.offset..));
-                        set.vertex[slot] = None;
-                    } else if fresh(set.vertex[slot].as_ref() != Some(&b.buffer)) {
-                        pass.set_vertex_buffer(slot as u32, b.buffer.slice(..));
-                        set.vertex[slot] = Some(b.buffer.clone());
-                    }
-                }
-                if fresh(set.scissor != Some(scissor)) {
-                    pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                    set.scissor = Some(scissor);
-                }
-                if let Some(constant) = blend_constant {
-                    if fresh(set.blend_constant != Some(constant)) {
-                        let [r, g, b, a] = constant;
-                        pass.set_blend_constant(wgpu::Color {
-                            r: f64::from(r),
-                            g: f64::from(g),
-                            b: f64::from(b),
-                            a: f64::from(a),
-                        });
-                        set.blend_constant = Some(constant);
-                    }
-                }
-                if let Some((buffer, format, offset)) = index_buffer {
-                    let now = Some((buffer.clone(), format));
-                    if offset != 0 {
-                        pass.set_index_buffer(buffer.slice(offset..), format);
-                        set.index = None;
-                    } else if fresh(set.index != now) {
-                        pass.set_index_buffer(buffer.slice(..), format);
-                        set.index = now;
-                    }
-                }
-                for &(pipeline, rect) in &passes {
-                    if fresh(set.pipeline.as_ref() != Some(pipeline)) {
-                        pass.set_pipeline(pipeline);
-                        set.pipeline = Some(pipeline.clone());
-                    }
-                    if fresh(set.viewport != Some(rect)) {
-                        pass.set_viewport(rect[0], rect[1], rect[2], rect[3], rect[4], rect[5]);
-                        set.viewport = Some(rect);
-                    }
-                    if !mergeable {
-                        call.record(pass);
-                    }
-                }
-                self.pass_calls_skipped += skipped;
-                if mergeable {
-                    open.pending = Some(call);
-                }
-            }
-            held_back = mergeable && !stores;
-        }
+        let mergeable = self.record_draw(p, recipe, pipelines, groups, bound, index, indirect);
+        let held_back = mergeable && !stores;
         if stores {
             self.end_pass();
             if let Some(encoder) = self.batch.as_mut() {
@@ -1048,6 +611,390 @@ impl Gpu {
             self.submit_batch();
         }
         Ok(held_back)
+    }
+
+    /// The device buffers the vertex feeds are bound as, and whether each is bound in place.
+    fn bind_vertex_buffers(
+        &mut self,
+        feeds: Vec<Feed<'_>>,
+        ctx: &mut ExecCtx,
+    ) -> std::result::Result<(Vec<Bound>, bool), String> {
+        // What compute launches wrote on the device is copied over the stale guest bytes.
+        let patches: Vec<Vec<crate::Patch>> = feeds
+            .iter()
+            .map(|feed| self.vertex_patches(feed))
+            .collect::<std::result::Result<_, String>>()?;
+        // Bound in the order fed, each an array's bytes as read, so an instance's element is
+        // what it reads from its arrays.
+        let in_place =
+            patches.iter().all(Vec::is_empty) && feeds.len() <= self.vertex_buffer_limit as usize;
+        // Folding rearranges bytes on the CPU, so arrays with patches keep buffers of their own
+        // and only the rest are folded into what the limit leaves.
+        let (patched, plain): (Vec<_>, Vec<_>) = feeds
+            .into_iter()
+            .zip(patches)
+            .partition(|(_, patches)| !patches.is_empty());
+        let room = (self.vertex_buffer_limit as usize).saturating_sub(patched.len());
+        let plain: Vec<_> = plain.into_iter().map(|(feed, _)| feed).collect();
+        // An indirect draw's arrays stay in guest memory, which folding would rearrange.
+        if self.indirect.is_some()
+            && (!patched.is_empty() || plain.len() > self.vertex_buffer_limit as usize)
+        {
+            return Err("an indirect draw's vertex arrays cannot be bound as they are".into());
+        }
+        let folded = fit_vertex_buffers(plain, room as u32);
+        if patched.len() + folded.len() > self.vertex_buffer_limit as usize {
+            return Err("folds a vertex array a compute launch wrote on the device".into());
+        }
+        let feeds = patched
+            .into_iter()
+            .chain(folded.into_iter().map(|feed| (feed, Vec::new())));
+        let bound: Vec<Bound> = feeds
+            .map(|(f, patches)| {
+                // The patches are copied into it, so it is this draw's alone.
+                let (buffer, offset) = if self.indirect.is_some() && f.bytes.is_empty() {
+                    // An indirect draw's array, left in guest memory: kept in its pool's window.
+                    let Some((addr, _)) =
+                        f.origin.filter(|_| f.step == wgpu::VertexStepMode::Vertex)
+                    else {
+                        return Err("an indirect draw reads a vertex array it cannot keep".into());
+                    };
+                    let (pool, offset) = self.kept_window(addr, wgpu::BufferUsages::VERTEX, ctx)?;
+                    if !offset.is_multiple_of(4) {
+                        return Err("an indirect draw's vertex array is not word aligned".into());
+                    }
+                    (pool, offset)
+                } else if patches.is_empty() {
+                    let buffer = self.shared_buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX);
+                    (buffer, 0)
+                } else {
+                    (
+                        self.buffer("vertex", &f.bytes, wgpu::BufferUsages::VERTEX),
+                        0,
+                    )
+                };
+                // Kept so the next instances can be laid out beside it; see `Gpu::emit_pending`.
+                let element = (f.step == wgpu::VertexStepMode::Instance && patches.is_empty())
+                    .then(|| f.bytes.to_vec());
+                Ok(Bound {
+                    buffer,
+                    offset,
+                    patches,
+                    attributes: f.attributes,
+                    stride: f.stride,
+                    step: f.step,
+                    element,
+                })
+            })
+            .collect::<std::result::Result<_, String>>()?;
+        Ok((bound, in_place))
+    }
+
+    /// Record the draw into the open pass, or widen the held-back one it continues. Returns
+    /// whether the draw can still be merged into.
+    fn record_draw(
+        &mut self,
+        p: &Prepared,
+        recipe: Recipe,
+        pipelines: &[wgpu::RenderPipeline],
+        groups: &Groups,
+        bound: &[Bound],
+        index: Option<(wgpu::Buffer, wgpu::IndexFormat, i32, u64)>,
+        indirect: Option<wgpu::Buffer>,
+    ) -> bool {
+        // In pixels, except on the expanded route where the attachment is in texels.
+        let (sx, sy) = match p.render {
+            Render::Expanded => (p.state.grid.samples_x, p.state.grid.samples_y),
+            _ => (1, 1),
+        };
+        let viewport = &p.state.viewport;
+        let scissor = p.state.scissor;
+        let scissor = [
+            scissor.x0 * sx,
+            scissor.y0 * sy,
+            scissor.x1.saturating_sub(scissor.x0) * sx,
+            scissor.y1.saturating_sub(scissor.y0) * sy,
+        ];
+        let blends = std::iter::once(&p.state.target)
+            .chain(&p.state.extra_targets)
+            .flatten()
+            .any(|t| t.blend.is_some());
+        let blend_constant = blends.then_some(p.state.blend_constant);
+        let index_buffer = index
+            .as_ref()
+            .map(|(buffer, format, _, offset)| (buffer, *format, *offset));
+        // One pipeline, or one per sample with the geometry moved onto it.
+        let passes: Vec<(&wgpu::RenderPipeline, [f32; 6])> = pipelines
+            .iter()
+            .enumerate()
+            .map(|(sample, pipeline)| {
+                let (shift_x, shift_y) = match pipelines.len() {
+                    1 => (0.0, 0.0),
+                    _ => p.state.grid.texel_shift(sample as u32),
+                };
+                let rect = [
+                    viewport.x * sx as f32 + shift_x,
+                    viewport.y * sy as f32 + shift_y,
+                    viewport.width * sx as f32,
+                    viewport.height * sy as f32,
+                    viewport.min_depth.clamp(0.0, 1.0),
+                    viewport.max_depth.clamp(0.0, 1.0),
+                ];
+                (pipeline, rect)
+            })
+            .collect();
+        // One instance, numbered so `instance_index` matches `gl_InstanceID`.
+        let mut call = crate::DrawCall {
+            count: p.count,
+            base_vertex: index.as_ref().map(|(_, _, base, _)| *base),
+            instances: p.instance..p.instance + 1,
+            instanced: Vec::new(),
+            recipe: None,
+            indirect: indirect.clone(),
+        };
+        // The next instance of the draw before, in the state it left, widens that draw, its
+        // instanced arrays' elements laid out after the earlier instances'.
+        let max_stride = u64::from(self.device_limits.max_vertex_buffer_array_stride);
+        let mut instanced = Vec::new();
+        let mut mergeable = passes.len() == 1 && indirect.is_none();
+        for (slot, b) in bound.iter().enumerate() {
+            if b.step != wgpu::VertexStepMode::Instance {
+                continue;
+            }
+            let Some(element) = b.element.as_deref() else {
+                mergeable = false;
+                continue;
+            };
+            let stride = crate::instance_stride(element.len());
+            mergeable &= !element.is_empty()
+                && stride <= max_stride
+                && b.attributes
+                    .iter()
+                    .all(|a| a.offset + a.format.size() <= stride);
+            instanced.push((slot, element));
+        }
+        let merges = mergeable
+            && self.pass.as_ref().is_some_and(|open| {
+                open.pending
+                    .as_ref()
+                    .is_some_and(|d| d.continued_by(&call, &instanced))
+                    && open.set.holds(
+                        [&groups.vs, &groups.fs],
+                        &groups.offsets,
+                        bound
+                            .iter()
+                            .map(|b| (b.step == wgpu::VertexStepMode::Vertex).then_some(&b.buffer)),
+                        scissor,
+                        blend_constant,
+                        index_buffer.map(|(buffer, format, _)| (buffer, format)),
+                        passes[0],
+                    )
+            });
+        if merges {
+            let open = self.pass.as_mut().expect("a pass was opened or joined");
+            if let Some(pending) = open.pending.as_mut() {
+                pending.instances.end += 1;
+                for ((_, _, elements), (_, element)) in pending.instanced.iter_mut().zip(&instanced)
+                {
+                    elements.extend_from_slice(element);
+                }
+            }
+            self.instances_merged += 1;
+        } else {
+            self.emit_pending();
+            if mergeable && !instanced.is_empty() {
+                call.instanced = instanced
+                    .iter()
+                    .map(|(slot, element)| (*slot, element.len(), element.to_vec()))
+                    .collect();
+                call.recipe = Some(Box::new(recipe));
+            }
+            let open = self.pass.as_mut().expect("a pass was opened or joined");
+            let (pass, set) = (&mut open.pass, &mut open.set);
+            let mut skipped = 0u64;
+            let mut fresh = |changed: bool| {
+                skipped += u64::from(!changed);
+                changed
+            };
+            for (slot, (group, offsets)) in [&groups.vs, &groups.fs]
+                .into_iter()
+                .zip(&groups.offsets)
+                .enumerate()
+            {
+                let now = Some((group.clone(), offsets.clone()));
+                if fresh(set.groups[slot] != now) {
+                    pass.set_bind_group(slot as u32, group, offsets);
+                    set.groups[slot] = now;
+                }
+            }
+            for (slot, b) in bound.iter().enumerate() {
+                if set.vertex.len() <= slot {
+                    set.vertex.resize(slot + 1, None);
+                }
+                // Bound at an offset, it is set every time and named for no later draw.
+                if b.offset != 0 {
+                    pass.set_vertex_buffer(slot as u32, b.buffer.slice(b.offset..));
+                    set.vertex[slot] = None;
+                } else if fresh(set.vertex[slot].as_ref() != Some(&b.buffer)) {
+                    pass.set_vertex_buffer(slot as u32, b.buffer.slice(..));
+                    set.vertex[slot] = Some(b.buffer.clone());
+                }
+            }
+            if fresh(set.scissor != Some(scissor)) {
+                pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                set.scissor = Some(scissor);
+            }
+            if let Some(constant) = blend_constant {
+                if fresh(set.blend_constant != Some(constant)) {
+                    let [r, g, b, a] = constant;
+                    pass.set_blend_constant(wgpu::Color {
+                        r: f64::from(r),
+                        g: f64::from(g),
+                        b: f64::from(b),
+                        a: f64::from(a),
+                    });
+                    set.blend_constant = Some(constant);
+                }
+            }
+            if let Some((buffer, format, offset)) = index_buffer {
+                let now = Some((buffer.clone(), format));
+                if offset != 0 {
+                    pass.set_index_buffer(buffer.slice(offset..), format);
+                    set.index = None;
+                } else if fresh(set.index != now) {
+                    pass.set_index_buffer(buffer.slice(..), format);
+                    set.index = now;
+                }
+            }
+            for &(pipeline, rect) in &passes {
+                if fresh(set.pipeline.as_ref() != Some(pipeline)) {
+                    pass.set_pipeline(pipeline);
+                    set.pipeline = Some(pipeline.clone());
+                }
+                if fresh(set.viewport != Some(rect)) {
+                    pass.set_viewport(rect[0], rect[1], rect[2], rect[3], rect[4], rect[5]);
+                    set.viewport = Some(rect);
+                }
+                if !mergeable {
+                    call.record(pass);
+                }
+            }
+            self.pass_calls_skipped += skipped;
+            if mergeable {
+                open.pending = Some(call);
+            }
+        }
+        mergeable
+    }
+
+    /// Open a render pass over the draw's targets, first copying in what it needs on the device.
+    fn begin_pass(&mut self, p: &Prepared, bound: &[Bound], groups: &Groups, targets: PassTargets) {
+        let PassTargets {
+            colour: colour_target,
+            extra_colours,
+            depth: depth_target,
+            globals: held_globals,
+            scratch,
+        } = targets;
+        // Its own targets' waiting clears it makes as it begins; `take_batch` records the rest.
+        let colour_loads: Vec<wgpu::LoadOp<wgpu::Color>> = std::iter::once(&colour_target)
+            .chain(&extra_colours)
+            .map(
+                |target| match target.as_ref().and_then(|t| self.take_clear(t)) {
+                    Some(PendingClear::Colour(colour)) => wgpu::LoadOp::Clear(colour),
+                    _ => wgpu::LoadOp::Load,
+                },
+            )
+            .collect();
+        let depth_load = match depth_target.as_ref().and_then(|t| self.take_clear(t)) {
+            Some(PendingClear::Depth(value)) => wgpu::LoadOp::Clear(value),
+            _ => wgpu::LoadOp::Load,
+        };
+        let mut encoder = self.take_batch();
+        // Copied in once per pass; draws joining it render on, and `end_pass` copies it back.
+        if let Some((held, texture, size)) = &scratch {
+            encoder.copy_texture_to_texture(held.as_image_copy(), texture.as_image_copy(), *size);
+        }
+        for (_, layers) in &p.images {
+            for layer in layers {
+                layer.copy_in(&mut encoder);
+            }
+        }
+        let vertex_patches = bound.iter().map(|b| (&b.buffer, &b.patches));
+        let group_patches = groups.patched.iter().map(|(b, p)| (b, p));
+        for (buffer, patches) in vertex_patches.chain(group_patches) {
+            for patch in patches {
+                encoder.copy_buffer_to_buffer(
+                    &patch.source,
+                    patch.from,
+                    buffer,
+                    patch.to,
+                    patch.len,
+                );
+            }
+        }
+        let colour_view = colour_target.as_ref().map(|t| self.view(t, None));
+        let extra_views: Vec<Option<wgpu::TextureView>> = extra_colours
+            .iter()
+            .map(|t| t.as_ref().map(|t| self.view(t, None)))
+            .collect();
+        let depth_view = depth_target.as_ref().map(|t| self.view(t, None));
+        // Output 0 first, at its location even when only later ones attach.
+        let colour: Vec<Option<wgpu::RenderPassColorAttachment>> =
+            std::iter::once(colour_view.as_ref())
+                .chain(extra_views.iter().map(Option::as_ref))
+                .zip(colour_loads)
+                .take(colour_locations(colour_view.is_some(), &extra_views))
+                .map(|(view, load)| {
+                    view.map(|view| wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })
+                })
+                .collect();
+        let timed = self.time_pass(|| {
+            let targets = colour_target
+                .iter()
+                .chain(extra_colours.iter().flatten())
+                .chain(&depth_target);
+            format!("draws {}", crate::timing::attachments(targets))
+        });
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("draws"),
+            color_attachments: &colour,
+            depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: depth_load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }
+            }),
+            timestamp_writes: self.render_timestamps(timed),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        // Kept open beside its encoder, which stays locked until `end_pass`.
+        let pass = pass.forget_lifetime();
+        self.restore_batch(encoder);
+        self.pass = Some(crate::OpenPass {
+            pass,
+            colour: colour_target,
+            extra_colours,
+            depth: depth_target,
+            globals: held_globals,
+            set: crate::PassState::default(),
+            pending: None,
+            timed,
+            scratch: scratch.clone(),
+        });
     }
 
     /// The texture draws into a colour target larger than their depth surface render to, one per
@@ -1260,6 +1207,15 @@ fn colour_locations<T>(output_0: bool, extras: &[Option<T>]) -> usize {
     }
 }
 
+/// The attachments, scratch copy and held globals of the pass a draw opens.
+struct PassTargets {
+    colour: Option<wgpu::Texture>,
+    extra_colours: Vec<Option<wgpu::Texture>>,
+    depth: Option<wgpu::Texture>,
+    globals: Vec<(wgpu::Buffer, bool)>,
+    scratch: Option<(wgpu::Texture, wgpu::Texture, wgpu::Extent3d)>,
+}
+
 /// A draw's bind groups, and the buffers of its own that copies fill before its pass: constant
 /// buffers with what compute launches wrote over them, and copies of written globals.
 struct Groups {
@@ -1316,4 +1272,101 @@ impl Recipe {
         }
         self.clone().with_buffers(buffers)
     }
+}
+
+/// The vertex buffers the shader reads, one feed per piece, with the array each reads.
+fn vertex_feeds(
+    p: &Prepared,
+) -> std::result::Result<(Vec<Feed<'_>>, Vec<Option<&state::VertexBuffer>>), String> {
+    // Vertex buffers the shader reads; the stride travels with each buffer.
+    let mut feeds: Vec<Feed> = Vec::new();
+    // The array each feed reads, while feeds are not folded together.
+    let mut feed_arrays: Vec<Option<&state::VertexBuffer>> = Vec::new();
+    for buffer in &p.state.vertex_buffers {
+        let attributes: Vec<wgpu::VertexAttribute> = buffer
+            .attributes
+            .iter()
+            .filter(|a| p.vs_layout.attributes.contains(&(a.location as usize)))
+            .map(|a| wgpu::VertexAttribute {
+                format: vertex_format(a.format),
+                offset: u64::from(a.offset),
+                shader_location: a.location,
+            })
+            .collect();
+        if attributes.is_empty() {
+            continue;
+        }
+        let upload = p
+            .uploads
+            .vertex
+            .iter()
+            .find(|v| v.array == buffer.index)
+            .ok_or("a bound vertex array with no bytes")?;
+        // An instanced array uploads only this instance's element, so its stride is zero.
+        let stride = match buffer.step {
+            state::StepMode::Instance => 0,
+            state::StepMode::Vertex => u64::from(buffer.stride),
+        };
+        // Metal drops a vertex whose stride runs past the end of the buffer.
+        let mut bytes = std::borrow::Cow::Borrowed(&upload.bytes[..]);
+        let whole = bytes.len().next_multiple_of(stride.max(1) as usize);
+        if whole != bytes.len() {
+            bytes.to_mut().resize(whole, 0);
+        }
+        let step = match buffer.step {
+            state::StepMode::Instance => wgpu::VertexStepMode::Instance,
+            state::StepMode::Vertex => wgpu::VertexStepMode::Vertex,
+        };
+        let read = upload.addr..upload.addr + upload.inside;
+        for (bytes, attributes, shift, part_stride) in
+            crate::within_stride(bytes, attributes, stride)
+        {
+            let (bytes, widened) = crate::aligned_stride(bytes, part_stride);
+            // Widening moves every element but the first.
+            let origin = shift
+                .filter(|_| widened == stride || bytes.len() <= stride as usize)
+                .map(|shift| (upload.addr + shift, upload.inside.saturating_sub(shift)));
+            feeds.push(Feed {
+                bytes,
+                origin,
+                read: read.clone(),
+                attributes,
+                stride: widened,
+                step,
+            });
+            feed_arrays.push(Some(buffer));
+        }
+    }
+    // Unbound locations read a constant buffer of the two default vectors.
+    let fed: Vec<usize> = feeds
+        .iter()
+        .flat_map(|f| f.attributes.iter().map(|a| a.shader_location as usize))
+        .collect();
+    let unfed: Vec<wgpu::VertexAttribute> = p
+        .vs_layout
+        .attributes
+        .iter()
+        .filter(|l| !fed.contains(l))
+        .map(|&location| wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: if p.state.fixed_attributes.contains(&(location as u32)) {
+                DEFAULT_ATTRIBUTE
+            } else {
+                ABSENT_ATTRIBUTE
+            },
+            shader_location: location as u32,
+        })
+        .collect();
+    if !unfed.is_empty() {
+        feed_arrays.push(None);
+        feeds.push(Feed {
+            bytes: std::borrow::Cow::Borrowed(&ATTRIBUTE_DEFAULTS),
+            origin: None,
+            read: 0..0,
+            attributes: unfed,
+            stride: 0,
+            step: wgpu::VertexStepMode::Vertex,
+        });
+    }
+    Ok((feeds, feed_arrays))
 }

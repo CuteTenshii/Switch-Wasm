@@ -760,6 +760,7 @@ impl Cpu {
     /// Execute one body op. Takes `&Op` on purpose: by value, the compiler
     /// hoists every arm's field loads above the jump table.
     #[inline(always)]
+    #[allow(clippy::too_many_lines, reason = "one arm per op")]
     fn exec_op(&mut self, op: &Op, here: Here) -> Result<()> {
         match *op {
             Op::Nop => {}

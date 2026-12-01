@@ -17,6 +17,9 @@ use switch_shader::compiled::Compiled;
 use switch_shader::texture::TextureSlot;
 use switch_shader::wgsl::{self, Coverage, Layout, Stage, Translation};
 
+/// Triangle list indices as little-endian `u32` bytes, and the base vertex.
+type Assembled = (Arc<[u8]>, i32);
+
 impl Gpu {
     /// Decide whether a draw can run here, without uploading anything.
     pub(super) fn check(
@@ -159,25 +162,8 @@ impl Gpu {
         let mut fs_layout = Layout::of(&fs, Stage::Fragment);
         bind_fetch_levels(engine, ctx, &mut vs_layout, ShaderStage::VertexB)?;
         bind_fetch_levels(engine, ctx, &mut fs_layout, ShaderStage::Fragment)?;
-        let storage_limit = self
-            .device_limits
-            .clone()
-            .max_storage_buffers_per_shader_stage as usize;
         let limits = self.device_limits.clone();
-        for (stage, layout) in [("vertex", &vs_layout), ("fragment", &fs_layout)] {
-            if layout.textures.len() > limits.max_sampled_textures_per_shader_stage as usize {
-                return Err(format!(
-                    "{} textures in the {stage} stage, past the device's limit",
-                    layout.textures.len()
-                ));
-            }
-            let buffers = usize::from(!layout.const_banks.is_empty()) + layout.globals.len();
-            if buffers > storage_limit {
-                return Err(format!(
-                    "{buffers} storage buffers in the {stage} stage, past the device's {storage_limit}"
-                ));
-            }
-        }
+        self.check_stage_limits(&vs_layout, &fs_layout)?;
         let origin = engine.window_origin();
         fs_layout.window_height = origin.lower_left.then(|| engine.surface_clip_height());
         // A depth-only pass has no colour output; past output 0, each output up to the last
@@ -230,32 +216,7 @@ impl Gpu {
                 per_sample_pass: !state.grid.samples_at_texel_centres(),
             });
         }
-        // Integer attributes come from the draw's registers.
-        vs_layout.integer_attributes = state
-            .vertex_buffers
-            .iter()
-            .flat_map(|buffer| &buffer.attributes)
-            .filter(|a| a.base() != AttributeBase::Float)
-            .map(|a| (a.location as usize, a.base()))
-            .collect();
-        // WebGPU has no BGRA vertex format, so the entry point swaps.
-        vs_layout.bgra_attributes = state
-            .vertex_buffers
-            .iter()
-            .flat_map(|buffer| &buffer.attributes)
-            .filter(|a| a.is_bgra)
-            .map(|a| a.location as usize)
-            .collect();
-        // And which arrive as one 10-10-10-2 word to unpack.
-        vs_layout.packed_attributes = state
-            .vertex_buffers
-            .iter()
-            .flat_map(|buffer| &buffer.attributes)
-            .filter_map(|a| match a.format {
-                state::VertexFormat::Packed1010102(packing) => Some((a.location as usize, packing)),
-                _ => None,
-            })
-            .collect();
+        bind_vertex_attributes(&mut vs_layout, &state);
         // One bind group per stage; see `Layout::group`.
         vs_layout.group = 0;
         fs_layout.group = 1;
@@ -421,8 +382,96 @@ impl Gpu {
             }
         }
 
-        // Fans, quad strips and polygons become triangle lists.
-        let assembled = match (state.expand, &uploads.index) {
+        let assembled = self.assemble_triangles(engine, &state, &uploads)?;
+
+        let mut globals = self.global_uploads(&vs_layout, ShaderStage::VertexB, &uploads, ctx)?;
+        globals.extend(self.global_uploads(&fs_layout, ShaderStage::Fragment, &uploads, ctx)?);
+        // WebGPU refuses a buffer bound read-only where the same draw writes it, so a fragment
+        // read of one binds it writable too, and a vertex read, which cannot, reads a copy.
+        let written: Vec<wgpu::Buffer> = globals
+            .iter()
+            .filter(|g| g.writes)
+            .filter_map(|g| g.held.clone())
+            .collect();
+        for global in &mut globals {
+            let shares = global.held.as_ref().is_some_and(|h| written.contains(h));
+            if !shares || global.writes {
+                continue;
+            }
+            if global.stage != Some(ShaderStage::Fragment) {
+                global.snapshot = true;
+                continue;
+            }
+            global.writes = true;
+            fs_layout.globals[global.slot as usize].written = true;
+        }
+        for global in &globals {
+            let layout = match global.stage {
+                Some(ShaderStage::Fragment) => &mut fs_layout,
+                _ => &mut vs_layout,
+            };
+            layout.globals[global.slot as usize].base = global.base;
+        }
+
+        self.trace_draw(engine, &state, color, depth, &uploads);
+        Ok(Prepared {
+            state,
+            render,
+            color,
+            extra_colors,
+            color_scratch,
+            depth,
+            vs,
+            fs,
+            serials,
+            vs_layout,
+            fs_layout,
+            uploads,
+            constant_patches,
+            globals,
+            count: match &assembled {
+                Some((indices, _)) => (indices.len() / 4) as u32,
+                None => engine.last_draw.count,
+            },
+            assembled,
+            instance: engine.instance_id(),
+            images,
+        })
+    }
+
+    /// Refuse a draw whose stages bind more textures or storage buffers than the device allows.
+    fn check_stage_limits(
+        &self,
+        vs_layout: &Layout,
+        fs_layout: &Layout,
+    ) -> std::result::Result<(), String> {
+        let limits = &self.device_limits;
+        let storage_limit = limits.max_storage_buffers_per_shader_stage as usize;
+        for (stage, layout) in [("vertex", vs_layout), ("fragment", fs_layout)] {
+            if layout.textures.len() > limits.max_sampled_textures_per_shader_stage as usize {
+                return Err(format!(
+                    "{} textures in the {stage} stage, past the device's limit",
+                    layout.textures.len()
+                ));
+            }
+            let buffers = usize::from(!layout.const_banks.is_empty()) + layout.globals.len();
+            if buffers > storage_limit {
+                return Err(format!(
+                    "{buffers} storage buffers in the {stage} stage, past the device's {storage_limit}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fans, quad strips and polygons as a triangle list, with its base vertex.
+    fn assemble_triangles(
+        &mut self,
+        engine: &Engine3D,
+        state: &Pipeline,
+        uploads: &Uploads,
+    ) -> std::result::Result<Option<Assembled>, String> {
+        Ok(match (state.expand, &uploads.index) {
             // Indexed: triples index the index list; base vertex is the lowest index.
             (Some(primitive), Some(index)) => {
                 let triangles =
@@ -461,37 +510,17 @@ impl Gpu {
                 Some((bytes, 0))
             }
             (None, _) => None,
-        };
+        })
+    }
 
-        let mut globals = self.global_uploads(&vs_layout, ShaderStage::VertexB, &uploads, ctx)?;
-        globals.extend(self.global_uploads(&fs_layout, ShaderStage::Fragment, &uploads, ctx)?);
-        // WebGPU refuses a buffer bound read-only where the same draw writes it, so a fragment
-        // read of one binds it writable too, and a vertex read, which cannot, reads a copy.
-        let written: Vec<wgpu::Buffer> = globals
-            .iter()
-            .filter(|g| g.writes)
-            .filter_map(|g| g.held.clone())
-            .collect();
-        for global in &mut globals {
-            let shares = global.held.as_ref().is_some_and(|h| written.contains(h));
-            if !shares || global.writes {
-                continue;
-            }
-            if global.stage != Some(ShaderStage::Fragment) {
-                global.snapshot = true;
-                continue;
-            }
-            global.writes = true;
-            fs_layout.globals[global.slot as usize].written = true;
-        }
-        for global in &globals {
-            let layout = match global.stage {
-                Some(ShaderStage::Fragment) => &mut fs_layout,
-                _ => &mut vs_layout,
-            };
-            layout.globals[global.slot as usize].base = global.base;
-        }
-
+    fn trace_draw(
+        &self,
+        engine: &Engine3D,
+        state: &Pipeline,
+        color: Option<Target>,
+        depth: Option<Target>,
+        uploads: &Uploads,
+    ) {
         if switch_core::trace::enabled(switch_core::trace::Trace::GpuTex) {
             // Trace what the draw renders into.
             switch_core::traceln!(
@@ -563,29 +592,6 @@ impl Gpu {
                 );
             }
         }
-        Ok(Prepared {
-            state,
-            render,
-            color,
-            extra_colors,
-            color_scratch,
-            depth,
-            vs,
-            fs,
-            serials,
-            vs_layout,
-            fs_layout,
-            uploads,
-            constant_patches,
-            globals,
-            count: match &assembled {
-                Some((indices, _)) => (indices.len() / 4) as u32,
-                None => engine.last_draw.count,
-            },
-            assembled,
-            instance: engine.instance_id(),
-            images,
-        })
     }
 
     /// The images a draw's fragment stage stores to, held as storage textures, with their
@@ -922,4 +928,34 @@ pub(super) fn bind_levels_from(
         layout.bind_fetch_levels(base, levels);
     }
     Ok(())
+}
+
+/// The vertex stage's attribute kinds, from the draw's registers.
+fn bind_vertex_attributes(vs_layout: &mut Layout, state: &Pipeline) {
+    // Integer attributes come from the draw's registers.
+    vs_layout.integer_attributes = state
+        .vertex_buffers
+        .iter()
+        .flat_map(|buffer| &buffer.attributes)
+        .filter(|a| a.base() != AttributeBase::Float)
+        .map(|a| (a.location as usize, a.base()))
+        .collect();
+    // WebGPU has no BGRA vertex format, so the entry point swaps.
+    vs_layout.bgra_attributes = state
+        .vertex_buffers
+        .iter()
+        .flat_map(|buffer| &buffer.attributes)
+        .filter(|a| a.is_bgra)
+        .map(|a| a.location as usize)
+        .collect();
+    // And which arrive as one 10-10-10-2 word to unpack.
+    vs_layout.packed_attributes = state
+        .vertex_buffers
+        .iter()
+        .flat_map(|buffer| &buffer.attributes)
+        .filter_map(|a| match a.format {
+            state::VertexFormat::Packed1010102(packing) => Some((a.location as usize, packing)),
+            _ => None,
+        })
+        .collect();
 }

@@ -17,6 +17,7 @@ pub(super) fn lop_pred(insn: u64, test_at: u32) -> Option<(u8, LopTest)> {
     Some((p, test))
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per opcode")]
 pub(super) fn decode_alu(insn: u64) -> Op {
     let un = Op::Unimplemented { raw: insn };
 
