@@ -37,5 +37,5 @@ Each stage builds, passes `cargo test --workspace` and clippy, keeps every title
 ## Video
 
 - Mario Kart 8 Deluxe's menu movie plays, but its decode is wrong in ways not yet recorded.
-- H.264 with Chrome's software decoder drops pictures that arrive out of display order, since the rebuilt SPS asks for no reordering (`docs/video.md`).
+- H.264 without a hardware decoder: `prefer-hardware` fails to configure, and the software decoder drops pictures that arrive out of display order under the rebuilt SPS's no reordering; it would need a reorder depth that holds pictures back (`docs/video.md`).
 - JD2022's intro video decodes and plays; see `docs/video.md` for what is still missing: counter output for streams that adapt probabilities (which also cannot go to the browser's decoder, so they decode in software), nvdec surfaces in guest memory, and VIC pitch alignment.

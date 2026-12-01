@@ -50,7 +50,8 @@ The driver keeps a stream's parameter sets and gives nvdec only slice data: Anne
 - The SPS's VUI asks for no reordering (`max_num_reorder_frames` 0). Chrome's hardware decoder then hands every picture back as soon as it is decoded, in decode order and with the same bytes; nvdec writes each picture to its surface at once, so the order does not matter. Without it the decoder held up to four pictures for display order.
 - The browser's decoder (`WebDecoder`, WebCodecs on the system worker, which runs every SVC) is asynchronous, so a picture lands between slices. A VIC submit whose slot 0 surface is still decoding is asked again (`Submitted::Waiting`, the ioctl retried 1 ms later), before it reserves any syncpoint, and composes without it after 1000 asks.
 - `~/Perso/nvdec-h264` (outside the repository) is a homebrew that drives nvdec and VIC as a title's driver does over an x264 clip with CABAC, 8x8 transforms and B-frames, and prints a hash of each composed frame's planes. In Chrome all 24 match ffmpeg's decode.
-- Chrome's software decoder (ffmpeg, where there is no hardware H.264) takes no reordering literally and drops pictures that arrive out of display order: half of the test clip's.
+- Chrome's software decoder (ffmpeg) takes no reordering literally and drops pictures that arrive out of display order. An x264 clip with B-frames (24 pictures, CABAC, 8x8 transforms) given this SPS in Chromium 158 delivers 9 of 24; with the encoder's own SPS, or `max_num_reorder_frames` 2 or more, all 24 come back in display order, but the decoder then holds that many pictures until later ones arrive, and a `flush()` after each picture drops them again. The half of `~/Perso/nvdec-h264`'s clip lost was not reproduced.
+- `H264` asks for `prefer-hardware`. Where Chromium has no hardware H.264 (headless on macOS, measured), `isConfigSupported` says no and `configure` fails, so the software decoder is never reached and no picture comes back.
 
 ## VIC
 
