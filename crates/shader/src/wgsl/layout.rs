@@ -3,7 +3,7 @@
 use super::Translation;
 use crate::attribute::{AttributeBase, Packed1010102};
 use crate::isa::{AtomOp, AtomType, TexDim};
-use crate::texture::{SwizzleSource, TextureSlot};
+use crate::texture::{LodRange, SwizzleSource, TextureSlot};
 
 /// A buffer a shader reaches through a 64-bit constant-bank descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,8 @@ pub struct TextureBinding {
     pub sized_only: bool,
     /// Set by the backend when it binds the image's mip level `shrink` in its place.
     pub shrink: u32,
+    /// What the descriptor's sampler says about levels; filled from the TSC by the backend.
+    pub lod: LodRange,
 }
 
 /// A 2D image or array a program stores to, each layer bound as a write-only storage texture.
@@ -407,6 +409,7 @@ impl Layout {
                     sampler: None,
                     sized_only: translated.sized_only.contains(&slot),
                     shrink: 0,
+                    lod: LodRange::default(),
                 })
                 .collect(),
             images: translated

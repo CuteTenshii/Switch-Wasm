@@ -14,11 +14,81 @@ impl ConstantSource for HashMap<(u8, u16), f32> {
     }
 }
 
+/// How a sample picks its mip level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lod {
+    /// An explicit level, before the sampler's bias.
+    Level(f32),
+    /// The coordinates' derivatives along the quad's x and y, in coordinate order, and a bias
+    /// added to the level they give.
+    Gradient {
+        dx: [f32; 3],
+        dy: [f32; 3],
+        bias: f32,
+    },
+}
+
+/// Where a sample reads, by what its image is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SampleAt {
+    /// A 2D image or array layer; `layer` is 0 for a plain image.
+    Plane {
+        u: f32,
+        v: f32,
+        layer: u32,
+    },
+    Volume {
+        u: f32,
+        v: f32,
+        w: f32,
+    },
+    Cube {
+        s: f32,
+        t: f32,
+        r: f32,
+    },
+    CubeArray {
+        s: f32,
+        t: f32,
+        r: f32,
+        cube: u32,
+    },
+    /// A shadow sample against `reference`.
+    Compare {
+        u: f32,
+        v: f32,
+        layer: u32,
+        reference: f32,
+    },
+}
+
 /// Resolves a `texs` sample. `handle` is the packed `imageId | samplerId << 20`,
 /// already read via [`ConstantSource`] by [`Invocation::execute`].
 pub trait TextureSource {
     /// Sample `handle` at `(u, v)` of array layer `layer` (0 if not an array).
     fn sample(&self, handle: u32, u: f32, v: f32, layer: u32) -> ShaderResult<[f32; 4]>;
+
+    /// Sample `at` choosing its mip level by `lod`. A source without mip levels reads level 0.
+    fn sample_at(&self, handle: u32, at: SampleAt, _lod: Lod) -> ShaderResult<[f32; 4]> {
+        match at {
+            SampleAt::Plane { u, v, layer } => self.sample(handle, u, v, layer),
+            SampleAt::Volume { u, v, w } => self.sample_3d(handle, u, v, w),
+            SampleAt::Cube { s, t, r } => self.sample_cube(handle, s, t, r),
+            SampleAt::CubeArray { s, t, r, cube } => self.sample_cube_array(handle, s, t, r, cube),
+            SampleAt::Compare {
+                u,
+                v,
+                layer,
+                reference,
+            } => self.sample_compare(handle, u, v, layer, reference),
+        }
+    }
+
+    /// The raw level of detail `lod` asks of `at` after the sampler's bias, and the level it
+    /// selects once the sampler's range and the image have clamped it; `tmml`'s answer.
+    fn level_at(&self, _handle: u32, _at: SampleAt, _lod: Lod) -> ShaderResult<[f32; 2]> {
+        Ok([0.0; 2])
+    }
 
     /// Sample a 3D image, whose third coordinate is normalized.
     fn sample_3d(&self, handle: u32, _u: f32, _v: f32, _w: f32) -> ShaderResult<[f32; 4]> {

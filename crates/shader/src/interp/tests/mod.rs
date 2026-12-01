@@ -1,7 +1,7 @@
 use super::*;
 use crate::compiled::Compiled;
 use crate::decode_program;
-use crate::isa::{FMod, FmulScale, Instruction, TexDim};
+use crate::isa::{FMod, FmulScale, Instruction, LodMode, TexDim};
 use crate::testing::{block, solid_fragment_shader};
 
 fn no_consts() -> HashMap<(u8, u16), f32> {
@@ -88,6 +88,7 @@ fn texs_resolves_its_handle_from_the_driver_constant_bank_and_writes_the_masked_
     // tex.frag: destinations REG_00 and REG_28, coordinates REG_08 and REG_20.
     let program = prog(&[
         Op::Texs {
+            lod: LodMode::Zero,
             dst: 2,
             dst2: 4,
             coords: [0, 3, RZ], // u=r0, v=r3
@@ -328,6 +329,7 @@ fn an_f16_texs_lands_its_channels_packed_as_halves() {
 
     // dst = $r1, dst2 = $r0, all four channels, precision bit clear.
     let texs = Op::Texs {
+        lod: LodMode::Zero,
         dst: 1,
         dst2: 0,
         coords: [4, 5, RZ],
@@ -384,6 +386,7 @@ fn an_odd_channel_count_pads_its_second_half_with_zero() {
                     negate: false,
                 },
                 op: Op::Texs {
+                    lod: LodMode::Zero,
                     dst: 2,
                     dst2: 4,
                     coords: [4, 5, RZ],
@@ -1035,3 +1038,4 @@ fn a_bindless_tex_samples_the_handle_its_register_holds() {
 
 mod alu;
 mod compute;
+mod lod;

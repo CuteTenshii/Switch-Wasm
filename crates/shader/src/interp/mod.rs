@@ -23,8 +23,8 @@ use std::collections::HashMap;
 
 use super::isa::{
     self, AtomOp, AtomSpace, AtomType, BarMode, BoolOp, FCmp, FMod, FRound, HMerge, HPrecision,
-    HSwizzle, Half16, ICmp, Iadd3Shift, LogicOp, MemSize, MufuOp, Op, Operand, Pred, ShfMax,
-    ShflMode, SurfaceData, SurfaceDim, TexDim, VoteMode, XmadC, RZ,
+    HSwizzle, Half16, ICmp, Iadd3Shift, LodMode, LogicOp, MemSize, MufuOp, Op, Operand, Pred,
+    ShfMax, ShflMode, SurfaceData, SurfaceDim, TexDim, VoteMode, XmadC, RZ,
 };
 use crate::float16::{f16_to_f32, f32_to_f16};
 
@@ -51,6 +51,9 @@ pub struct SpecialRegs {
     pub y_negate: bool,
     /// The surface clip height a fragment's window y is measured up from, when it grows upward.
     pub window_height: Option<u32>,
+    /// The invocations of a quad run in lock-step, so a sample reads its neighbours' coordinates
+    /// for its level.
+    pub derivatives: bool,
 }
 
 impl SpecialRegs {
@@ -203,12 +206,23 @@ pub struct Invocation {
     pending: Vec<(usize, u8, u32)>,
     /// The shuffle or vote awaiting the rest of the warp; see [`resolve_warp`].
     exchange: Option<Exchange>,
+    /// The quad's coordinate differences for the sample that asked, set by [`resolve_warp`].
+    footprint: Option<Footprint>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Exchange {
     Shuffle(Shuffle),
     Vote(Vote),
+    /// A sample's coordinates, waiting for the quad's.
+    Coordinates([f32; 3]),
+}
+
+/// How a sample's coordinates change along the quad's x and y.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Footprint {
+    dx: [f32; 3],
+    dy: [f32; 3],
 }
 
 /// A `vote` with its source predicate read, waiting for the warp.
@@ -260,6 +274,7 @@ impl Default for Invocation {
             steps: 0,
             pending: Vec::new(),
             exchange: None,
+            footprint: None,
         }
     }
 }
@@ -282,6 +297,7 @@ impl Invocation {
         self.steps = 0;
         self.pending.clear();
         self.exchange = None;
+        self.footprint = None;
     }
 
     pub fn set_local_bytes(&mut self, bytes: usize) {
@@ -403,6 +419,7 @@ impl Invocation {
         self.steps = 0;
         self.pending.clear();
         self.exchange = None;
+        self.footprint = None;
     }
 
     /// Run until exit or a barrier, continuing from the last stop.
@@ -572,7 +589,12 @@ impl Invocation {
                     pc = jump(target, pending, self)?;
                     continue;
                 }
-                Op::Texs { .. } => {
+                Op::Texs {
+                    coords, dim, lod, ..
+                } => {
+                    if self.wants_footprint(lod, env) {
+                        return Ok(self.ask_footprint(coords, dim));
+                    }
                     self.run_texs(program, pc, op, env, pending)?;
                 }
                 Op::Tlds { .. } => {
@@ -581,8 +603,19 @@ impl Invocation {
                 Op::Tld { .. } => {
                     self.run_tld(program, pc, op, env, pending)?;
                 }
-                Op::Tex { .. } => {
+                Op::Tex {
+                    coords, dim, lod, ..
+                } => {
+                    if self.wants_footprint(lod, env) {
+                        return Ok(self.ask_footprint(coords, dim));
+                    }
                     self.run_tex(program, pc, op, env, pending)?;
+                }
+                Op::Tmml { coords, dim, .. } => {
+                    if self.wants_footprint(LodMode::Implicit, env) {
+                        return Ok(self.ask_footprint(coords, dim));
+                    }
+                    self.run_tmml(op, env)?;
                 }
                 Op::Txq { .. } => {
                     self.run_txq(program, pc, op, env, pending)?;
@@ -726,7 +759,6 @@ pub(super) fn writes(op: &Op) -> Vec<u8> {
         | Op::Hset2 { dst, .. }
         | Op::Mov { dst, .. }
         | Op::Mov32i { dst, .. }
-        | Op::Tmml { dst }
         | Op::S2r { dst, .. }
         | Op::P2r { dst, .. }
         | Op::Cset { dst, .. }
@@ -793,6 +825,9 @@ pub(super) fn writes(op: &Op) -> Vec<u8> {
             .map(|i| dst.wrapping_add(i))
             .collect(),
         Op::Suld { dst, data, .. } => (0..data.channels().iter().filter(|&&m| m).count() as u8)
+            .map(|i| dst.wrapping_add(i))
+            .collect(),
+        Op::Tmml { dst, mask, .. } => (0..mask.iter().filter(|&&m| m).count() as u8)
             .map(|i| dst.wrapping_add(i))
             .collect(),
         _ => Vec::new(),

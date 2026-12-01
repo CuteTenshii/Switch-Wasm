@@ -11,8 +11,9 @@ use crate::gpu::exec::ExecCtx;
 use crate::gpu::surface::{self, bilinear, ColorFormat, Layout};
 use crate::{Error, Result};
 use std::cell::RefCell;
+use switch_shader::interp::Lod;
 use switch_shader::isa::{SurfaceData, SurfaceSize};
-use switch_shader::texture::SwizzleSource;
+use switch_shader::texture::{lambda, LodRange, MipFilter, SwizzleSource};
 
 pub fn image_id(handle: u32) -> u32 {
     handle & 0xF_FFFF
@@ -49,6 +50,8 @@ pub struct Sampler {
     pub min_linear: bool,
     /// `depth_compare_enable` and `depth_compare_op`: a shadow sampler.
     pub compare: Option<Compare>,
+    /// The mip filter, bias and level range.
+    pub lod: LodRange,
 }
 
 /// In `depth_compare_op` order (GL's).
@@ -97,6 +100,7 @@ fn decode_compare(bits: u32) -> Compare {
 pub fn read_sampler(ctx: &ExecCtx, addr: u64) -> Result<Sampler> {
     let w0 = ctx.read_u32(addr)?;
     let w1 = ctx.read_u32(addr + 4)?;
+    let w2 = ctx.read_u32(addr + 8)?;
     Ok(Sampler {
         wrap_u: decode_wrap(w0),
         wrap_v: decode_wrap(w0 >> 3),
@@ -105,6 +109,17 @@ pub fn read_sampler(ctx: &ExecCtx, addr: u64) -> Result<Sampler> {
         min_linear: ((w1 >> 4) & 0x3) == 2,
         // `depth_compare_enable` at bit 9, the function in the three bits above.
         compare: ((w0 >> 9) & 1 != 0).then(|| decode_compare(w0 >> 10)),
+        lod: LodRange {
+            filter: match (w1 >> 6) & 0x3 {
+                2 => MipFilter::Nearest,
+                3 => MipFilter::Linear,
+                _ => MipFilter::None,
+            },
+            // A signed 13-bit fixed-point bias, 8 bits of fraction.
+            bias: ((w1 >> 12) as i32) << 19 >> 19,
+            min: w2 & 0xfff,
+            max: (w2 >> 12) & 0xfff,
+        },
     })
 }
 
@@ -919,7 +934,8 @@ fn wrap_coord(mode: Wrap, t: f64, size: u32) -> f64 {
     t * size as f64
 }
 
-/// Sample resolved descriptors at normalized `(u, v)` of array layer `layer`.
+/// Sample resolved descriptors at normalized `(u, v)` of array layer `layer`, at level 0
+/// before the sampler's bias.
 pub fn sample_with(
     ctx: &ExecCtx,
     d: &Descriptors,
@@ -928,19 +944,140 @@ pub fn sample_with(
     layer: u32,
     blocks: &RefCell<BlockCache>,
 ) -> Result<[f32; 4]> {
-    let (texture, sampler) = (&d.texture, d.sampler);
-    let image = texture;
+    sample_lod_with(ctx, d, u, v, layer, Lod::Level(0.0), blocks)
+}
 
-    let px = wrap_coord(sampler.wrap_u, u, image.width);
-    let py = wrap_coord(sampler.wrap_v, v, image.height);
-
-    // Filtering before the swizzle is equivalent.
-    let texel = if sampler.mag_linear {
-        image.sample_bilinear(px, py, layer, ctx, blocks)?
+/// How many mip levels the sampler reads from `texture`: one without a mip filter, or where
+/// the smaller levels are not addressed.
+pub fn mip_count(d: &Descriptors) -> u32 {
+    if d.sampler.lod.filter == MipFilter::None || d.texture.level(1).is_none() {
+        1
     } else {
-        image.sample_point(px, py, layer, ctx, blocks)?
+        d.texture.levels
+    }
+}
+
+/// The level of detail `lod` asks of a 2D image of `width` by `height` texels.
+fn plane_lambda(lod: Lod, width: u32, height: u32) -> f32 {
+    match lod {
+        Lod::Level(level) => level,
+        Lod::Gradient { dx, dy, bias } => {
+            let texels = |d: [f32; 3]| [d[0] * width as f32, d[1] * height as f32, 0.0];
+            lambda(texels(dx), texels(dy)) + bias
+        }
+    }
+}
+
+/// The level of detail `lod` asks of a cube's face `size` texels a side: the footprint of the
+/// direction's derivatives on the face it hits.
+fn cube_lambda(lod: Lod, direction: [f32; 3], size: u32) -> f32 {
+    let Lod::Gradient { dx, dy, bias } = lod else {
+        return plane_lambda(lod, size, size);
     };
-    Ok(apply_swizzle(texture, texel))
+    let a = direction.map(f32::abs);
+    let major = if a[0] >= a[1] && a[0] >= a[2] {
+        0
+    } else if a[1] >= a[2] {
+        1
+    } else {
+        2
+    };
+    let m = direction[major];
+    if m == 0.0 {
+        return bias;
+    }
+    let scale = 0.5 * size as f32 / m;
+    let on_face = |d: [f32; 3]| {
+        let along = |axis: usize| (d[axis] - direction[axis] / m * d[major]) * scale;
+        [along((major + 1) % 3), along((major + 2) % 3), 0.0]
+    };
+    lambda(on_face(dx), on_face(dy)) + bias
+}
+
+/// The levels a sample at `level` reads and how far it is from the first to the second.
+fn mip_taps(filter: MipFilter, level: f32, levels: u32) -> (u32, u32, f32) {
+    match filter {
+        MipFilter::Linear => {
+            let first = (level.floor().max(0.0) as u32).min(levels - 1);
+            (first, (first + 1).min(levels - 1), level - first as f32)
+        }
+        _ => {
+            let nearest = ((level + 0.5).ceil() - 1.0).max(0.0) as u32;
+            (nearest.min(levels - 1), 0, 0.0)
+        }
+    }
+}
+
+/// Sample at level `level` of `d`'s image with the filter the sampler gives that level's
+/// magnification or minification.
+fn sample_level(
+    ctx: &ExecCtx,
+    d: &Descriptors,
+    level: u32,
+    (u, v, layer): (f64, f64, u32),
+    linear: bool,
+    blocks: &RefCell<BlockCache>,
+) -> Result<[f32; 4]> {
+    let image = match level {
+        0 => d.texture,
+        _ => d.texture.level(level).unwrap_or(d.texture),
+    };
+    let px = wrap_coord(d.sampler.wrap_u, u, image.width);
+    let py = wrap_coord(d.sampler.wrap_v, v, image.height);
+    if linear {
+        image.sample_bilinear(px, py, layer, ctx, blocks)
+    } else {
+        image.sample_point(px, py, layer, ctx, blocks)
+    }
+}
+
+/// Sample at normalized `(u, v)` of array layer `layer`, in the mip level or levels `lod` and
+/// the sampler choose: magnified with the sampler's magnification filter at level 0 or below,
+/// minified with its minification filter past it.
+pub fn sample_lod_with(
+    ctx: &ExecCtx,
+    d: &Descriptors,
+    u: f64,
+    v: f64,
+    layer: u32,
+    lod: Lod,
+    blocks: &RefCell<BlockCache>,
+) -> Result<[f32; 4]> {
+    let sampler = d.sampler;
+    let levels = mip_count(d);
+    let lambda = plane_lambda(lod, d.texture.width, d.texture.height);
+    let level = sampler.lod.level(lambda, levels);
+    let linear = if level > 0.0 {
+        sampler.min_linear
+    } else {
+        sampler.mag_linear
+    };
+    let (first, second, fraction) = mip_taps(sampler.lod.filter, level, levels);
+    // Filtering before the swizzle is equivalent.
+    let mut texel = sample_level(ctx, d, first, (u, v, layer), linear, blocks)?;
+    if fraction > 0.0 {
+        let far = sample_level(ctx, d, second, (u, v, layer), linear, blocks)?;
+        for (near, far) in texel.iter_mut().zip(far) {
+            *near += (far - *near) * fraction;
+        }
+    }
+    Ok(apply_swizzle(&d.texture, texel))
+}
+
+/// The raw level of detail and the level a sample would read, as `tmml` answers them: the level
+/// fractional where the sampler blends two levels, a whole one where it picks.
+pub fn level_of(d: &Descriptors, lod: Lod, direction: Option<[f32; 3]>) -> [f32; 2] {
+    let texture = &d.texture;
+    let lambda = match direction {
+        Some(direction) => cube_lambda(lod, direction, texture.width),
+        None => plane_lambda(lod, texture.width, texture.height),
+    };
+    let level = d.sampler.lod.level(lambda, mip_count(d));
+    let level = match d.sampler.lod.filter {
+        MipFilter::Nearest => ((level + 0.5).ceil() - 1.0).max(0.0),
+        _ => level,
+    };
+    [d.sampler.lod.raw(lambda), level]
 }
 
 /// Gather post-swizzle channel `component` of the four texels a bilinear sample
@@ -1115,8 +1252,29 @@ pub fn sample_cube_with(
     cube: u32,
     blocks: &RefCell<BlockCache>,
 ) -> Result<[f32; 4]> {
+    sample_cube_lod_with(ctx, d, [s, t, r], cube, Lod::Level(0.0), blocks)
+}
+
+/// [`sample_cube_with`] in the level `lod` picks.
+pub fn sample_cube_lod_with(
+    ctx: &ExecCtx,
+    d: &Descriptors,
+    direction: [f64; 3],
+    cube: u32,
+    lod: Lod,
+    blocks: &RefCell<BlockCache>,
+) -> Result<[f32; 4]> {
+    let [s, t, r] = direction;
     let (face, u, v) = cube_face(s, t, r);
-    sample_with(ctx, d, u, v, cube_layer(d, cube, face), blocks)
+    let lod = match lod {
+        Lod::Gradient { .. } => Lod::Level(cube_lambda(
+            lod,
+            direction.map(|c| c as f32),
+            d.texture.width,
+        )),
+        level => level,
+    };
+    sample_lod_with(ctx, d, u, v, cube_layer(d, cube, face), lod, blocks)
 }
 
 /// The face `face`'s plane extended past its edge: the face and texel the direction through
@@ -1461,6 +1619,223 @@ mod tests {
         assert_eq!(textures.fetch_level(0, [5, 6, 0], 1).unwrap()[0], 0.75);
         assert_eq!(textures.fetch_level(0, [9, 0, 0], 1).unwrap(), [0.0; 4]);
         assert_eq!(textures.fetch_level(0, [0, 0, 0], 2).unwrap(), [0.0; 4]);
+    }
+
+    /// A TSC's mip filter, bias and level range read from its second and third words.
+    #[test]
+    fn a_sampler_reads_its_mip_filter_bias_and_level_range() {
+        let (mut mem, vmm, base) = harness();
+        // Linear mips, a bias of -0.5 (13-bit two's complement 0x1f80), levels 1.0 to 3.5.
+        let w1 = 2 | 2 << 4 | 3 << 6 | 0x1f80 << 12;
+        vmm.write_u32(&mem, base + 4, w1).unwrap();
+        vmm.write_u32(&mem, base + 8, 0x100 | 0x380 << 12).unwrap();
+        let mut host1x = Host1x::new();
+        let mut stats = Default::default();
+        let ctx = ExecCtx {
+            mem: &mut mem,
+            vmm: &vmm,
+            as_id: 0,
+            host1x: &mut host1x,
+            stats: &mut stats,
+            trace: false,
+        };
+        let sampler = read_sampler(&ctx, base).unwrap();
+        assert_eq!(
+            sampler.lod,
+            LodRange {
+                filter: MipFilter::Linear,
+                bias: -128,
+                min: 256,
+                max: 896,
+            }
+        );
+        // Filter 1 is none and 2 nearest.
+        vmm.write_u32(ctx.mem, base + 4, 1 << 6).unwrap();
+        assert_eq!(
+            read_sampler(&ctx, base).unwrap().lod.filter,
+            MipFilter::None
+        );
+        vmm.write_u32(ctx.mem, base + 4, 2 << 6).unwrap();
+        assert_eq!(
+            read_sampler(&ctx, base).unwrap().lod.filter,
+            MipFilter::Nearest
+        );
+    }
+
+    /// Level 0 of a 16x16 image holds 0.25 and level 1 holds 0.75; the sampler and the sample's
+    /// own LOD choose between them.
+    #[test]
+    fn a_sample_reads_the_mip_levels_its_lod_and_sampler_choose() {
+        use crate::gpu::shader::sources::MemoryTextures;
+        use switch_shader::interp::{SampleAt, TextureSource};
+        let (mut mem, vmm, base) = harness();
+        let (tic_pool, tsc_pool, tex_addr) = (base, base + 0x100, base + 0x400);
+        let tic = [
+            0x0f | 7 << 7 | IDENTITY_SWIZZLE,
+            tex_addr as u32,
+            (tex_addr >> 32) as u32 | 3 << 21,
+            1 << 28,
+            15 | 1 << 23,
+            15,
+            0,
+            0,
+        ];
+        for (i, word) in tic.iter().enumerate() {
+            vmm.write_u32(&mem, tic_pool + i as u64 * 4, *word).unwrap();
+        }
+        let mut host1x = Host1x::new();
+        let mut stats = Default::default();
+        let ctx = ExecCtx {
+            mem: &mut mem,
+            vmm: &vmm,
+            as_id: 0,
+            host1x: &mut host1x,
+            stats: &mut stats,
+            trace: false,
+        };
+        let image = read_bound_image(&ctx, tic_pool).unwrap().unwrap();
+        let level = image.level(1).unwrap();
+        for (from, to, value) in [
+            (image.addr, level.addr, 0.25f32),
+            (level.addr, level.addr + 0x200, 0.75),
+        ] {
+            for at in (from..to).step_by(4) {
+                ctx.vmm.write_u32(ctx.mem, at, value.to_bits()).unwrap();
+            }
+        }
+        // Clamped, nearest texels, and the mip filter (1 none, 2 nearest, 3 linear), bias in
+        // 1/256 and level range in 1/256.
+        let sample = |mip: u32, bias: u32, min: u32, max: u32, lod: Lod| {
+            vmm.write_u32(ctx.mem, tsc_pool, 2 | 2 << 3).unwrap();
+            vmm.write_u32(ctx.mem, tsc_pool + 4, 1 | 1 << 4 | mip << 6 | bias << 12)
+                .unwrap();
+            vmm.write_u32(ctx.mem, tsc_pool + 8, min | max << 12)
+                .unwrap();
+            let descriptors = RefCell::new(DescriptorCache::default());
+            let blocks = RefCell::new(BlockCache::default());
+            let textures = MemoryTextures {
+                ctx: &ctx,
+                tex_header_pool: tic_pool,
+                tex_sampler_pool: tsc_pool,
+                descriptors: &descriptors,
+                blocks: &blocks,
+                surface_stores: None,
+            };
+            let at = SampleAt::Plane {
+                u: 0.5,
+                v: 0.5,
+                layer: 0,
+            };
+            (
+                textures.sample_at(0, at, lod).unwrap()[0],
+                textures.level_at(0, at, lod).unwrap(),
+                textures.dimensions(0).unwrap()[3],
+            )
+        };
+        let all = (0, 0, 0xfff);
+        let linear = |lod| sample(3, all.0, all.1, all.2, lod);
+        assert_eq!(linear(Lod::Level(0.0)), (0.25, [0.0, 0.0], 2));
+        assert_eq!(linear(Lod::Level(1.0)), (0.75, [1.0, 1.0], 2));
+        assert_eq!(linear(Lod::Level(0.5)), (0.5, [0.5, 0.5], 2));
+        assert_eq!(linear(Lod::Level(0.25)), (0.375, [0.25, 0.25], 2));
+        assert_eq!(
+            linear(Lod::Level(5.0)).0,
+            0.75,
+            "past the chain is its last level"
+        );
+        assert_eq!(linear(Lod::Level(-3.0)).0, 0.25);
+
+        // A footprint of two texels is level 1; one texel level 0; a bias moves it.
+        let footprint = |texels: f32, bias: f32| Lod::Gradient {
+            dx: [texels / 16.0, 0.0, 0.0],
+            dy: [0.0, texels / 16.0, 0.0],
+            bias,
+        };
+        assert_eq!(linear(footprint(2.0, 0.0)).0, 0.75);
+        assert_eq!(linear(footprint(1.0, 0.0)).0, 0.25);
+        assert_eq!(linear(footprint(2.0, -1.0)).0, 0.25);
+        assert_eq!(
+            linear(footprint(0.0, 0.0)).0,
+            0.25,
+            "no footprint is level 0"
+        );
+        // The longer of the two edges decides.
+        let skewed = Lod::Gradient {
+            dx: [2.0 / 16.0, 0.0, 0.0],
+            dy: [0.0, 1.0 / 16.0, 0.0],
+            bias: 0.0,
+        };
+        assert_eq!(linear(skewed).0, 0.75);
+
+        // Nearest rounds half down.
+        let nearest = |lod| sample(2, 0, 0, 0xfff, lod);
+        assert_eq!(nearest(Lod::Level(0.5)), (0.25, [0.5, 0.0], 2));
+        assert_eq!(nearest(Lod::Level(0.75)), (0.75, [0.75, 1.0], 2));
+        // No mip filter reads level 0 whatever the LOD, and the image has one level.
+        assert_eq!(
+            sample(1, 0, 0, 0xfff, Lod::Level(1.0)),
+            (0.25, [0.0, 0.0], 1)
+        );
+        // The raw level of detail is before the range and the chain clamp, after the bias.
+        assert_eq!(linear(Lod::Level(5.0)).1, [5.0, 1.0]);
+        assert_eq!(sample(3, 256, 0, 0xfff, Lod::Level(0.5)).1, [1.5, 1.0]);
+
+        // The sampler's bias and range apply to the sample's level.
+        assert_eq!(sample(3, 256, 0, 0xfff, Lod::Level(0.0)).0, 0.75);
+        assert_eq!(
+            sample(3, 0x1f00, 0, 0xfff, Lod::Level(1.0)).0,
+            0.25,
+            "bias -1"
+        );
+        assert_eq!(sample(3, 0, 256, 0xfff, Lod::Level(0.0)).0, 0.75, "min 1");
+        assert_eq!(sample(3, 0, 0, 0, Lod::Level(1.0)).0, 0.25, "max 0");
+    }
+
+    /// A cube's footprint is the direction's change over the face it hits, in texels: half the face's
+    /// size for a change of 1 in a minor axis at unit distance.
+    #[test]
+    fn a_cube_sample_reads_the_level_of_its_footprint_on_a_face() {
+        let gradient = |dx: [f32; 3], dy: [f32; 3]| Lod::Gradient { dx, dy, bias: 0.0 };
+        let still = [0.0; 3];
+        // Along +z, a step of 0.125 in s is 0.125 * 64 / 2 = 4 texels on a 64-texel face.
+        let look = [0.0, 0.0, 1.0];
+        assert_eq!(
+            cube_lambda(gradient([0.125, 0.0, 0.0], still), look, 64),
+            2.0
+        );
+        assert_eq!(
+            cube_lambda(gradient(still, [0.0, 0.125, 0.0]), look, 64),
+            2.0
+        );
+        assert_eq!(
+            cube_lambda(gradient([0.125, 0.0, 0.0], [0.0, 0.0625, 0.0]), look, 64),
+            2.0
+        );
+        // Moving along the axis it looks down changes nothing on the face.
+        assert_eq!(
+            cube_lambda(gradient([0.0, 0.0, 0.5], still), look, 64),
+            -128.0
+        );
+        // Off the axis, moving toward the face's plane slides the point across it: 0.5 * 1 * 32.
+        let slanted = [0.5, 0.0, 1.0];
+        assert_eq!(
+            cube_lambda(gradient([0.0, 0.0, 1.0], still), slanted, 64),
+            4.0
+        );
+        // The face is the one the larger component names, so the same step reads another there.
+        let sideways = [1.0, 0.0, 0.5];
+        assert_eq!(
+            cube_lambda(gradient([0.0, 0.125, 0.0], still), sideways, 64),
+            2.0
+        );
+        // An explicit level and a bias pass through.
+        assert_eq!(cube_lambda(Lod::Level(1.5), look, 64), 1.5);
+        let biased = Lod::Gradient {
+            dx: [0.125, 0.0, 0.0],
+            dy: still,
+            bias: -1.0,
+        };
+        assert_eq!(cube_lambda(biased, look, 64), 1.0);
     }
 
     /// `S8D24` as an unsigned integer: stencil bits and unorm depth, never blended.

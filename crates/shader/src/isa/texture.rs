@@ -118,28 +118,38 @@ pub(super) fn decode_surface(insn: u64) -> Option<Op> {
 }
 
 /// `d000_1`/`d200_1`-shared 4-bit field.
-pub(super) fn texs_encoding(bits: u64, a: u8, b: u8) -> Option<(TexDim, [u8; 3], Option<u8>)> {
+pub(super) fn texs_encoding(
+    bits: u64,
+    a: u8,
+    b: u8,
+) -> Option<(TexDim, [u8; 3], Option<u8>, LodMode)> {
     let next = a.wrapping_add(1);
     let after_b = b.wrapping_add(1);
+    use LodMode::{Implicit, Level, Zero};
     Some(match bits {
         // 1D.LZ
-        0 => (TexDim::T1d, [a, RZ, RZ], None),
+        0 => (TexDim::T1d, [a, RZ, RZ], None, Zero),
         // 2D, 2D.LZ
-        1 | 2 => (TexDim::T2d, [a, b, RZ], None),
+        1 => (TexDim::T2d, [a, b, RZ], None, Implicit),
+        2 => (TexDim::T2d, [a, b, RZ], None, Zero),
         // 2D.LL: `b` is the level, not a coordinate.
-        3 => (TexDim::T2d, [a, next, RZ], None),
+        3 => (TexDim::T2d, [a, next, RZ], None, Level(b)),
         // 2D.DC, 2D.LZ.DC: the reference is `b`.
-        4 | 6 => (TexDim::T2d, [a, next, RZ], Some(b)),
+        4 => (TexDim::T2d, [a, next, RZ], Some(b), Implicit),
+        6 => (TexDim::T2d, [a, next, RZ], Some(b), Zero),
         // 2D.LL.DC.
-        5 => (TexDim::T2d, [a, next, RZ], Some(after_b)),
+        5 => (TexDim::T2d, [a, next, RZ], Some(after_b), Level(b)),
         // ARRAY_2D, ARRAY_2D.LZ.
-        7 | 8 => (TexDim::T2dArray, [next, b, a], None),
+        7 => (TexDim::T2dArray, [next, b, a], None, Implicit),
+        8 => (TexDim::T2dArray, [next, b, a], None, Zero),
         // ARRAY_2D.LZ.DC
-        9 => (TexDim::T2dArray, [next, b, a], Some(after_b)),
+        9 => (TexDim::T2dArray, [next, b, a], Some(after_b), Zero),
         // 3D, 3D.LZ
-        10 | 11 => (TexDim::T3d, [a, next, b], None),
-        // CUBE, CUBE.LL
-        12 | 13 => (TexDim::TCube, [a, next, b], None),
+        10 => (TexDim::T3d, [a, next, b], None, Implicit),
+        11 => (TexDim::T3d, [a, next, b], None, Zero),
+        // CUBE, CUBE.LL: the level follows the third coordinate.
+        12 => (TexDim::TCube, [a, next, b], None, Implicit),
+        13 => (TexDim::TCube, [a, next, b], None, Level(after_b)),
         _ => return None,
     })
 }
@@ -194,10 +204,12 @@ pub(super) fn decode_tex(insn: u64, bindless: bool) -> Op {
     };
     // The handle comes first, ahead of everything else the meta register chain carries.
     let handle_reg = bindless.then(&mut take);
-    // `blod`.
+    // `blod`: none, `.LZ`, `.LB`, `.LL`, and the `.LBA`/`.LLA` forms read as `.LB` and `.LL`.
     let lod = match field(insn, blod_at, 3) {
-        0 | 1 => None,
-        2 | 3 | 6 | 7 => Some(take()),
+        0 => LodMode::Implicit,
+        1 => LodMode::Zero,
+        2 | 6 => LodMode::Bias(take()),
+        3 | 7 => LodMode::Level(take()),
         _ => return un,
     };
     let offset = (field(insn, aoffi_at, 1) != 0).then(&mut take);
@@ -220,8 +232,8 @@ pub(super) fn decode_tex(insn: u64, bindless: bool) -> Op {
     }
 }
 
-/// `txd` and `txd.b`, the sample with explicit derivatives, as Eden reads them. Every image is
-/// sampled at level 0, so the derivatives choose nothing and it is a `tex`.
+/// `txd` and `txd.b`, the sample with explicit derivatives, as Eden reads them: `d(u)/dx`,
+/// `d(u)/dy`, `d(v)/dx` and `d(v)/dy` from the registers at bit 20 (a 1D image has the first two).
 pub(super) fn decode_txd(insn: u64, bindless: bool) -> Op {
     let un = Op::Unimplemented { raw: insn };
     // `.LC`; `.AOFFI`, whose offset sits at bit 16 of the register after the coordinates; and a
@@ -253,7 +265,7 @@ pub(super) fn decode_txd(insn: u64, bindless: bool) -> Op {
         layer,
         dref: None,
         offset: None,
-        lod: None,
+        lod: LodMode::Gradient(reg(insn, 20, 8)),
         handle: if bindless {
             0
         } else {
@@ -293,14 +305,45 @@ pub(super) fn decode_txq(insn: u64, bindless: bool) -> Op {
     }
 }
 
-/// `tmml`, bound or bindless, when its mask asks only for the level a sample would read. The
-/// hardware returns the raw LOD first and that level second, as nouveau's `handleTXLQ` reads them.
-pub(super) fn decode_tmml(insn: u64) -> Op {
+/// `tmml`, bound or bindless, when its mask asks for the raw level of detail, the level a sample
+/// would read, or both. The hardware returns the raw LOD first and that level second, as
+/// nouveau's `handleTXLQ` reads them; the two float results Eden also names stay undecoded.
+/// Coordinates come as `tex`'s do, with the handle ahead of them in the meta register when
+/// bindless, as Eden's `texture_mipmap_level.cpp` reads them.
+pub(super) fn decode_tmml(insn: u64, bindless: bool) -> Op {
+    let un = Op::Unimplemented { raw: insn };
     let dst = reg(insn, 0, 8);
-    if dst == RZ || field(insn, 31, 4) != 0b0010 {
-        return Op::Unimplemented { raw: insn };
+    let bits = field(insn, 31, 4);
+    if dst == RZ || bits == 0 || bits > 0b0011 {
+        return un;
     }
-    Op::Tmml { dst }
+    let dim = match field(insn, 28, 3) {
+        0 => TexDim::T1d,
+        2 => TexDim::T2d,
+        3 => TexDim::T2dArray,
+        4 => TexDim::T3d,
+        6 => TexDim::TCube,
+        7 => TexDim::TCubeArray,
+        _ => return un,
+    };
+    let coord = reg(insn, 8, 8);
+    let (layer, first) = match dim {
+        TexDim::T2dArray | TexDim::TCubeArray => (Some(coord), coord.wrapping_add(1)),
+        _ => (None, coord),
+    };
+    Op::Tmml {
+        dst,
+        mask: [bits & 1 != 0, bits & 2 != 0],
+        coords: [first, first.wrapping_add(1), first.wrapping_add(2)],
+        layer,
+        handle: if bindless {
+            0
+        } else {
+            field(insn, 36, 13) as u16
+        },
+        handle_reg: bindless.then(|| reg(insn, 20, 8)),
+        dim,
+    }
 }
 
 /// `tld4`, bound or bindless, as Eden's `texture_gather.cpp` reads it, of a 2D image, array,

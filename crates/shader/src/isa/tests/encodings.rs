@@ -355,7 +355,7 @@ fn decodes_tex() {
             layer: None,
             dref: None,
             offset: Some(7),
-            lod: None,
+            lod: LodMode::Implicit,
             handle: 8,
             handle_reg: None,
             dim: TexDim::T2d,
@@ -370,7 +370,7 @@ fn decodes_tex() {
             layer: None,
             dref: None,
             offset: Some(11),
-            lod: None,
+            lod: LodMode::Zero,
             handle: 8,
             handle_reg: None,
             dim: TexDim::T2d,
@@ -382,7 +382,7 @@ fn decodes_tex() {
     assert!(matches!(
         op(ll),
         Op::Tex {
-            lod: Some(7),
+            lod: LodMode::Level(7),
             offset: Some(8),
             ..
         }
@@ -664,21 +664,51 @@ fn decodes_a_tld4s_into_texss_registers() {
 }
 
 #[test]
-fn decodes_a_tmml_asking_only_for_the_level_a_sample_reads() {
+fn decodes_a_tmml_asking_for_the_raw_level_of_detail_and_the_level_a_sample_reads() {
     // `tmml.b`, mask 0x2.
-    for (insn, dst) in [
-        (0xdf60_0001_2037_0403u64, 3),
-        (0xdf60_0001_2077_0407, 7),
-        (0xdf60_0001_20b7_080b, 11),
+    for (insn, dst, coord, handle_reg) in [
+        (0xdf60_0001_2037_0403u64, 3, 4, 3),
+        (0xdf60_0001_2077_0407, 7, 4, 7),
+        (0xdf60_0001_20b7_080b, 11, 8, 11),
     ] {
-        assert_eq!(decode(insn).op, Op::Tmml { dst }, "{insn:#x}");
+        assert_eq!(
+            decode(insn).op,
+            Op::Tmml {
+                dst,
+                mask: [false, true],
+                coords: [coord, coord + 1, coord + 2],
+                layer: None,
+                handle: 0,
+                handle_reg: Some(handle_reg),
+                dim: TexDim::T2d,
+            },
+            "{insn:#x}"
+        );
     }
     // The bound form, 0xdf58.
     let bound = 0xdf58_0001_2037_0403u64;
-    assert_eq!(decode(bound).op, Op::Tmml { dst: 3 });
-    // The raw LOD, alone (0x1) or beside the level (0x3), is not decoded.
+    assert_eq!(
+        decode(bound).op,
+        Op::Tmml {
+            dst: 3,
+            mask: [false, true],
+            coords: [4, 5, 6],
+            layer: None,
+            handle: 0,
+            handle_reg: None,
+            dim: TexDim::T2d,
+        }
+    );
+    // The raw LOD alone (0x1) or beside the level (0x3), and the float results (0x4, 0x8) Eden
+    // names but nothing here reads.
     let mask = |insn: u64, bits: u64| insn & !(0xf << 31) | bits << 31;
-    for bits in [0b0001, 0b0011] {
+    for (bits, wanted) in [(0b0001, [true, false]), (0b0011, [true, true])] {
+        assert!(matches!(
+            decode(mask(bound, bits)).op,
+            Op::Tmml { mask, .. } if mask == wanted
+        ));
+    }
+    for bits in [0, 0b0100, 0b1000, 0b0110] {
         assert!(matches!(
             decode(mask(bound, bits)).op,
             Op::Unimplemented { .. }
@@ -697,7 +727,7 @@ fn decodes_a_bindless_tex() {
             layer: None,
             dref: None,
             offset: None,
-            lod: None,
+            lod: LodMode::Implicit,
             handle: 0,
             handle_reg: Some(2),
             dim: TexDim::T2d,
@@ -708,7 +738,7 @@ fn decodes_a_bindless_tex() {
         op(0xdeba0007a0270000 | 3 << 37),
         Op::Tex {
             handle_reg: Some(2),
-            lod: Some(3),
+            lod: LodMode::Level(3),
             ..
         }
     ));
@@ -730,7 +760,7 @@ fn decodes_a_cube_array_tex() {
             layer: Some(4),
             dref: None,
             offset: None,
-            lod: None,
+            lod: LodMode::Implicit,
             handle: 8,
             handle_reg: None,
             dim: TexDim::TCubeArray,
@@ -741,7 +771,7 @@ fn decodes_a_cube_array_tex() {
         op(0xc1ba0087f0970400),
         Op::Tex {
             layer: Some(4),
-            lod: Some(9),
+            lod: LodMode::Level(9),
             dim: TexDim::TCubeArray,
             ..
         }
@@ -798,6 +828,7 @@ fn decodes_texs() {
             dst2: 2,
             coords: [0, 1, RZ],
             dref: None,
+            lod: LodMode::Implicit,
             handle: 0x1a4,
             dim: TexDim::T2d,
             mask: [true, true, true, true],
@@ -1017,8 +1048,7 @@ fn a_tld_takes_its_coordinates_from_its_type_and_its_meta_registers_in_order() {
     ));
 }
 
-/// A `txd` samples level 0 like every other sample, so it decodes to the `tex` that reads the
-/// same registers; its derivatives in r12 on are never read.
+/// A `txd` decodes to the `tex` of its coordinates, its derivatives in r12 on.
 #[test]
 fn a_txd_is_the_tex_of_its_coordinates() {
     // txd r0, r4, r12, handle 10, rgba, the predicate PT.
@@ -1029,7 +1059,7 @@ fn a_txd_is_the_tex_of_its_coordinates() {
         layer,
         dref: None,
         offset: None,
-        lod: None,
+        lod: LodMode::Gradient(12),
         handle,
         handle_reg,
         dim,
@@ -1139,4 +1169,48 @@ fn decodes_fmz_on_fmul_ffma_and_ffma32i() {
         op(0x0c00_0000_0000_0000 | 1 << 52),
         Op::Unimplemented { .. }
     ));
+}
+
+/// Each `texs` encoding's level: `.LZ` forms read level 0, `.LL` forms a register, the rest the
+/// derivatives (Eden's `texture_fetch_swizzled.cpp`).
+#[test]
+fn a_texs_encoding_names_how_it_picks_its_level() {
+    let lod = |bits| texs_encoding(bits, 8, 20).unwrap().3;
+    assert_eq!(lod(0), LodMode::Zero, "1D.LZ");
+    assert_eq!(lod(1), LodMode::Implicit, "2D");
+    assert_eq!(lod(2), LodMode::Zero, "2D.LZ");
+    assert_eq!(lod(3), LodMode::Level(20), "2D.LL");
+    assert_eq!(lod(4), LodMode::Implicit, "2D.DC");
+    assert_eq!(lod(5), LodMode::Level(20), "2D.LL.DC");
+    assert_eq!(lod(6), LodMode::Zero, "2D.LZ.DC");
+    assert_eq!(lod(7), LodMode::Implicit, "ARRAY_2D");
+    assert_eq!(lod(8), LodMode::Zero, "ARRAY_2D.LZ");
+    assert_eq!(lod(9), LodMode::Zero, "ARRAY_2D.LZ.DC");
+    assert_eq!(lod(10), LodMode::Implicit, "3D");
+    assert_eq!(lod(11), LodMode::Zero, "3D.LZ");
+    assert_eq!(lod(12), LodMode::Implicit, "CUBE");
+    assert_eq!(
+        lod(13),
+        LodMode::Level(21),
+        "CUBE.LL, the level after the direction"
+    );
+    // The level of an LL.DC is not the reference, which follows it.
+    assert_eq!(texs_encoding(5, 8, 20).unwrap().2, Some(21));
+}
+
+/// `tex`'s `blod` field: none, `.LZ`, `.LB`, `.LL`, and the `A` forms as their plain ones.
+#[test]
+fn a_tex_decodes_its_lod_mode_from_blod() {
+    let base = 0xc07a0080a0770401u64 & !(1 << 55);
+    let mode = |blod: u64| match op(base | blod << 55) {
+        Op::Tex { lod, .. } => lod,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(mode(0), LodMode::Implicit);
+    assert_eq!(mode(1), LodMode::Zero);
+    assert_eq!(mode(2), LodMode::Bias(7));
+    assert_eq!(mode(3), LodMode::Level(7));
+    assert_eq!(mode(6), LodMode::Bias(7));
+    assert_eq!(mode(7), LodMode::Level(7));
+    assert!(matches!(op(base | 4 << 55), Op::Unimplemented { .. }));
 }

@@ -284,6 +284,7 @@ pub(super) fn shade_quad(
     env: &mut Env,
     outputs: u32,
 ) -> Result<[Option<Colors>; QUAD]> {
+    env.special.derivatives = true;
     for (lane, invocation) in lanes.iter_mut().enumerate() {
         let (px, py) = quad_pixel(x, y, lane);
         let at = (px, py, env.special.window_height);

@@ -1,6 +1,7 @@
 use super::*;
 use crate::isa::{
-    BoolOp, FCmp, FMod, FRound, ICmp, LogicOp, LopTest, MufuOp, Op, Operand, Pred, TexDim, RZ,
+    BoolOp, FCmp, FMod, FRound, ICmp, LodMode, LogicOp, LopTest, MufuOp, Op, Operand, Pred, TexDim,
+    RZ,
 };
 use crate::isa::{FmulScale, Half16, Iadd3Shift, Instruction, MemSize, ShflMode};
 use crate::{next_slot, Program, ENTRY_OFFSET};
@@ -296,6 +297,7 @@ fn home_menu_opcodes() -> Vec<Op> {
             size: MemSize::B32,
         },
         Op::Texs {
+            lod: LodMode::Zero,
             dst: 1,
             dst2: 3,
             coords: [4, 5, RZ],

@@ -215,13 +215,14 @@ impl Emitter<'_> {
             Op::Texs {
                 coords,
                 dref,
+                lod,
                 handle,
                 dim,
                 ..
             } => {
                 let layer = (dim == TexDim::T2dArray).then_some(coords[2]);
                 let slot = TextureSlot::Bound(handle);
-                self.sample_texture(at, slot, dim, dref, coords, layer)?;
+                self.sample_texture(at, slot, dim, dref, coords, layer, lod)?;
             }
             Op::Tlds {
                 coords,
@@ -277,12 +278,13 @@ impl Emitter<'_> {
                 self.fetch_texture(at, fetch)?;
                 self.set_p(sparse, "false");
             }
-            // `tex` keeps the layer before the coordinates; `.LL`/`.LB` sample the one level.
+            // `tex` keeps the layer before the coordinates.
             Op::Tex {
                 coords,
                 layer,
                 dref,
                 offset,
+                lod,
                 handle,
                 handle_reg,
                 dim,
@@ -290,13 +292,24 @@ impl Emitter<'_> {
             } => {
                 let slot = self.texture_slot(at, handle, handle_reg)?;
                 match offset {
-                    None => self.sample_texture(at, slot, dim, dref, coords, layer)?,
+                    None => self.sample_texture(at, slot, dim, dref, coords, layer, lod)?,
                     Some(reg) => {
-                        self.sample_offset(at, slot, dim, dref, coords, layer, reg, op)?;
+                        self.sample_offset(at, slot, dim, dref, coords, layer, reg, lod, op)?;
                     }
                 }
             }
-            Op::Tmml { dst } => self.set_r(dst, "0u"),
+            Op::Tmml {
+                dst,
+                mask,
+                coords,
+                handle,
+                handle_reg,
+                dim,
+                ..
+            } => {
+                let slot = self.texture_slot(at, handle, handle_reg)?;
+                self.query_level(at, (dst, mask), slot, dim, coords)?;
+            }
             Op::Txq {
                 lod,
                 handle,

@@ -179,7 +179,14 @@ pub(super) fn reads(op: &Op) -> Vec<u8> {
             v.extend((0..size.regs()).map(|i| src.wrapping_add(i)));
             v
         }
-        Op::Texs { coords, .. } => coords.to_vec(),
+        Op::Texs {
+            coords, dref, lod, ..
+        } => {
+            let mut v = coords.to_vec();
+            v.extend(dref);
+            v.extend(lod.registers());
+            v
+        }
         Op::Tlds {
             coords,
             layer,
@@ -208,7 +215,24 @@ pub(super) fn reads(op: &Op) -> Vec<u8> {
                 TexDim::T3d | TexDim::TCube | TexDim::TCubeArray => 3,
             };
             let mut v = coords[..used].to_vec();
-            v.extend([layer, dref, offset, lod, handle_reg].into_iter().flatten());
+            v.extend([layer, dref, offset, handle_reg].into_iter().flatten());
+            v.extend(lod.registers());
+            v
+        }
+        Op::Tmml {
+            coords,
+            layer,
+            handle_reg,
+            dim,
+            ..
+        } => {
+            let used = match dim {
+                TexDim::T1d => 1,
+                TexDim::T2d | TexDim::T2dArray => 2,
+                TexDim::T3d | TexDim::TCube | TexDim::TCubeArray => 3,
+            };
+            let mut v = coords[..used].to_vec();
+            v.extend([layer, handle_reg].into_iter().flatten());
             v
         }
         Op::Tld {

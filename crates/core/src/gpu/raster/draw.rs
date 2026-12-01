@@ -22,6 +22,7 @@ use crate::{Error, Result};
 use std::cell::RefCell;
 use switch_shader::compiled::Compiled;
 use switch_shader::interp::Invocation;
+use switch_shader::isa::LodMode;
 use switch_shader::{wgsl, Op, Program};
 
 /// Whether `cull` throws this triangle away, judged by its winding in window
@@ -461,11 +462,22 @@ fn lower(
     Compiled::with_constants(program, &consts)
 }
 
-/// Shaders with warp shuffles or votes, or that read their lane, run in 2x2 quads.
+/// Shaders with warp shuffles or votes, that read their lane, or that sample at a level their
+/// coordinates' derivatives choose, run in 2x2 quads.
 fn runs_in_quads(program: &Compiled) -> bool {
     program.ops().iter().any(|op| {
         matches!(op, Op::Shfl { .. } | Op::Vote { .. } | Op::Fswzadd { .. })
             || matches!(op, Op::S2r { sr, .. } if switch_shader::reads_lane(*sr))
+            || matches!(
+                op,
+                Op::Texs {
+                    lod: LodMode::Implicit,
+                    ..
+                } | Op::Tex {
+                    lod: LodMode::Implicit | LodMode::Bias(_),
+                    ..
+                } | Op::Tmml { .. }
+            )
     })
 }
 

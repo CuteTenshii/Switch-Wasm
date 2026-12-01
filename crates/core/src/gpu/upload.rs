@@ -9,7 +9,7 @@ use crate::gpu::pipeline::{Format, Pipeline, StepMode, VertexBuffer};
 use crate::gpu::surface::{ColorFormat, Layout, RowRuns};
 use crate::gpu::texture::{self, DepthTexel, Sampler, TexelKind, Texture};
 use crate::{Error, Result};
-use switch_shader::texture::{SwizzleSource, TextureSlot};
+use switch_shader::texture::{MipFilter, SwizzleSource, TextureSlot};
 
 /// Which constant banks to resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +111,8 @@ pub struct TextureKey {
     pub layout: Layout,
     pub format: Format,
     pub srgb: bool,
+    /// Levels the texels hold, the base included.
+    pub levels: u32,
 }
 
 /// One texture, deswizzled into linear rows; compressed blocks stay encoded.
@@ -129,6 +131,9 @@ pub struct TextureUpload {
     /// Rows per layer, in texels or blocks.
     pub rows: u32,
     pub texels: Texels,
+    /// The smaller levels whose texels follow the base's in [`TextureUpload::texels`], each
+    /// level's layers back to back, largest first.
+    pub mips: Vec<MipShape>,
     pub key: TextureKey,
     /// How far past `key.addr` the read reached, for page watching.
     pub source_len: u64,
@@ -138,6 +143,15 @@ pub struct TextureUpload {
     /// Mip levels dropped to fit [`MAX_UPLOAD`]: the bytes are the guest's level `shrink`,
     /// so the image is this many halvings smaller than the shader expects.
     pub shrink: u32,
+}
+
+/// A mip level held after the base: its extent and the layout of each of its layers' rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MipShape {
+    pub width: u32,
+    pub height: u32,
+    pub row_bytes: u32,
+    pub rows: u32,
 }
 
 /// A texture's layers back to back, or the image to read them from.
@@ -887,6 +901,7 @@ fn read_texture(
     let (format, row_bytes, rows) = copy.shape(&image);
     let source_row_bytes = copy.source_row_bytes(row_bytes);
     let layers = image.layers.max(1);
+    let chain = mip_chain(&image, &descriptors.sampler, slot, shrink)?;
     let key = TextureKey {
         addr: image.addr,
         width: image.width,
@@ -899,23 +914,52 @@ fn read_texture(
         layout: image.layout,
         format,
         srgb: image.srgb,
+        levels: 1 + chain.len() as u32,
     };
     // How far the read reaches: the last row's last byte plus a GOB, or the
-    // dense size, whichever is larger.
-    let dense = u64::from(source_row_bytes) * u64::from(rows) * u64::from(layers);
-    let last = u64::from(image.layout.offset(
-        source_row_bytes.saturating_sub(1),
-        rows.saturating_sub(1),
-        source_row_bytes,
-    ));
-    let strided =
-        last + GOB_BYTES + u64::from(image.layer_stride) * u64::from(layers.saturating_sub(1));
-    let source_len = dense.max(strided);
+    // dense size, whichever is larger, over the base and every level after it.
+    let reach = |level: &Texture| {
+        let (_, row_bytes, rows) = copy.shape(level);
+        let source_row_bytes = copy.source_row_bytes(row_bytes);
+        let layers = level.layers.max(1);
+        let dense = u64::from(source_row_bytes) * u64::from(rows) * u64::from(layers);
+        let last = u64::from(level.layout.offset(
+            source_row_bytes.saturating_sub(1),
+            rows.saturating_sub(1),
+            source_row_bytes,
+        ));
+        let strided =
+            last + GOB_BYTES + u64::from(level.layer_stride) * u64::from(layers.saturating_sub(1));
+        level.addr - image.addr + dense.max(strided)
+    };
+    let source_len = chain.iter().map(reach).fold(reach(&image), u64::max);
 
+    let mips: Vec<MipShape> = chain
+        .iter()
+        .map(|level| {
+            let (_, row_bytes, rows) = copy.shape(level);
+            MipShape {
+                width: level.width,
+                height: level.height,
+                row_bytes,
+                rows,
+            }
+        })
+        .collect();
     let texels = match cached(&key) {
         Cached::Bytes(bytes) => Texels::Read(bytes),
         Cached::Defer => Texels::Unread(image),
-        Cached::Read => Texels::Read(std::sync::Arc::from(read_image(ctx, &image)?)),
+        Cached::Read => {
+            let mut bytes = read_image(ctx, &image)?;
+            for level in &chain {
+                bytes.extend(read_image(ctx, level)?);
+            }
+            Texels::Read(std::sync::Arc::from(bytes))
+        }
+    };
+    let mips = match texels {
+        Texels::Read(_) => mips,
+        Texels::Unread(_) => Vec::new(),
     };
     Ok(TextureUpload {
         stage,
@@ -928,12 +972,44 @@ fn read_texture(
         row_bytes,
         rows,
         texels,
+        mips,
         key,
         source_len,
         swizzle: image.swizzle,
         sampler: descriptors.sampler,
         shrink,
     })
+}
+
+/// The levels after `image`'s base that its sampler reads, when it reads any and they fit
+/// [`MAX_UPLOAD`] with it.
+fn mip_chain(
+    image: &Texture,
+    sampler: &Sampler,
+    slot: TextureSlot,
+    shrink: u32,
+) -> Result<Vec<Texture>> {
+    let mipped = sampler.lod.filter != MipFilter::None
+        && shrink == 0
+        && !matches!(slot, TextureSlot::Level { .. })
+        && !matches!(image.kind, TexelKind::Depth(_))
+        && !image.kind.is_integer();
+    if !mipped {
+        return Ok(Vec::new());
+    }
+    let mut total = upload_bytes(image)?;
+    let mut chain = Vec::new();
+    for level in 1..image.levels {
+        let Some(smaller) = image.level(level) else {
+            break;
+        };
+        total += upload_bytes(&smaller)?;
+        if total > MAX_UPLOAD {
+            return Ok(Vec::new());
+        }
+        chain.push(smaller);
+    }
+    Ok(chain)
 }
 
 /// Every layer of `image` as linear rows, back to back, in the units [`image_copy`] chose.
@@ -1125,7 +1201,9 @@ fn null_texture(
             layout: Layout::Pitch { pitch: 4 },
             format,
             srgb: false,
+            levels: 1,
         },
+        mips: Vec::new(),
         source_len: 0,
         swizzle: [
             SwizzleSource::R,

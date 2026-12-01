@@ -1261,6 +1261,9 @@ struct SamplerKey {
     wrap_v: wgpu::AddressMode,
     mag: wgpu::FilterMode,
     min: wgpu::FilterMode,
+    mip: wgpu::MipmapFilterMode,
+    /// The level range, in 1/256 of a level.
+    lod_range: (u32, u32),
 }
 
 /// Whether a texture and a surface at one address share row layout, making the texture its corner.

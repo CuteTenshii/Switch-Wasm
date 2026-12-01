@@ -129,6 +129,7 @@ fn a_tld4s_and_an_integer_target_are_wgsl_naga_accepts() {
         dst2: 2,
         coords: [4, 5, isa::RZ],
         dref: None,
+        lod: isa::LodMode::Zero,
         handle: 8,
         dim: isa::TexDim::T2d,
         mask: [true; 4],
@@ -481,7 +482,7 @@ fn a_smaller_level_reads_in_the_guests_texels() {
             layer: Some(6),
             dref: None,
             offset: Some(7),
-            lod: None,
+            lod: switch_shader::isa::LodMode::Zero,
             handle: 8,
             handle_reg: None,
             dim: TexDim::T2dArray,
@@ -1029,6 +1030,7 @@ fn a_volume_slice_is_looked_for_where_the_volume_puts_it() {
         },
         format: Format::Rgba8Unorm,
         srgb: false,
+        levels: 1,
     };
     let small = key(64, 8, 1);
     assert_eq!(volume_slice_addr(&small, 0), small.addr);
@@ -3303,7 +3305,9 @@ fn a_draw_sampling_its_own_target_updates_the_copy_only_past_a_barrier() {
             layout: Layout::Pitch { pitch: SIDE * 4 },
             format,
             srgb: false,
+            levels: 1,
         },
+        mips: Vec::new(),
         source_len: u64::from(SIDE * SIDE * 4),
         swizzle: [
             SwizzleSource::R,
@@ -3318,6 +3322,7 @@ fn a_draw_sampling_its_own_target_updates_the_copy_only_past_a_barrier() {
             mag_linear: false,
             min_linear: false,
             compare: None,
+            lod: Default::default(),
         },
         shrink: 0,
     };
@@ -3417,7 +3422,9 @@ fn a_kept_copy_of_a_held_array_takes_only_the_layer_written_since() {
             layout: Layout::Pitch { pitch: SIDE * 4 },
             format,
             srgb: false,
+            levels: 1,
         },
+        mips: Vec::new(),
         source_len: u64::from(SIDE * SIDE * 4 * 2),
         swizzle: [
             SwizzleSource::R,
@@ -3432,6 +3439,7 @@ fn a_kept_copy_of_a_held_array_takes_only_the_layer_written_since() {
             mag_linear: false,
             min_linear: false,
             compare: None,
+            lod: Default::default(),
         },
         shrink: 0,
     };

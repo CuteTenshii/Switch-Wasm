@@ -640,6 +640,7 @@ pub enum Op {
         coords: [u8; 3],
         /// A shadow sample's reference register.
         dref: Option<u8>,
+        lod: LodMode,
         handle: u16,
         dim: TexDim,
         mask: [bool; 4],
@@ -655,7 +656,7 @@ pub enum Op {
         coords: [u8; 3],
         /// An array's layer, in the low half of its register.
         layer: Option<u8>,
-        /// The level register; the texture model holds level 0 only.
+        /// The level register.
         lod: Option<u8>,
         /// `.AOFFI`'s register: a signed four-bit offset per axis, `x` low.
         offset: Option<u8>,
@@ -695,8 +696,7 @@ pub enum Op {
         dref: Option<u8>,
         /// `.AOFFI`'s register.
         offset: Option<u8>,
-        /// The register the `.LL`/`.LB` modes take their level or bias from.
-        lod: Option<u8>,
+        lod: LodMode,
         handle: u16,
         /// A bindless sample's (`tex.b`) handle register.
         handle_reg: Option<u8>,
@@ -712,10 +712,20 @@ pub enum Op {
         handle_reg: Option<u8>,
         mask: [bool; 4],
     },
-    /// `tmml` or `tmml.b` asking only for the mip level a sample would read, as unsigned 8.8
-    /// fixed point. Every image is sampled at level 0, so that is the level it reads.
+    /// `tmml` or `tmml.b`: the raw level of detail a sample would compute and the mip level it
+    /// would read, each as unsigned 8.8 fixed point, in consecutive registers from `dst` for
+    /// those `mask` names.
     Tmml {
         dst: u8,
+        /// The raw level of detail, then the level.
+        mask: [bool; 2],
+        /// The coordinate registers, as `tex` reads them.
+        coords: [u8; 3],
+        layer: Option<u8>,
+        handle: u16,
+        /// `tmml.b`: the handle is in this register.
+        handle_reg: Option<u8>,
+        dim: TexDim,
     },
     /// `tld4.<component> dst, coords.., handle, dim, mask`.
     Tld4 {

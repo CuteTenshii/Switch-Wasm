@@ -15,6 +15,7 @@ use switch_core::gpu::surface::{
 };
 use switch_core::gpu::upload::{ConstantUpload, Uploads};
 use switch_core::gpu::upload::{Texels, TextureKey, TextureUpload};
+use switch_shader::texture::MipFilter;
 use switch_shader::wgsl::{self, Layout};
 
 /// A sampled texture's held layers, and each one's surface's write count.
@@ -1813,16 +1814,28 @@ impl Gpu {
         } else {
             format
         };
+        // The levels after the base go in as they were read, which only a plain 2D image keeps.
+        let mips: &[switch_core::gpu::upload::MipShape] = if widened.is_none()
+            && fold.is_none()
+            && cube_layers.is_none()
+            && !packed
+            && dimension == wgpu::TextureDimension::D2
+        {
+            &upload.mips
+        } else {
+            &[]
+        };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("texture"),
             size,
-            mip_level_count: 1,
+            mip_level_count: 1 + mips.len() as u32,
             sample_count: 1,
             dimension,
             format: stored,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let base_len = row_bytes as usize * rows as usize * size.depth_or_array_layers as usize;
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1830,7 +1843,7 @@ impl Gpu {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytes,
+            &bytes[..base_len.min(bytes.len())],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row_bytes),
@@ -1838,6 +1851,36 @@ impl Gpu {
             },
             size,
         );
+        let (block_width, block_height) = format.block_dimensions();
+        let mut at = base_len;
+        for (level, mip) in mips.iter().enumerate() {
+            let len =
+                mip.row_bytes as usize * mip.rows as usize * size.depth_or_array_layers as usize;
+            let Some(level_bytes) = bytes.get(at..at + len) else {
+                return Err(format!("a mip level {} with too few texels", level + 1));
+            };
+            at += len;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32 + 1,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.row_bytes),
+                    rows_per_image: Some(mip.rows),
+                },
+                // Compressed blocks cover the texels past a small level's edge.
+                wgpu::Extent3d {
+                    width: mip.width.next_multiple_of(block_width),
+                    height: mip.height.next_multiple_of(block_height),
+                    depth_or_array_layers: size.depth_or_array_layers,
+                },
+            );
+        }
         if packed {
             let converted = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("texture"),
@@ -2211,6 +2254,9 @@ impl Gpu {
                     address_mode_w: wgpu::AddressMode::ClampToEdge,
                     mag_filter: key.mag,
                     min_filter: key.min,
+                    mipmap_filter: key.mip,
+                    lod_min_clamp: key.lod_range.0 as f32 / 256.0,
+                    lod_max_clamp: key.lod_range.1 as f32 / 256.0,
                     ..Default::default()
                 })
             })
@@ -2354,5 +2400,16 @@ pub(crate) fn sampler_key(
         },
         mag: filter(upload.sampler.mag_linear && !integer),
         min: filter(upload.sampler.min_linear && !integer),
+        mip: match upload.sampler.lod.filter {
+            MipFilter::Linear => wgpu::MipmapFilterMode::Linear,
+            _ => wgpu::MipmapFilterMode::Nearest,
+        },
+        lod_range: match upload.sampler.lod.filter {
+            MipFilter::None => (0, 0),
+            _ => {
+                let range = upload.sampler.lod;
+                (range.min, range.max.max(range.min))
+            }
+        },
     }
 }

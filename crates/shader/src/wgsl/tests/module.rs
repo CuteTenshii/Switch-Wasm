@@ -3,8 +3,8 @@
 use super::super::layout::{atom_code, ATOMS, GENERIC_BASE, GENERIC_STRIDE};
 use super::*;
 use crate::attribute::AttributeBase;
-use crate::isa::{AtomOp, AtomSpace, AtomType};
-use crate::texture::{SwizzleSource, TextureSlot};
+use crate::isa::{AtomOp, AtomSpace, AtomType, LodMode};
+use crate::texture::{LodRange, MipFilter, SwizzleSource, TextureSlot};
 
 /// The smallest vertex/fragment pair with an interface.
 fn pair(slot: usize) -> (Compiled, Compiled) {
@@ -135,6 +135,7 @@ fn a_layout_names_every_binding_the_text_calls_through() {
         ),
         (
             Op::Texs {
+                lod: LodMode::Zero,
                 dst: 4,
                 dst2: 6,
                 coords: [7, 8, RZ],
@@ -164,6 +165,7 @@ fn a_layout_names_every_binding_the_text_calls_through() {
             sampler: None,
             sized_only: false,
             shrink: 0,
+            lod: LodRange::default(),
         }]
     );
     let source = module(&translated, Stage::Fragment, &layout).unwrap();
@@ -240,6 +242,7 @@ fn an_integer_image_is_read_by_texel_and_an_integer_target_takes_raw_words() {
     let p = program(&[
         (
             Op::Texs {
+                lod: LodMode::Zero,
                 dst: 0,
                 dst2: 2,
                 coords: [4, 5, RZ],
@@ -317,7 +320,7 @@ fn an_integer_image_is_read_by_texel_and_an_integer_target_takes_raw_words() {
                 layer: None,
                 dref: None,
                 offset: Some(7),
-                lod: None,
+                lod: LodMode::Zero,
                 handle: 8,
                 handle_reg: None,
                 dim: TexDim::T2d,
@@ -346,6 +349,7 @@ fn a_swizzled_texture_is_rearranged_where_it_is_sampled() {
     let p = program(&[
         (
             Op::Texs {
+                lod: LodMode::Zero,
                 dst: 0,
                 dst2: 2,
                 coords: [4, 5, RZ],
@@ -714,6 +718,7 @@ fn a_texture_dimension_with_no_binding_is_reported() {
     let p = program(&[
         (
             Op::Texs {
+                lod: LodMode::Zero,
                 dst: 0,
                 dst2: 2,
                 coords: [4, 5, 6],
@@ -771,7 +776,7 @@ fn a_bindless_tex_binds_the_constant_word_its_handle_was_loaded_from() {
         "{source}"
     );
     assert!(
-        translated.source.contains(&format!("texSample({key}u,")),
+        translated.source.contains(&format!("texSampleLod({key}u,")),
         "{}",
         translated.source
     );
@@ -2061,6 +2066,7 @@ fn a_cube_sample_cannot_compare() {
     let p = program(&[
         (
             Op::Texs {
+                lod: LodMode::Zero,
                 dst: 0,
                 dst2: 2,
                 coords: [4, 5, 6],
@@ -2335,4 +2341,130 @@ fn a_fragment_reads_its_pixel_centre_in_window_coordinates() {
         source.contains("attr_in[29u] = 720.0 - (floor(input.position.y / 2.0) + 0.5);"),
         "{source}"
     );
+}
+
+fn sample_with(lod: LodMode) -> Compiled {
+    program(&[
+        (
+            Op::Texs {
+                lod,
+                dst: 4,
+                dst2: RZ,
+                coords: [7, 8, RZ],
+                dref: None,
+                handle: 0x1a4,
+                dim: TexDim::T2d,
+                mask: [true, false, false, false],
+                f16: false,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ])
+}
+
+/// A sample with no level of its own asks the fragment stage's derivatives, which the other
+/// stages have none of, and silences the uniformity analysis they would fail.
+#[test]
+fn an_implicit_level_reads_derivatives_only_in_a_fragment() {
+    let translated = translate(&sample_with(LodMode::Implicit)).unwrap();
+    assert!(translated.implicit_lod);
+    assert!(
+        translated.source.contains("texSampleLod(420u,"),
+        "{}",
+        translated.source
+    );
+    let layout = Layout::of(&translated, Stage::Fragment);
+    let fragment = module(&translated, Stage::Fragment, &layout).unwrap();
+    assert!(fragment.contains("dpdxFine(c)"), "{fragment}");
+    assert!(fragment.contains("diagnostic(off, derivative_uniformity);"));
+    let vertex = module(&translated, Stage::Vertex, &layout).unwrap();
+    assert!(vertex.contains("return bias;"), "{vertex}");
+    assert!(!vertex.contains("dpdx") && !vertex.contains("diagnostic"));
+    // A level of its own and `.LZ` need none of it.
+    for lod in [LodMode::Zero, LodMode::Level(9)] {
+        let translated = translate(&sample_with(lod)).unwrap();
+        let layout = Layout::of(&translated, Stage::Fragment);
+        let source = module(&translated, Stage::Fragment, &layout).unwrap();
+        assert!(
+            !translated.implicit_lod && !source.contains("dpdx"),
+            "{lod:?}"
+        );
+    }
+}
+
+/// The level a sample reads goes to the device's sampler plus the TSC's bias, and only where the
+/// sampler has a mip filter and the image's levels are bound.
+#[test]
+fn the_samplers_bias_is_added_to_the_level_where_it_filters_mips() {
+    let translated = translate(&sample_with(LodMode::Level(9))).unwrap();
+    assert!(
+        translated.source.contains("texSampleLod(420u, 1u,"),
+        "{}",
+        translated.source
+    );
+    let sampled = |filter, bias| {
+        let mut layout = Layout::of(&translated, Stage::Fragment);
+        layout.textures[0].lod = LodRange {
+            filter,
+            bias,
+            min: 0,
+            max: 0xfff,
+        };
+        module(&translated, Stage::Fragment, &layout).unwrap()
+    };
+    let call = |level: &str| format!("textureSampleLevel(tex0, smp0, vec2<f32>(u, v), {level})");
+    assert!(sampled(MipFilter::None, 128).contains(&call("0.0")));
+    assert!(sampled(MipFilter::Linear, 0).contains(&call("lod")));
+    assert!(sampled(MipFilter::Nearest, 128).contains(&call("lod + 0.5")));
+    assert!(sampled(MipFilter::Linear, -64).contains(&call("lod + -0.25")));
+}
+
+/// `tmml` and `txd` read the footprint and the sampler's range through functions of the module.
+#[test]
+fn a_level_query_and_a_gradient_sample_name_their_level_functions() {
+    let tmml = program(&[
+        (
+            Op::Tmml {
+                dst: 4,
+                mask: [true, true],
+                coords: [7, 8, RZ],
+                layer: None,
+                handle: 0x1a4,
+                handle_reg: None,
+                dim: TexDim::T2d,
+            },
+            ALWAYS,
+        ),
+        (Op::Exit, ALWAYS),
+    ]);
+    let translated = translate(&tmml).unwrap();
+    assert!(
+        translated.source.contains("texLevel(420u,"),
+        "{}",
+        translated.source
+    );
+    assert!(translated.source.contains(".x") && translated.source.contains(".y"));
+    let mut layout = Layout::of(&translated, Stage::Fragment);
+    layout.textures[0].lod = LodRange {
+        filter: MipFilter::Nearest,
+        bias: 0,
+        min: 256,
+        max: 512,
+    };
+    let source = module(&translated, Stage::Fragment, &layout).unwrap();
+    assert!(source.contains("fn texLevel(imm: u32, lod: f32) -> vec2<u32>"));
+    assert!(
+        source.contains("min(2.0, f32(textureNumLevels(tex0)) - 1.0)"),
+        "{source}"
+    );
+    assert!(source.contains("max(raw, 1.0)"), "{source}");
+
+    let gradient = translate(&sample_with(LodMode::Gradient(12))).unwrap();
+    assert!(
+        gradient.source.contains("texLod(420u,"),
+        "{}",
+        gradient.source
+    );
+    assert!(gradient.source.contains("vec3<f32>("));
 }

@@ -385,6 +385,33 @@ pub enum TexDim {
     TCubeArray,
 }
 
+/// How a texture sample picks its mip level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodMode {
+    /// From the coordinates' derivatives across the pixel quad.
+    Implicit,
+    /// `.LZ`: level 0.
+    Zero,
+    /// `.LL`: the float level in this register.
+    Level(u8),
+    /// `.LB`: the float bias, added to the implicit level, in this register.
+    Bias(u8),
+    /// `txd`: `d(u)/dx`, `d(u)/dy`, `d(v)/dx` and `d(v)/dy` in four consecutive registers.
+    Gradient(u8),
+}
+
+impl LodMode {
+    /// The registers the mode reads.
+    pub fn registers(self) -> impl Iterator<Item = u8> {
+        let (first, count) = match self {
+            LodMode::Level(reg) | LodMode::Bias(reg) => (reg, 1),
+            LodMode::Gradient(reg) => (reg, 4),
+            LodMode::Implicit | LodMode::Zero => (0, 0),
+        };
+        (0..count).map(move |i| first.wrapping_add(i))
+    }
+}
+
 /// `bar`'s sub-operation (`tabf0a8_0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarMode {

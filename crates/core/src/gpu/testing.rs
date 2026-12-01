@@ -400,6 +400,95 @@ pub fn offset_fragment_shader() -> Vec<u8> {
     bytes
 }
 
+/// `oColor = texture(texture, vColor.xy * scale)` from slot 4, its level chosen by `blod`, the
+/// `tex` field at bit 55 (0 from the derivatives, 1 `.LZ`, 2 `.LB`, 3 `.LL`), with the float
+/// `lod` in r10 for the two that read one.
+pub fn lod_fragment_shader(blod: u64, scale: f32, lod: f32) -> Vec<u8> {
+    const PT: u64 = 7 << 16;
+    let fmul32i = |dst: u64, a: u64| {
+        0x1e00_0000_0000_0000 | u64::from(scale.to_bits()) << 20 | PT | a << 8 | dst
+    };
+    let split = |word: u64| (word as u32, (word >> 32) as u32);
+    let tex = (0xc07a_0047_a0a7_0000u64 & !(1 << 54) & !(7 << 55)) | blod << 55;
+    let mut bytes = block(
+        (0xe1a0070f, 0x00240401),
+        (0xcff7ff00, 0xe003ff87), // ipa pass $r0 a[0x7c] 0x0 0x0 0x1
+        (0x00470003, 0x50800000), // mufu rcp $r3 $r0
+        (0x0037ff00, 0xe043ff88), // ipa $r0 a[0x80] $r3 0x0 0x1
+    );
+    bytes.extend(block(
+        (0xb0400341, 0x055c8400),
+        (0x4037ff01, 0xe043ff88), // ipa $r1 a[0x84] $r3 0x0 0x1
+        mov32i(10, lod.to_bits()),
+        split(fmul32i(0, 0)),
+    ));
+    bytes.extend(block(
+        (0xffe1ffef, 0x001f8000),
+        split(fmul32i(1, 1)),
+        split(tex),
+        (0x0007000f, 0xe3000000), // exit
+    ));
+    bytes.extend(block(
+        (0xffe1ffef, 0x001f8000),
+        (0xff87000f, 0xe2400fff), // bra (padding, never reached)
+        (0x00070f00, 0x50b00000), // nop
+        (0x00070f00, 0x50b00000), // nop
+    ));
+    bytes
+}
+
+/// `oColor = (raw, level, 0, 1) / 4` of a `tmml` of slot 4 at `vColor.xy * scale`, the two
+/// answers in 8.8 fixed point turned back into floats. `both` asks for the raw level of detail
+/// as well as the level, else the red channel is 0.
+pub fn tmml_fragment_shader(scale: f32, both: bool) -> Vec<u8> {
+    const PT: u64 = 7 << 16;
+    let fmul32i = |dst: u64, a: u64, imm: f32| {
+        0x1e00_0000_0000_0000 | u64::from(imm.to_bits()) << 20 | PT | a << 8 | dst
+    };
+    let i2f =
+        |dst: u64, src: u64| encode(0x5cb8, &[(0, 8, dst), (20, 8, src), (8, 2, 2), (10, 2, 2)]);
+    let mask = if both { 0b0011 } else { 0b0010 };
+    let tmml = 0xdf58_0000_0000_0000 | PT | mask << 31 | 2 << 28 | 4 << 36 | 4;
+    let split = |word: u64| (word as u32, (word >> 32) as u32);
+    let mut words = vec![
+        (0xcff7ff00, 0xe003ff87), // ipa pass $r0 a[0x7c] 0x0 0x0 0x1
+        (0x00470003, 0x50800000), // mufu rcp $r3 $r0
+        (0x0037ff00, 0xe043ff88), // ipa $r0 a[0x80] $r3 0x0 0x1
+        (0x4037ff01, 0xe043ff88), // ipa $r1 a[0x84] $r3 0x0 0x1
+        split(fmul32i(0, 0, scale)),
+        split(fmul32i(1, 1, scale)),
+        split(tmml),
+    ];
+    words.extend(
+        if both {
+            [i2f(0, 4), i2f(1, 5)]
+        } else {
+            [0x0100_0000_0007_f000, i2f(1, 4)]
+        }
+        .map(split),
+    );
+    words.extend([
+        split(fmul32i(0, 0, 1.0 / 1024.0)),
+        split(fmul32i(1, 1, 1.0 / 1024.0)),
+        mov32i(2, 0),
+        mov32i(3, 1.0f32.to_bits()),
+        (0x0007000f, 0xe3000000), // exit
+    ]);
+    while !words.len().is_multiple_of(3) {
+        words.push((0x00070f00, 0x50b00000));
+    }
+    let mut bytes = Vec::new();
+    for group in words.as_chunks::<3>().0 {
+        bytes.extend(block(
+            (0xe1a0070f, 0x00240401),
+            group[0],
+            group[1],
+            group[2],
+        ));
+    }
+    bytes
+}
+
 /// `oColor = textureOffset(volume, vColor.xyz, offset)` from slot 4, `offset` packed as `tex.aoffi`
 /// packs it: a signed nibble per axis, x lowest.
 pub fn offset_volume_fragment_shader(offset: u32) -> Vec<u8> {
@@ -1065,6 +1154,19 @@ impl Harness {
         }
     }
 
+    /// [`Harness::bindless_mipmapped_texture`] sampled with a repeating, nearest-texel sampler
+    /// whose mip filter is `mip` (1 none, 2 nearest, 3 linear), `bias` in 1/256 of a level, and
+    /// level range `min` to `max` in 1/256.
+    pub fn bindless_mip_texture(&mut self, mip: u32, bias: u32, min: u32, max: u32) {
+        self.bindless_mipmapped_texture();
+        let sampler = self.base + 0x1480 + 32;
+        let mut ctx = self.ctx();
+        ctx.write_u32(sampler, 2 << 6).unwrap();
+        ctx.write_u32(sampler + 4, 1 | 1 << 4 | mip << 6 | bias << 12)
+            .unwrap();
+        ctx.write_u32(sampler + 8, min | max << 12).unwrap();
+    }
+
     /// Multisample the target: on Maxwell the pixel extent shrinks, the surface does not.
     pub fn multisample(&mut self, mode: u32, samples_x: u32, samples_y: u32) {
         self.engine.regs.set(MULTISAMPLE_ENABLE, 1);
@@ -1682,7 +1784,7 @@ fn image_copy_program_as(dim: switch_shader::isa::SurfaceDim) -> Vec<u64> {
                 layer: None,
                 dref: None,
                 offset: None,
-                lod: None,
+                lod: switch_shader::isa::LodMode::Implicit,
                 handle: 0,
                 handle_reg: Some(2),
                 dim: TexDim::T2d,

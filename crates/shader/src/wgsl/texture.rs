@@ -2,7 +2,7 @@
 
 use super::emitter::Emitter;
 use super::{tex_dim_code, Unsupported};
-use crate::isa::{Op, TexDim, TexsStore};
+use crate::isa::{LodMode, Op, TexDim, TexsStore};
 use crate::texture::TextureSlot;
 
 const COMPONENT: [&str; 4] = ["x", "y", "z", "w"];
@@ -72,6 +72,7 @@ impl Emitter<'_> {
         coords: [u8; 3],
         layer: Option<u8>,
         offset: u8,
+        lod: LodMode,
         op: Op,
     ) -> Result<(), Unsupported> {
         let refuse = Unsupported::Op { at, op };
@@ -105,8 +106,11 @@ impl Emitter<'_> {
             TexDim::T3d => self.f(coords[2]),
             _ => "0.0".to_string(),
         };
+        let level = self
+            .level_value(slot, dim, lod, coords)
+            .unwrap_or_else(|| "0.0".to_string());
         let color = self.bind(&format!(
-            "texSampleOffset({}u, {index}u, {u}, {v}, {layer}, {w})",
+            "texSampleOffset({}u, {index}u, {u}, {v}, {layer}, {w}, {level})",
             slot.key()
         ));
         for (reg, store, _) in self.program.texs_writes(at).to_vec() {
@@ -255,6 +259,7 @@ impl Emitter<'_> {
         dref: Option<u8>,
         coords: [u8; 3],
         layer: Option<u8>,
+        lod: LodMode,
     ) -> Result<(), Unsupported> {
         let compare = dref.is_some();
         // Only a cube's gather compares; there is no sample of one.
@@ -290,11 +295,90 @@ impl Emitter<'_> {
                     "texSampleCompare({key}u, {code}u, {u}, {v}, {layer}, {reference})"
                 ))
             }
-            None => self.bind(&format!(
-                "texSample({key}u, {code}u, {u}, {v}, {layer}, {w})"
-            )),
+            None => match self.level_value(slot, dim, lod, coords) {
+                None => self.bind(&format!(
+                    "texSample({key}u, {code}u, {u}, {v}, {layer}, {w})"
+                )),
+                Some(level) => self.bind(&format!(
+                    "texSampleLod({key}u, {code}u, {u}, {v}, {layer}, {w}, {level})"
+                )),
+            },
         };
         self.store_channels(at, &color);
+        Ok(())
+    }
+
+    /// The level a sample asks for as a WGSL expression, or `None` for level 0. An implicit one
+    /// reads the quad's derivatives, which only a fragment stage has.
+    fn level_value(
+        &mut self,
+        slot: TextureSlot,
+        dim: TexDim,
+        mode: LodMode,
+        coords: [u8; 3],
+    ) -> Option<String> {
+        let key = slot.key();
+        let u = self.f(coords[0]);
+        let v = match dim {
+            TexDim::T1d => "0.0".to_string(),
+            _ => self.f(coords[1]),
+        };
+        let w = match dim {
+            TexDim::T3d | TexDim::TCube | TexDim::TCubeArray => self.f(coords[2]),
+            _ => "0.0".to_string(),
+        };
+        match mode {
+            LodMode::Zero => None,
+            LodMode::Level(reg) => Some(self.f(reg)),
+            LodMode::Implicit | LodMode::Bias(_) => {
+                let bias = match mode {
+                    LodMode::Bias(reg) => self.f(reg),
+                    _ => "0.0".to_string(),
+                };
+                self.implicit_lod = true;
+                Some(self.bind(&format!("texImplicitLod({key}u, {u}, {v}, {w}, {bias})")))
+            }
+            LodMode::Gradient(reg) => {
+                self.implicit_lod = true;
+                let at = |emitter: &mut Self, i: u8| emitter.f(reg.wrapping_add(i));
+                let dudx = at(self, 0);
+                let dudy = at(self, 1);
+                let (dvdx, dvdy) = match dim {
+                    TexDim::T1d => ("0.0".to_string(), "0.0".to_string()),
+                    _ => (at(self, 2), at(self, 3)),
+                };
+                Some(self.bind(&format!(
+                    "texLod({key}u, {u}, {v}, {w}, vec3<f32>({dudx}, {dvdx}, 0.0), \
+                     vec3<f32>({dudy}, {dvdy}, 0.0))"
+                )))
+            }
+        }
+    }
+
+    /// `tmml`: the raw level of detail and the level a sample would read, as unsigned 8.8 fixed
+    /// point in the registers `mask` names.
+    pub(super) fn query_level(
+        &mut self,
+        at: usize,
+        (dst, mask): (u8, [bool; 2]),
+        slot: TextureSlot,
+        dim: TexDim,
+        coords: [u8; 3],
+    ) -> Result<(), Unsupported> {
+        self.bind_texture(at, slot, dim, false)?;
+        let key = slot.key();
+        self.read_otherwise.insert(key);
+        let level = self
+            .level_value(slot, dim, LodMode::Implicit, coords)
+            .unwrap_or_else(|| "0.0".to_string());
+        let answers = self.bind(&format!("texLevel({key}u, {level})"));
+        let wanted = ["x", "y"]
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(channel, wanted)| wanted.then_some(channel));
+        for (reg, channel) in (dst..).zip(wanted) {
+            self.set_r(reg, &format!("{answers}.{channel}"));
+        }
         Ok(())
     }
 

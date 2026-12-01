@@ -9,7 +9,7 @@ use super::layout::{
 use super::{Translation, Unsupported};
 use crate::attribute::AttributeBase;
 use crate::isa::TexDim;
-use crate::texture::{SwizzleSource, TextureSlot};
+use crate::texture::{MipFilter, SwizzleSource, TextureSlot};
 
 /// `quadSwapX`/`Y`/`Diagonal` from fine derivatives, for devices without quad
 /// operations (every browser). Exact because 16-bit halves survive the f32 round trip.
@@ -44,6 +44,26 @@ fn quadSwapDiagonal(v: u32) -> u32 {
   // second derivative of.
   return quadSwapY(quadSwapX(v));
 }";
+
+/// The level a cube sample's direction footprint asks for, as [`crate::texture::lambda`] does
+/// of the face the direction hits.
+const CUBE_LOD: &str = "\
+fn cubeLod(d: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, size: f32) -> f32 {
+  let a = abs(d);
+  var major = 2u;
+  if (a.x >= a.y && a.x >= a.z) { major = 0u; } else if (a.y >= a.z) { major = 1u; }
+  let m = d[major];
+  if (m == 0.0) { return 0.0; }
+  let first = (major + 1u) % 3u;
+  let second = (major + 2u) % 3u;
+  let scale = 0.5 * size / m;
+  let ax = vec2<f32>(dx[first] - d[first] / m * dx[major], dx[second] - d[second] / m * dx[major]) * scale;
+  let ay = vec2<f32>(dy[first] - d[first] / m * dy[major], dy[second] - d[second] / m * dy[major]) * scale;
+  let r2 = max(dot(ax, ax), dot(ay, ay));
+  return select(-128.0, 0.5 * log2(r2), r2 > 0.0);
+}
+
+";
 
 /// Compare-exchange attempts `gAtom` makes; an unbounded loop zeroed the buffer on an Apple M4.
 const CAS_TRIES: u32 = 100_000;
@@ -90,6 +110,9 @@ pub fn module(
     global_functions(&mut out, layout);
     attribute_and_constant_functions(&mut out, layout);
     tex_sample(&mut out, layout)?;
+    if translated.implicit_lod {
+        tex_level_functions(&mut out, layout, stage);
+    }
     tex_sample_compare(&mut out, layout)?;
     tex_sample_offset(&mut out, layout)?;
     tex_dims(&mut out, layout);
@@ -153,7 +176,8 @@ fn directives(out: &mut String, translated: &Translation, stage: Stage) {
         out.push_str("enable subgroups;\n");
         out.push_str("diagnostic(off, subgroup_uniformity);\n\n");
     }
-    if translated.quad_swap.is_some() && !translated.subgroups {
+    let swap_derivatives = translated.quad_swap.is_some() && !translated.subgroups;
+    if swap_derivatives || (translated.implicit_lod && stage == Stage::Fragment) {
         // Derivatives sit inside the dispatch loop, so silence uniformity analysis.
         out.push_str("diagnostic(off, derivative_uniformity);\n\n");
     }
@@ -444,11 +468,30 @@ fn attribute_and_constant_functions(out: &mut String, layout: &Layout) {
     }
 }
 
+/// The level a sample of `texture` reads, from the function's `lod` parameter: the sampler's
+/// bias added, or 0 where the image has one level or none of them are addressed.
+fn level_of(texture: &TextureBinding) -> String {
+    let leveled = matches!(
+        texture.dim,
+        TexDim::T2d | TexDim::T2dArray | TexDim::TCube | TexDim::TCubeArray
+    ) && texture.lod.filter != MipFilter::None
+        && texture.fold.is_none()
+        && texture.crop.is_none()
+        && texture.shrink == 0;
+    match (leveled, texture.lod.bias) {
+        (false, _) => "0.0".to_string(),
+        (true, 0) => "lod".to_string(),
+        (true, bias) => format!("lod + {:?}", bias as f32 / 256.0),
+    }
+}
+
 /// `dim` is unused here but part of `HOST_INTERFACE`.
 fn tex_sample(out: &mut String, layout: &Layout) -> Result<(), Unsupported> {
     out.push_str(
-        "fn texSample(imm: u32, dim: u32, u: f32, v: f32, layer: u32, w: f32) -> vec4<f32> {\n\
-         \x20 switch (imm) {\n",
+        "fn texSample(imm: u32, dim: u32, u: f32, v: f32, layer: u32, w: f32) -> vec4<f32> {\n  \
+         return texSampleLod(imm, dim, u, v, layer, w, 0.0);\n}\n\n\
+         fn texSampleLod(imm: u32, dim: u32, u: f32, v: f32, layer: u32, w: f32, lod: f32) \
+         -> vec4<f32> {\n  switch (imm) {\n",
     );
     for (index, texture) in layout.textures.iter().enumerate() {
         let smp = texture.sampler.unwrap_or(index as u32);
@@ -463,11 +506,13 @@ fn tex_sample(out: &mut String, layout: &Layout) -> Result<(), Unsupported> {
             ));
             continue;
         }
+        let level = level_of(texture);
         let coords = match texture.dim {
-            TexDim::T2d => "vec2<f32>(u, v), 0.0",
-            TexDim::T2dArray => "vec2<f32>(u, v), layer, 0.0",
-            TexDim::T3d | TexDim::TCube => "vec3<f32>(u, v, w), 0.0",
-            TexDim::TCubeArray => "vec3<f32>(u, v, w), layer, 0.0",
+            TexDim::T2d => format!("vec2<f32>(u, v), {level}"),
+            TexDim::T2dArray => format!("vec2<f32>(u, v), layer, {level}"),
+            TexDim::T3d => "vec3<f32>(u, v, w), 0.0".to_string(),
+            TexDim::TCube => format!("vec3<f32>(u, v, w), {level}"),
+            TexDim::TCubeArray => format!("vec3<f32>(u, v, w), layer, {level}"),
             other => return Err(Unsupported::TextureDimension { dim: other }),
         };
         let key = texture.slot.key();
@@ -496,6 +541,74 @@ fn tex_sample(out: &mut String, layout: &Layout) -> Result<(), Unsupported> {
     }
     out.push_str("    default: { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n  }\n}\n\n");
     Ok(())
+}
+
+/// Whether `texture`'s level is chosen by its footprint, which needs its mips addressed.
+fn has_levels(texture: &TextureBinding) -> bool {
+    level_of(texture) != "0.0" && !texture.compare && !texture.uint
+}
+
+/// The level a footprint asks for, and what a `tmml` makes of it; see [`crate::texture::lambda`].
+fn tex_level_functions(out: &mut String, layout: &Layout, stage: Stage) {
+    out.push_str(CUBE_LOD);
+    out.push_str(
+        "fn texLod(imm: u32, u: f32, v: f32, w: f32, dx: vec3<f32>, dy: vec3<f32>) -> f32 {\n  \
+         switch (imm) {\n",
+    );
+    for (index, texture) in layout.textures.iter().enumerate() {
+        if !has_levels(texture) {
+            continue;
+        }
+        let key = texture.slot.key();
+        let size = guest_size(index, texture);
+        match texture.dim {
+            TexDim::TCube | TexDim::TCubeArray => out.push_str(&format!(
+                "    case {key}u: {{ return cubeLod(vec3<f32>(u, v, w), dx, dy, \
+                 f32({size}.x)); }}\n"
+            )),
+            _ => out.push_str(&format!(
+                "    case {key}u: {{\n      let s = vec2<f32>({size});\n      \
+                 let a = dx.xy * s;\n      let b = dy.xy * s;\n      \
+                 let r2 = max(dot(a, a), dot(b, b));\n      \
+                 return select(-128.0, 0.5 * log2(r2), r2 > 0.0);\n    }}\n"
+            )),
+        }
+    }
+    out.push_str("    default: { return 0.0; }\n  }\n}\n\n");
+
+    let implicit = if stage == Stage::Fragment {
+        "let c = vec3<f32>(u, v, w);\n  \
+         return texLod(imm, u, v, w, dpdxFine(c), dpdyFine(c)) + bias;"
+    } else {
+        "return bias;"
+    };
+    out.push_str(&format!(
+        "fn texImplicitLod(imm: u32, u: f32, v: f32, w: f32, bias: f32) -> f32 {{\n  \
+         {implicit}\n}}\n\n"
+    ));
+
+    out.push_str("fn texLevel(imm: u32, lod: f32) -> vec2<u32> {\n  switch (imm) {\n");
+    for (index, texture) in layout.textures.iter().enumerate() {
+        if !has_levels(texture) {
+            continue;
+        }
+        let range = texture.lod;
+        let nearest = match range.filter {
+            MipFilter::Nearest => "l = max(ceil(l + 0.5) - 1.0, 0.0);\n      ",
+            _ => "",
+        };
+        out.push_str(&format!(
+            "    case {}u: {{\n      let raw = lod + {:?};\n      \
+             let top = min({:?}, f32(textureNumLevels(tex{index})) - 1.0);\n      \
+             var l = min(max(raw, {:?}), top);\n      {nearest}\
+             return vec2<u32>(u32(max(raw, 0.0) * 256.0), u32(l * 256.0));\n    }}\n",
+            texture.slot.key(),
+            range.bias as f32 / 256.0,
+            range.max as f32 / 256.0,
+            range.min as f32 / 256.0,
+        ));
+    }
+    out.push_str("    default: { return vec2<u32>(0u); }\n  }\n}\n\n");
 }
 
 /// Shadow samples: alpha one, the comparison in the rest, as Eden's `Extract`.
@@ -530,18 +643,20 @@ fn tex_sample_compare(out: &mut String, layout: &Layout) -> Result<(), Unsupport
 /// One case per binding and offset: offsets must be constants.
 fn tex_sample_offset(out: &mut String, layout: &Layout) -> Result<(), Unsupported> {
     out.push_str(
-        "fn texSampleOffset(imm: u32, offset: u32, u: f32, v: f32, layer: u32, w: f32) \
-         -> vec4<f32> {\n  \
+        "fn texSampleOffset(imm: u32, offset: u32, u: f32, v: f32, layer: u32, w: f32, \
+         lod: f32) -> vec4<f32> {\n  \
          switch (imm) {\n",
     );
     for (index, texture) in layout.textures.iter().enumerate() {
         let smp = texture.sampler.unwrap_or(index as u32);
+        let level = level_of(texture);
         let coords = match (texture.dim, texture.compare) {
-            (TexDim::T2d, false) => "vec2<f32>(u, v), 0.0",
-            (TexDim::T2dArray, false) => "vec2<f32>(u, v), layer, 0.0",
-            (TexDim::T3d, false) => "vec3<f32>(u, v, w), 0.0",
+            (TexDim::T2d, false) => format!("vec2<f32>(u, v), {level}"),
+            (TexDim::T2dArray, false) => format!("vec2<f32>(u, v), layer, {level}"),
+            (TexDim::T3d, false) => "vec3<f32>(u, v, w), 0.0".to_string(),
             _ => continue,
         };
+        let coords = coords.as_str();
         let key = texture.slot.key();
         out.push_str(&format!("    case {key}u: {{\n      switch (offset) {{\n"));
         for (n, &(x, y, z)) in layout.texture_offsets.iter().enumerate() {

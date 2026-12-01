@@ -658,6 +658,7 @@ impl Gpu {
                 continue;
             };
             binding.swizzle = upload.swizzle;
+            binding.lod = upload.sampler.lod;
             binding.uint = upload.format.is_uint();
             binding.shrink = upload.shrink;
             if binding.uint && upload.shrink > 0 {

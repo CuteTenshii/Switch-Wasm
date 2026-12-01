@@ -5,7 +5,7 @@ use crate::gpu::texture;
 use crate::Result;
 use std::cell::RefCell;
 use switch_shader::interp::{
-    surface_reduced, ConstantSource, GlobalMemory, ShaderResult, TextureSource,
+    surface_reduced, ConstantSource, GlobalMemory, Lod, SampleAt, ShaderResult, TextureSource,
 };
 use switch_shader::isa::{AtomOp, AtomType, SurfaceData};
 
@@ -177,6 +177,52 @@ impl TextureSource for MemoryTextures<'_, '_> {
         )?)
     }
 
+    fn sample_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 4]> {
+        let Some(descriptors) = self.descriptors_for(handle)? else {
+            return Ok(texture::NULL_TEXEL);
+        };
+        let (ctx, blocks) = (self.ctx, self.blocks);
+        Ok(match at {
+            SampleAt::Plane { u, v, layer } => {
+                texture::sample_lod_with(ctx, &descriptors, u as f64, v as f64, layer, lod, blocks)?
+            }
+            SampleAt::Cube { s, t, r } => texture::sample_cube_lod_with(
+                ctx,
+                &descriptors,
+                [s, t, r].map(f64::from),
+                0,
+                lod,
+                blocks,
+            )?,
+            SampleAt::CubeArray { s, t, r, cube } => texture::sample_cube_lod_with(
+                ctx,
+                &descriptors,
+                [s, t, r].map(f64::from),
+                cube,
+                lod,
+                blocks,
+            )?,
+            SampleAt::Volume { u, v, w } => self.sample_3d(handle, u, v, w)?,
+            SampleAt::Compare {
+                u,
+                v,
+                layer,
+                reference,
+            } => self.sample_compare(handle, u, v, layer, reference)?,
+        })
+    }
+
+    fn level_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 2]> {
+        let Some(descriptors) = self.descriptors_for(handle)? else {
+            return Ok([0.0; 2]);
+        };
+        let direction = match at {
+            SampleAt::Cube { s, t, r } | SampleAt::CubeArray { s, t, r, .. } => Some([s, t, r]),
+            _ => None,
+        };
+        Ok(texture::level_of(&descriptors, lod, direction))
+    }
+
     fn texel_step(&self, handle: u32) -> ShaderResult<(f32, f32)> {
         let (width, height) = self
             .descriptors_for(handle)?
@@ -184,14 +230,14 @@ impl TextureSource for MemoryTextures<'_, '_> {
         Ok((1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32))
     }
 
-    // One level, all either renderer gives a texture; a null image has none.
+    // The levels the sampler reads, as the device's texture has; a null image has none.
     fn dimensions(&self, handle: u32) -> ShaderResult<[u32; 4]> {
         Ok(self.descriptors_for(handle)?.map_or([0; 4], |d| {
             [
                 d.texture.width,
                 d.texture.height,
                 d.texture.layers.max(1),
-                1,
+                texture::mip_count(&d),
             ]
         }))
     }

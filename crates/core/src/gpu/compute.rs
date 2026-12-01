@@ -12,8 +12,8 @@ use crate::{Error, Result};
 use std::cell::RefCell;
 use switch_shader::compiled::Compiled;
 use switch_shader::interp::{
-    resolve_warp, ConstantSource, Env, GlobalMemory, Halt, Invocation, ShaderResult, SharedMemory,
-    TextureSource, WARP_LANES,
+    resolve_warp, ConstantSource, Env, GlobalMemory, Halt, Invocation, Lod, SampleAt, ShaderResult,
+    SharedMemory, TextureSource, WARP_LANES,
 };
 use switch_shader::isa::{AtomOp, AtomType, SurfaceData};
 use switch_shader::Op;
@@ -325,6 +325,14 @@ impl DispatchMemory<'_, '_> {
 impl TextureSource for DispatchMemory<'_, '_> {
     fn sample(&self, handle: u32, u: f32, v: f32, layer: u32) -> ShaderResult<[f32; 4]> {
         self.textures(|t| t.sample(handle, u, v, layer))
+    }
+
+    fn sample_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 4]> {
+        self.textures(|t| t.sample_at(handle, at, lod))
+    }
+
+    fn level_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 2]> {
+        self.textures(|t| t.level_at(handle, at, lod))
     }
 
     fn sample_3d(&self, handle: u32, u: f32, v: f32, w: f32) -> ShaderResult<[f32; 4]> {

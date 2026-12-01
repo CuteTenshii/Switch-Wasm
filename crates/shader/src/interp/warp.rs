@@ -40,6 +40,7 @@ pub fn resolve_warp(warp: &mut [Invocation]) {
                 };
                 Some((shuffle.dst, shuffle.pred, value, in_bounds))
             }
+            Some(Exchange::Coordinates(_)) => None,
             Some(Exchange::Vote(vote)) => {
                 let (voters, ballot) = tally(lane);
                 let verdict = match vote.mode {
@@ -51,6 +52,26 @@ pub fn resolve_warp(warp: &mut [Invocation]) {
             }
         })
         .collect();
+    for (lane, request) in requests.iter().enumerate() {
+        if let Some(Exchange::Coordinates(own)) = *request {
+            let along = |step: usize| {
+                let peer = lane ^ step;
+                let Some(Exchange::Coordinates(theirs)) = requests.get(peer).copied().flatten()
+                else {
+                    return [0.0; 3];
+                };
+                if warp[peer].pc() != warp[lane].pc() {
+                    return [0.0; 3];
+                }
+                let sign = if lane & step == 0 { 1.0 } else { -1.0 };
+                std::array::from_fn(|axis| sign * (theirs[axis] - own[axis]))
+            };
+            warp[lane].footprint = Some(Footprint {
+                dx: along(1),
+                dy: along(2),
+            });
+        }
+    }
     for (invocation, answer) in warp.iter_mut().zip(answers) {
         let Some((dst, pred, value, flag)) = answer else {
             continue;

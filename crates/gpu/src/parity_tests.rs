@@ -2203,23 +2203,152 @@ fn a_constant_texel_offset_samples_what_the_rasterizer_samples() {
     agrees_shading(new, |_| {}, set_up);
 }
 
-/// A `tmml.b` asking for the level a sample reads answers level 0, the one both renderers sample.
-/// It writes r3 over a one, so the pixel's alpha is that level.
-#[test]
-fn a_level_of_detail_query_answers_the_level_both_renderers_sample() {
-    let one = 1.0f32.to_bits();
-    let shader = testing::alu_fragment_shader(
-        &[(0, one), (1, one), (2, one), (3, one)],
-        &[0xdf60_0001_2037_0403],
-    );
-    let new = || Harness::with_fragment_shader(shader.clone());
-    let set_up = |h: &mut Harness| h.triangle([0.0; 4]);
+/// The distinct colours the rasterizer draws for a shader sampling the mipmapped bindless image
+/// through a sampler with the given mip filter, bias and level range, with the device drawing
+/// the same to within `slack` in each channel. The image's level 0 is `bindless_texel(x, y)`
+/// and its level 1 `bindless_texel(7 - x, 7 - y)` over 4x4.
+fn mip_colours_within(
+    shader: Vec<u8>,
+    (mip, bias, min, max): (u32, u32, u32, u32),
+    slack: u32,
+) -> std::collections::BTreeSet<u32> {
+    let set_up = move |h: &mut Harness| {
+        h.bindless_mip_texture(mip, bias, min, max);
+        h.engine.regs.set(0x982, testing::BINDLESS_HANDLE_BANK);
+        h.write_vertex(0, [-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]);
+        h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+        h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+    };
+    let new = move || Harness::with_fragment_shader(shader.clone());
     let mut h = new();
     set_up(&mut h);
     h.draw_with(&mut Software).expect("the draw");
-    assert_eq!(h.texel(1, 1), 0x00ff_ffff, "level 0 in r3");
+    let want = h.target();
+    let Some((_serial, mut gpu)) = device() else {
+        return want.into_iter().filter(|&c| c != 0).collect();
+    };
+    let mut h = new();
+    set_up(&mut h);
+    h.draw_with(&mut gpu).expect("the draw");
+    h.flush_with(&mut gpu);
+    assert_eq!(gpu.fallbacks, 0, "fell back: {:?}", gpu.last_fallback);
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the pass");
+    for (at, (got, want)) in h.target().into_iter().zip(&want).enumerate() {
+        let channel = |c: u32, i: u32| ((c >> (8 * i)) & 0xff) as i32;
+        for i in 0..4 {
+            assert!(
+                (channel(got, i) - channel(*want, i)).unsigned_abs() <= slack,
+                "pixel {at}: {got:#x} on the device, {want:#x} on the rasterizer"
+            );
+        }
+    }
+    want.into_iter().filter(|&c| c != 0).collect()
+}
 
-    agrees_shading(new, |_| {}, set_up);
+fn mip_colours(shader: Vec<u8>, sampler: (u32, u32, u32, u32)) -> std::collections::BTreeSet<u32> {
+    mip_colours_within(shader, sampler, 0)
+}
+
+fn level_texels(level: u32) -> std::collections::BTreeSet<u32> {
+    let size = testing::BINDLESS_TEXTURE_SIZE >> level;
+    (0..size * size)
+        .map(|i| match level {
+            0 => testing::bindless_texel(i % size, i / size),
+            _ => testing::bindless_texel(7 - i % size, 7 - i / size),
+        })
+        .collect()
+}
+
+/// Whether `colours` are what a sample of mip level `level` of the bindless image draws: level 1
+/// is the 4x4 texels `level_texels` names, which level 0's 8x8 repeats and then goes beyond.
+fn reads_level(colours: &std::collections::BTreeSet<u32>, level: u32) -> bool {
+    let (read, other) = (level_texels(level), level_texels(1 - level));
+    !colours.is_empty() && colours.is_subset(&read) && (level == 1 || !colours.is_subset(&other))
+}
+
+/// An explicit level, a bias and the sampler's own range choose the mip level a `tex` reads, on
+/// both renderers.
+#[test]
+fn an_explicit_level_samples_the_mip_level_it_names() {
+    let nearest = (2, 0, 0, 0xfff);
+    let linear = (3, 0, 0, 0xfff);
+    let colours = |blod, lod: f32, sampler| {
+        mip_colours(testing::lod_fragment_shader(blod, 1.0, lod), sampler)
+    };
+    // `.LL`: level 0, level 1, and past the two the last.
+    assert!(reads_level(&colours(3, 0.0, nearest), 0));
+    assert!(reads_level(&colours(3, 1.0, nearest), 1));
+    assert!(reads_level(&colours(3, 4.0, nearest), 1));
+    // Nearest mips round half down, and blend nothing.
+    assert!(reads_level(&colours(3, 0.5, nearest), 0));
+    assert!(reads_level(&colours(3, 0.75, nearest), 1));
+    // Linear mips blend the two levels, so the colours are neither level's alone.
+    let blended = mip_colours_within(testing::lod_fragment_shader(3, 1.0, 0.5), linear, 1);
+    assert!(!blended.is_subset(&level_texels(0)) && !blended.is_subset(&level_texels(1)));
+    // `.LZ` is level 0, and the sampler's bias moves even that.
+    assert!(reads_level(&colours(1, 3.0, nearest), 0));
+    assert!(reads_level(&colours(1, 0.0, (2, 256, 0, 0xfff)), 1));
+    // A sampler range that starts at level 1, or ends at level 0, overrides the sample's level.
+    assert!(reads_level(&colours(3, 0.0, (2, 0, 256, 0xfff)), 1));
+    assert!(reads_level(&colours(3, 1.0, (2, 0, 0, 0)), 0));
+    // No mip filter reads level 0 whatever the level.
+    assert!(reads_level(&colours(3, 1.0, (1, 0, 0, 0xfff)), 0));
+}
+
+/// A `tex` with no level of its own takes it from the pixels around it. The image is 8 texels
+/// across and the target 16 pixels across and 8 down, so a scale of 1 is a footprint of 1 texel
+/// along its longer side, and each doubling is one level more.
+#[test]
+fn an_implicit_level_is_chosen_by_the_footprint_of_the_quad() {
+    let nearest = (2, 0, 0, 0xfff);
+    let colours = |blod, scale, bias: f32| {
+        mip_colours(testing::lod_fragment_shader(blod, scale, bias), nearest)
+    };
+    assert!(reads_level(&colours(0, 1.0, 0.0), 0));
+    assert!(reads_level(&colours(0, 2.0, 0.0), 1));
+    assert!(reads_level(&colours(2, 1.0, 1.0), 1));
+    assert!(reads_level(&colours(2, 1.0, 0.0), 0));
+}
+
+/// A `tmml` answers the raw level of detail and the level its sampler reads, in 8.8 fixed point,
+/// the same on both renderers. The shader draws each over 1024 in red and green.
+#[test]
+fn a_level_of_detail_query_answers_the_levels_both_renderers_sample() {
+    // The image is 8 texels across and the target 16 pixels across and 8 down, so a scale of 1.5
+    // is a footprint of 1.5 texels, level of detail log2(1.5) = 0.585, or 149 in 8.8.
+    let unorm = |fixed: u32| (fixed as f32 / 1024.0 * 255.0).round() as u32;
+    let colour = |raw: u32, level: u32| 0xff00_0000 | unorm(level) << 8 | unorm(raw);
+    let linear = (3, 0, 0, 0xfff);
+    let cases = [
+        ("linear", 1.5, linear, true, colour(149, 149)),
+        (
+            "nearest picks the level",
+            1.5,
+            (2, 0, 0, 0xfff),
+            true,
+            colour(149, 256),
+        ),
+        ("clamped to the chain", 6.0, linear, true, colour(661, 256)),
+        (
+            "with the sampler's bias",
+            1.5,
+            (3, 256, 0, 0xfff),
+            true,
+            colour(405, 256),
+        ),
+        ("no mip filter", 1.5, (1, 0, 0, 0xfff), true, colour(0, 0)),
+        ("the level alone", 1.5, linear, false, colour(0, 149)),
+    ];
+    for (name, scale, sampler, both, want) in cases {
+        let shader = testing::tmml_fragment_shader(scale, both);
+        let drawn: std::collections::BTreeSet<u32> = [0, want].into();
+        assert_eq!(
+            mip_colours(shader, sampler),
+            drawn.into_iter().filter(|&c| c != 0).collect(),
+            "{name}"
+        );
+    }
 }
 
 /// A blend by the constant's alpha alone weighs every channel by that alpha on both renderers,

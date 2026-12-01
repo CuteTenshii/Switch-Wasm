@@ -77,3 +77,91 @@ pub enum SwizzleSource {
     A,
     One,
 }
+
+/// How a sampler blends mip levels (`TSC`'s `mipmap_filter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MipFilter {
+    /// Level 0 only.
+    #[default]
+    None,
+    Nearest,
+    Linear,
+}
+
+/// What a sampler says about which mip level a sample reads, in 1/256 of a level as `TSC`
+/// stores them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LodRange {
+    pub filter: MipFilter,
+    pub bias: i32,
+    pub min: u32,
+    pub max: u32,
+}
+
+impl LodRange {
+    /// `lambda` with the sampler's bias, before any clamp; 0 for a sampler with no mip filter.
+    pub fn raw(&self, lambda: f32) -> f32 {
+        match self.filter {
+            MipFilter::None => 0.0,
+            _ => lambda + self.bias as f32 / 256.0,
+        }
+    }
+
+    /// The level a sample reads once `lambda` has its bias and clamps, in an image of `levels`
+    /// levels: fractional where the filter blends two, 0 for a sampler with no mip filter.
+    pub fn level(&self, lambda: f32, levels: u32) -> f32 {
+        if self.filter == MipFilter::None {
+            return 0.0;
+        }
+        let top = (self.max as f32 / 256.0).min(levels.saturating_sub(1) as f32);
+        (lambda + self.bias as f32 / 256.0)
+            .max(self.min as f32 / 256.0)
+            .min(top)
+    }
+}
+
+/// The level of detail a footprint of `dx` and `dy` texels asks for: the log of the longer side.
+/// A footprint of no area has no level, so it is far below any.
+pub fn lambda(dx: [f32; 3], dy: [f32; 3]) -> f32 {
+    let square = |d: [f32; 3]| d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let rho2 = square(dx).max(square(dy));
+    if rho2 > 0.0 {
+        0.5 * rho2.log2()
+    } else {
+        -128.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_level_of_detail_is_the_log_of_the_longer_edge() {
+        assert_eq!(lambda([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0.0);
+        assert_eq!(lambda([2.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 1.0);
+        assert_eq!(lambda([0.0, 3.0, 4.0], [0.0, 0.0, 0.0]), 5f32.log2());
+        assert_eq!(lambda([0.25, 0.0, 0.0], [0.0, 0.0, 0.0]), -2.0);
+        assert_eq!(lambda([0.0; 3], [0.0; 3]), -128.0);
+    }
+
+    #[test]
+    fn a_sampler_biases_and_clamps_the_level_to_the_image() {
+        let range = |filter, bias, min, max| LodRange {
+            filter,
+            bias,
+            min,
+            max,
+        };
+        let linear = range(MipFilter::Linear, 0, 0, 0xfff);
+        assert_eq!(linear.level(1.5, 4), 1.5);
+        assert_eq!(linear.level(9.0, 4), 3.0, "the last level of four");
+        assert_eq!(linear.level(-2.0, 4), 0.0);
+        assert_eq!(linear.level(-128.0, 1), 0.0);
+        assert_eq!(range(MipFilter::Linear, 128, 0, 0xfff).level(1.0, 4), 1.5);
+        assert_eq!(range(MipFilter::Linear, -256, 0, 0xfff).level(1.0, 4), 0.0);
+        assert_eq!(range(MipFilter::Nearest, 0, 384, 0xfff).level(0.0, 4), 1.5);
+        assert_eq!(range(MipFilter::Nearest, 0, 0, 512).level(5.0, 4), 2.0);
+        assert_eq!(range(MipFilter::None, 512, 256, 0xfff).level(3.0, 4), 0.0);
+    }
+}

@@ -746,7 +746,7 @@ fn decode_ipa_texture(insn: u64) -> Option<Op> {
         let dst = reg(insn, 0, 8);
         let dst2 = reg(insn, 28, 8);
         let (a, b) = (reg(insn, 8, 8), reg(insn, 20, 8));
-        if let (Some((dim, coords, dref)), Some(mask)) = (
+        if let (Some((dim, coords, dref, lod)), Some(mask)) = (
             texs_encoding(field(insn, 53, 4), a, b),
             decode_tex_mask(field(insn, 50, 3), dst, dst2),
         ) {
@@ -755,6 +755,7 @@ fn decode_ipa_texture(insn: u64) -> Option<Op> {
                 dst2,
                 coords,
                 dref,
+                lod,
                 handle: field(insn, 36, 13) as u16,
                 dim,
                 mask,
@@ -787,8 +788,10 @@ fn decode_ipa_texture(insn: u64) -> Option<Op> {
         _ => {}
     }
     // tmml and tmml.b: 0xdf58 and 0xdf60, over 0xfff8.
-    if matches!(insn >> 51, 0x1beb | 0x1bec) {
-        return Some(decode_tmml(insn));
+    match insn >> 51 {
+        0x1beb => return Some(decode_tmml(insn, false)),
+        0x1bec => return Some(decode_tmml(insn, true)),
+        _ => {}
     }
     // tld4s: the gather with `texs`'s layout, 0xdf00 with bit 54 clear (`txq`'s is set).
     if insn >> 56 == 0xdf && field(insn, 54, 1) == 0 {

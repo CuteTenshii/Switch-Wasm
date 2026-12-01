@@ -56,6 +56,8 @@ pub(super) struct Emitter<'a> {
     pub(super) special: BTreeSet<u8>,
     /// Texture keys read by anything but a plain sample: a fetch, a size query or a gather.
     pub(super) read_otherwise: BTreeSet<u32>,
+    /// Whether a sample takes its level from the quad's derivatives.
+    pub(super) implicit_lod: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -89,6 +91,7 @@ impl<'a> Emitter<'a> {
             fetched_levels: Vec::new(),
             special: BTreeSet::new(),
             read_otherwise: BTreeSet::new(),
+            implicit_lod: false,
         }
     }
 

@@ -111,6 +111,7 @@ impl Invocation {
         let Op::Texs {
             coords,
             dref,
+            lod,
             handle,
             dim,
             ..
@@ -129,28 +130,27 @@ impl Invocation {
             TexDim::T2dArray => self.reg(coords[2]) & 0xffff,
             _ => 0,
         };
-        let color = match (dref, dim) {
-            (Some(reg), _) => {
-                env.textures
-                    .sample_compare(handle, u, v, layer, self.reg_f32(reg))?
-            }
+        let w = self.reg_f32(coords[2]);
+        let lod = self.lod(lod, dim);
+        let at = match (dref, dim) {
+            (Some(reg), _) => SampleAt::Compare {
+                u,
+                v,
+                layer,
+                reference: self.reg_f32(reg),
+            },
             // A 3D image's third coordinate is normalized.
-            (None, TexDim::T3d) => env
-                .textures
-                .sample_3d(handle, u, v, self.reg_f32(coords[2]))?,
+            (None, TexDim::T3d) => SampleAt::Volume { u, v, w },
             // A cubemap's three are a direction.
-            (None, TexDim::TCube) => {
-                env.textures
-                    .sample_cube(handle, u, v, self.reg_f32(coords[2]))?
-            }
-            (None, _) => env.textures.sample(handle, u, v, layer)?,
+            (None, TexDim::TCube) => SampleAt::Cube { s: u, t: v, r: w },
+            (None, _) => SampleAt::Plane { u, v, layer },
         };
+        let color = env.textures.sample_at(handle, at, lod)?;
         self.land_texture(program, pc, color, pending);
         Ok(())
     }
 
-    /// `tlds`: the texel at integer coordinates, landing as a `texs` does. The texture model
-    /// holds level 0 only, so a nonzero level is a fault.
+    /// `tlds`: the texel at integer coordinates, landing as a `texs` does.
     pub(super) fn run_tlds(
         &mut self,
         program: &Compiled,
@@ -258,6 +258,7 @@ impl Invocation {
             layer,
             dref,
             offset,
+            lod,
             handle,
             handle_reg,
             dim,
@@ -280,6 +281,7 @@ impl Invocation {
             _ => self.reg_f32(coords[1]),
         };
         let mut w = self.reg_f32(coords[2]);
+        let lod = self.lod(lod, dim);
         // `.AOFFI` packs a signed four-bit offset per axis into one register.
         if let Some(reg) = offset {
             let packed = self.reg(reg);
@@ -293,17 +295,125 @@ impl Invocation {
             }
         }
         let layer = layer.map_or(0, |reg| self.reg(reg) & 0xffff);
-        let color = match (dref, dim) {
-            (Some(reg), _) => {
-                env.textures
-                    .sample_compare(handle, u, v, layer, self.reg_f32(reg))?
-            }
-            (None, TexDim::T3d) => env.textures.sample_3d(handle, u, v, w)?,
-            (None, TexDim::TCube) => env.textures.sample_cube(handle, u, v, w)?,
-            (None, TexDim::TCubeArray) => env.textures.sample_cube_array(handle, u, v, w, layer)?,
-            (None, _) => env.textures.sample(handle, u, v, layer)?,
+        let at = match (dref, dim) {
+            (Some(reg), _) => SampleAt::Compare {
+                u,
+                v,
+                layer,
+                reference: self.reg_f32(reg),
+            },
+            (None, TexDim::T3d) => SampleAt::Volume { u, v, w },
+            (None, TexDim::TCube) => SampleAt::Cube { s: u, t: v, r: w },
+            (None, TexDim::TCubeArray) => SampleAt::CubeArray {
+                s: u,
+                t: v,
+                r: w,
+                cube: layer,
+            },
+            (None, _) => SampleAt::Plane { u, v, layer },
         };
+        let color = env.textures.sample_at(handle, at, lod)?;
         self.land_texture(program, pc, color, pending);
+        Ok(())
+    }
+
+    /// Whether the sample about to run needs its quad's coordinates first.
+    pub(super) fn wants_footprint(&self, lod: LodMode, env: &Env) -> bool {
+        env.special.derivatives
+            && matches!(lod, LodMode::Implicit | LodMode::Bias(_))
+            && self.footprint.is_none()
+    }
+
+    /// Suspend at the sample, handing the quad its coordinates; it runs again once
+    /// [`resolve_warp`] has set the footprint.
+    pub(super) fn ask_footprint(&mut self, coords: [u8; 3], dim: TexDim) -> Halt {
+        let v = match dim {
+            TexDim::T1d => 0.0,
+            _ => self.reg_f32(coords[1]),
+        };
+        let w = match dim {
+            TexDim::T3d | TexDim::TCube | TexDim::TCubeArray => self.reg_f32(coords[2]),
+            _ => 0.0,
+        };
+        self.exchange = Some(Exchange::Coordinates([self.reg_f32(coords[0]), v, w]));
+        Halt::Warp
+    }
+
+    /// How a sample with `mode` picks its level, taking the footprint a quad answered with.
+    fn lod(&mut self, mode: LodMode, dim: TexDim) -> Lod {
+        let footprint = self.footprint.take();
+        let gradient = |bias: f32| match footprint {
+            Some(Footprint { dx, dy }) => Lod::Gradient { dx, dy, bias },
+            None => Lod::Level(bias),
+        };
+        match mode {
+            LodMode::Zero => Lod::Level(0.0),
+            LodMode::Level(reg) => Lod::Level(self.reg_f32(reg)),
+            LodMode::Implicit => gradient(0.0),
+            LodMode::Bias(reg) => gradient(self.reg_f32(reg)),
+            LodMode::Gradient(reg) => {
+                let at = |i: u8| self.reg_f32(reg.wrapping_add(i));
+                let [dudx, dudy] = [at(0), at(1)];
+                let [dvdx, dvdy] = match dim {
+                    TexDim::T1d => [0.0, 0.0],
+                    _ => [at(2), at(3)],
+                };
+                Lod::Gradient {
+                    dx: [dudx, dvdx, 0.0],
+                    dy: [dudy, dvdy, 0.0],
+                    bias: 0.0,
+                }
+            }
+        }
+    }
+
+    /// `tmml`: the raw level of detail and the level a sample would read, as unsigned 8.8 fixed
+    /// point.
+    pub(super) fn run_tmml(&mut self, op: Op, env: &Env) -> ShaderResult<()> {
+        let Op::Tmml {
+            dst,
+            mask,
+            coords,
+            layer,
+            handle,
+            handle_reg,
+            dim,
+        } = op
+        else {
+            unreachable!("run_tmml called with {op:?}");
+        };
+        let handle = match handle_reg {
+            Some(reg) => self.reg(reg),
+            None => env
+                .consts
+                .read_const(env.tex_cb_index, crate::texture::handle_offset(handle))?,
+        };
+        let (u, v, w) = (
+            self.reg_f32(coords[0]),
+            self.reg_f32(coords[1]),
+            self.reg_f32(coords[2]),
+        );
+        let lod = self.lod(LodMode::Implicit, dim);
+        let layer = layer.map_or(0, |reg| self.reg(reg) & 0xffff);
+        let at = match dim {
+            TexDim::T3d => SampleAt::Volume { u, v, w },
+            TexDim::TCube => SampleAt::Cube { s: u, t: v, r: w },
+            TexDim::TCubeArray => SampleAt::CubeArray {
+                s: u,
+                t: v,
+                r: w,
+                cube: layer,
+            },
+            _ => SampleAt::Plane { u, v, layer },
+        };
+        let answers = env.textures.level_at(handle, at, lod)?;
+        let wanted = answers
+            .iter()
+            .zip(mask)
+            .filter_map(|(&level, wanted)| wanted.then_some(level));
+        for (reg, level) in (dst..).zip(wanted) {
+            self.set_reg(reg, (level.max(0.0) * 256.0) as u32);
+        }
         Ok(())
     }
 

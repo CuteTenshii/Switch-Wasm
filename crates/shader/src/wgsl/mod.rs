@@ -135,13 +135,19 @@ fn imgReduce(op: u32, key: u32, x: u32, y: u32, layer: u32, value: u32) { }
 fn texSample(imm: u32, dim: u32, u: f32, v: f32, layer: u32, w: f32) -> vec4<f32> {
   return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
+fn texSampleLod(imm: u32, dim: u32, u: f32, v: f32, layer: u32, w: f32, lod: f32) -> vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+fn texImplicitLod(imm: u32, u: f32, v: f32, w: f32, bias: f32) -> f32 { return 0.0; }
+fn texLod(imm: u32, u: f32, v: f32, w: f32, dx: vec3<f32>, dy: vec3<f32>) -> f32 { return 0.0; }
+fn texLevel(imm: u32, lod: f32) -> vec2<u32> { return vec2<u32>(0u); }
 fn texSampleCompare(imm: u32, dim: u32, u: f32, v: f32, layer: u32, dref: f32) -> vec4<f32> {
   return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 fn texDims(imm: u32, lod: u32) -> vec4<u32> {
   return vec4<u32>(1u, 1u, 1u, 1u);
 }
-fn texSampleOffset(imm: u32, offset: u32, u: f32, v: f32, layer: u32, w: f32) -> vec4<f32> {
+fn texSampleOffset(imm: u32, offset: u32, u: f32, v: f32, layer: u32, w: f32, lod: f32) -> vec4<f32> {
   return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 fn texGather(imm: u32, component: u32, u: f32, v: f32, w: f32, layer: u32) -> vec4<f32> {
@@ -219,6 +225,8 @@ pub struct Translation {
     pub special: Vec<u8>,
     /// [`TextureSlot::key`]s of textures read by anything but a plain sample, ascending.
     pub read_otherwise: Vec<u32>,
+    /// Whether a sample takes its level from the quad's derivatives.
+    pub implicit_lod: bool,
     /// The program header, whose output map says which registers a fragment's colours are in.
     pub header: Option<crate::ProgramHeader>,
 }
@@ -283,6 +291,7 @@ pub fn translate_for(program: &Compiled, caps: Caps) -> Result<Translation, Unsu
         globals: emitter.globals.clone(),
         special: emitter.special.iter().copied().collect(),
         read_otherwise: emitter.read_otherwise.iter().copied().collect(),
+        implicit_lod: emitter.implicit_lod,
         header: program.header(),
     })
 }
