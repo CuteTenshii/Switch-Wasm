@@ -249,7 +249,8 @@ Section headings are paths under `crates/core/src/services/`; a heading that sta
 - 1003 `DisableAutoSaveDataCreation` is accepted but not honoured: saves are created on open and there is no installer.
 - Save-quota defaults (64 MiB save, 16 MiB journal) are deliberately generous; nothing enforces quotas, and under-reporting makes titles refuse to save. A real NACP's 0 is passed through.
 - Detection-notifier events never fire (no slot changes) and are one per slot, shared by all callers to avoid handle leaks.
-- `fsp-srv` `ReadSaveDataFileSystemExtraData` and its variants (57, 58, 69) zero the caller's buffer, as Eden does: no extra data is kept, and a bare success left the caller reading stack garbage. Writes (59, 70) and `DeleteSaveDataFileSystem` (21) answer success and do nothing.
+- `fsp-srv` `ReadSaveDataFileSystemExtraData` and its variants (57, 58, 69) zero the caller's buffer, as Eden does: no extra data is kept, and a bare success left the caller reading stack garbage. Writes (59, 70) answer success and keep nothing: switchbrew gives their input layout no description and Eden has no implementation to check it against.
+- `DeleteSaveDataFileSystem` (21) takes the save data id a save scan reports (a system save's own id, an application save's position in the scan), empties the save's files as changes for the host and drops it from the scans until it is created or opened again. An unknown id answers `TargetNotFound`. Application save ids shift when an earlier save is deleted, so rescan after deleting.
 - The access log mode is stored so it reads back; `nnSdk` reads it at startup.
 
 ## `ldr.rs`

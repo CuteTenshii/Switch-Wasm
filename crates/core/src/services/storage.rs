@@ -196,6 +196,21 @@ impl Cpu {
         true
     }
 
+    /// Delete a save's files, each recorded as a change for the host, and drop it from the
+    /// save scans until it is made again.
+    pub(crate) fn delete_save_data(&mut self, key: SaveKey) {
+        if key.cache.is_some() {
+            self.delete_cache_storage(key);
+            return;
+        }
+        if let Some(vfs) = self.saves.get_mut(&key) {
+            for (path, _, _) in vfs.entries() {
+                vfs.remove(&path);
+            }
+        }
+        self.deleted_saves.insert(key);
+    }
+
     /// Every opened save, for a host that persists them.
     pub fn save_keys(&self) -> Vec<SaveKey> {
         self.saves.keys().copied().collect()

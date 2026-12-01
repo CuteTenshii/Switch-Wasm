@@ -256,6 +256,8 @@ pub struct Machine {
     pub(crate) saves: HashMap<SaveKey, switch_formats::vfs::Vfs>,
     /// `(size, journal size)` of each cache storage created this session.
     pub(crate) cache_storage_sizes: HashMap<SaveKey, (i64, i64)>,
+    /// Saves the guest deleted and has not made again; they stay out of the save scans.
+    pub(crate) deleted_saves: HashSet<SaveKey>,
     pub(crate) bis: HashMap<u32, switch_formats::vfs::Vfs>,
     /// What a web applet reads as its caller's Manual: the SD card's `/atmosphere/hbl_html`.
     pub(crate) manual: switch_formats::vfs::Vfs,
@@ -571,6 +573,7 @@ impl Cpu {
                 data_archives: IdMap::default(),
                 saves: HashMap::new(),
                 cache_storage_sizes: HashMap::new(),
+                deleted_saves: HashSet::new(),
                 bis: HashMap::new(),
                 manual: switch_formats::vfs::Vfs::empty(),
                 storage_usage: None,

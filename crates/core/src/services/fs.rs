@@ -173,6 +173,7 @@ fn fsp_srv_command(cmd: u32) -> Option<&'static str> {
         12 => "OpenBisStorage",
         17 => "OpenHostFileSystem",
         18 => "OpenSdCardFileSystem",
+        21 => "DeleteSaveDataFileSystem",
         22 => "CreateSaveDataFileSystem",
         23 => "CreateSaveDataFileSystemBySystemSaveDataId",
         30 => "OpenGameCardStorage",
@@ -502,6 +503,22 @@ impl Cpu {
             // 203 = OpenPatchDataStorageByCurrentProcess. There is no update NCA, and
             // `QueryMountRomCacheSize` only treats `TargetNotFound` as "no patch".
             Some(203) => self.write_ipc_response(tls, TARGET_NOT_FOUND, &[], &[], &[]),
+            // 21 = DeleteSaveDataFileSystem(u64 save data id), the id a scan reports.
+            Some(21) => {
+                let id = self.mem.read_u64(self.ipc_request_data(tls))?;
+                let result = match self
+                    .listed_saves()
+                    .into_iter()
+                    .find(|&(listed, _)| listed == id)
+                {
+                    Some((_, key)) => {
+                        self.delete_save_data(key);
+                        0
+                    }
+                    None => TARGET_NOT_FOUND,
+                };
+                self.write_ipc_response(tls, result, &[], &[], &[])
+            }
             // 22/23 = Create(attribute, creation info, ...): a NAND save.
             Some(22) | Some(23) => {
                 const CREATION_INFO: u32 = 0x40;
@@ -519,6 +536,7 @@ impl Cpu {
                         as i64;
                     self.create_cache_storage(id, size, journal);
                 } else {
+                    self.deleted_saves.remove(&id);
                     self.save_data_mut(id);
                 }
                 self.write_ipc_response(tls, 0, &[], &[], &[])
@@ -530,6 +548,7 @@ impl Cpu {
                 if id.cache.is_some() && !self.cache_storage_exists(id) {
                     return self.write_ipc_response(tls, TARGET_NOT_FOUND, &[], &[], &[]);
                 }
+                self.deleted_saves.remove(&id);
                 self.save_data_mut(id);
                 let key = self.reply_with_interface(tls, handle, "fsp-srv-fs")?;
                 self.set_mount(key, Mount::Save(id));
@@ -756,22 +775,37 @@ impl Cpu {
         }
     }
 
+    /// Every save a scan lists with its save data id. Application saves have no id of their
+    /// own here; their position among all saves stands in.
+    fn listed_saves(&self) -> Vec<(u64, SaveKey)> {
+        let mut keys: Vec<SaveKey> = self
+            .saves
+            .keys()
+            .copied()
+            .filter(|&key| {
+                !self.deleted_saves.contains(&key)
+                    && (key.cache.is_none() || self.cache_storage_exists(key))
+            })
+            .collect();
+        keys.sort();
+        keys.into_iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let system = save_data_type(key) == SAVE_TYPE_SYSTEM;
+                (if system { key.id } else { index as u64 + 1 }, key)
+            })
+            .collect()
+    }
+
     /// The `FsSaveDataInfo` of every save in `space` (all with `None`) that `filter` admits.
     fn save_data_infos(
         &self,
         space: Option<u8>,
         filter: Option<SaveDataFilter>,
     ) -> VecDeque<[u8; SAVE_DATA_INFO_SIZE]> {
-        let mut keys: Vec<SaveKey> = self
-            .saves
-            .keys()
-            .copied()
-            .filter(|&key| key.cache.is_none() || self.cache_storage_exists(key))
-            .collect();
-        keys.sort();
-        keys.iter()
-            .enumerate()
-            .filter_map(|(index, &key)| {
+        self.listed_saves()
+            .into_iter()
+            .filter_map(|(save_data_id, key)| {
                 let kind = save_data_type(key);
                 let system = kind == SAVE_TYPE_SYSTEM;
                 let key_space = if system { SPACE_SYSTEM } else { SPACE_USER };
@@ -780,8 +814,6 @@ impl Cpu {
                 {
                     return None;
                 }
-                // Application saves have no id of their own here; their position stands in.
-                let save_data_id = if system { key.id } else { index as u64 + 1 };
                 let mut info = [0u8; SAVE_DATA_INFO_SIZE];
                 info[..8].copy_from_slice(&save_data_id.to_le_bytes());
                 info[8] = key_space;
@@ -1816,6 +1848,68 @@ mod tests {
             scan_saves(&mut cpu, 62, &[1]).is_empty(),
             "no cache storage"
         );
+    }
+
+    fn delete_save(cpu: &mut Cpu, id: u64) -> u32 {
+        write_request(cpu, 21, &id.to_le_bytes());
+        cpu.fsp_srv_request(TLS, Some(21), 9).unwrap();
+        cpu.mem.read_u32(TLS + 0x18).unwrap()
+    }
+
+    #[test]
+    fn deleting_a_save_removes_its_files_and_its_scan_entry() {
+        let mut cpu = seeded_saves();
+        let ann = crate::cpu::SaveKey {
+            id: 0x0100_0000_0000_1000,
+            user: *b"ann-uid-00000001",
+            cache: None,
+        };
+        cpu.save_data_mut(ann).write_file("/slot", vec![7; 4]);
+        cpu.save_data_mut(ann).take_changes();
+
+        assert_eq!(
+            delete_save(&mut cpu, 2),
+            0,
+            "ann's save is the second listed"
+        );
+        let changes = cpu.save_data_mut(ann).take_changes();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| (c.path.as_str(), c.kind))
+                .collect::<Vec<_>>(),
+            vec![("/slot", None)]
+        );
+        let users: Vec<_> = scan_saves(&mut cpu, 61, &[1])
+            .iter()
+            .map(|info| info[0x10..0x20].to_vec())
+            .collect();
+        assert_eq!(users, vec![vec![0; 16], b"ben-uid-00000002".to_vec()]);
+
+        assert_eq!(
+            delete_save(&mut cpu, 0x8000_0000_0000_0010),
+            0,
+            "system save id"
+        );
+        assert_eq!(scan_saves(&mut cpu, 61, &[0]).len(), 0);
+        assert_eq!(
+            delete_save(&mut cpu, 0x8000_0000_0000_0010),
+            super::TARGET_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn a_deleted_save_is_listed_again_once_it_is_opened() {
+        let mut cpu = seeded_saves();
+        assert_eq!(delete_save(&mut cpu, 3), 0);
+        assert_eq!(scan_saves(&mut cpu, 61, &[1]).len(), 2);
+        let mut attribute = [0u8; 0x48];
+        attribute[8..16].copy_from_slice(&0x0100_0000_0000_2000u64.to_le_bytes());
+        attribute[16..32].copy_from_slice(b"ben-uid-00000002");
+        write_request(&mut cpu, 51, &attribute);
+        cpu.fsp_srv_request(TLS, Some(51), 9).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0);
+        assert_eq!(scan_saves(&mut cpu, 61, &[1]).len(), 3);
     }
 
     #[test]
