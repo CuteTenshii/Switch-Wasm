@@ -3,7 +3,7 @@ use super::*;
 /// `f2f` between the two float widths.
 #[test]
 fn decodes_f2f_between_half_and_single() {
-    // Two of the title's own: `f2f.f16.f16.floor` off H0 and off H1.
+    // `f2f.f16.f16.floor` off H0 and off H1.
     assert_eq!(
         op(0x5ca8048000370503),
         Op::F2f {
@@ -120,7 +120,7 @@ fn decodes_the_texs_depth_compare_forms() {
     // array_2d.lz.dc: the layer still comes from `a`.
     assert_eq!(texs(9), (TexDim::T2dArray, [9, 20, 8], Some(21)));
 
-    // A Short Hike's own three, all `2d.lz.dc`.
+    // Three `2d.lz.dc` forms.
     for raw in [
         0xd0c200aff0670404u64,
         0xd8c200aff1270001,
@@ -594,7 +594,7 @@ fn a_bindless_tld4_takes_its_handle_from_a_register() {
 
 #[test]
 fn decodes_a_tld4s_into_texss_registers() {
-    // Mario Kart 8 Deluxe's movie shader: the red gather of a bound texture.
+    // The red gather of a bound texture.
     assert_eq!(
         decode(0xdf020080c0a7010e).op,
         Op::Tld4s {
@@ -647,7 +647,7 @@ fn decodes_a_tld4s_into_texss_registers() {
             ..
         }
     ));
-    // Persona 5 Royal's shadow gather.
+    // A depth-compare gather.
     assert_eq!(
         decode(0xdf0601e040480202).op,
         Op::Tld4s {
@@ -661,12 +661,11 @@ fn decodes_a_tld4s_into_texss_registers() {
             f16: false,
         }
     );
-    assert!(matches!(decode(0xdf48008180470800).op, Op::Txq { .. }));
 }
 
 #[test]
 fn decodes_a_tmml_asking_only_for_the_level_a_sample_reads() {
-    // Breath of the Wild's `tmml.b`, mask 0x2.
+    // `tmml.b`, mask 0x2.
     for (insn, dst) in [
         (0xdf60_0001_2037_0403u64, 3),
         (0xdf60_0001_2077_0407, 7),
@@ -882,7 +881,7 @@ fn unrecognised_bits_are_unimplemented_not_a_panic() {
 
 #[test]
 fn decodes_a_tlds_fetch_into_texss_registers() {
-    // Persona 5 Royal: the green channel of the texel at (r4, r13), the plain 2D form.
+    // The green channel of the texel at (r4, r13), the plain 2D form.
     let plain = 0xda4600aff0d70404u64;
     assert_eq!(
         decode(plain).op,

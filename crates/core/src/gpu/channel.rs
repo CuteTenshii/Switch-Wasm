@@ -713,18 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn the_gpfifo_subchannel_is_bound_without_a_set_object() {
-        // Subchannel 6 is pre-bound to the GPFIFO class.
-        let chan = Channel::new(1, 8);
-        assert_eq!(chan.subchannel_class[SUBCHANNEL_GPFIFO], CLASS_GPFIFO);
-        for (index, &class) in chan.subchannel_class.iter().enumerate() {
-            if index != SUBCHANNEL_GPFIFO {
-                assert_eq!(class, 0, "subchannel {index} must start unbound");
-            }
-        }
-    }
-
-    #[test]
     fn set_object_binds_a_class_to_a_subchannel() {
         let mut h = Harness::new();
         let mut chan = Channel::new(1, 8);

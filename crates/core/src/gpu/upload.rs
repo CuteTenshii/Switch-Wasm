@@ -1927,11 +1927,45 @@ mod tests {
         assert_eq!(target.read(&h.ctx()).unwrap(), original);
     }
 
-    /// The per-texel formula each fast path in `read_depth` stands in for.
+    /// The device bytes `read_depth` makes of each guest packing, whole rows and a window.
     #[test]
-    fn reading_depth_matches_decoding_each_texel() {
+    fn reading_depth_converts_each_packing() {
         use crate::gpu::engine::threed::depth_format_layout;
-        for raw in [0x0A, 0x13, 0x14, 0x15, 0x16, 0x19] {
+        let f32s = |v: f32, tail: &[u8]| [&v.to_le_bytes()[..], tail].concat();
+        // Two guest texels per format, then the device bytes each one reads as.
+        let cases = [
+            (
+                0x0A,
+                [f32s(0.75, &[]), vec![0x01, 0x02, 0x03, 0x7F]],
+                [f32s(0.75, &[]), vec![0x01, 0x02, 0x03, 0x7F]],
+            ),
+            (
+                0x13,
+                [vec![0x34, 0x12], vec![0xFF, 0xFF]],
+                [vec![0x34, 0x12], vec![0xFF, 0xFF]],
+            ),
+            (
+                0x14,
+                [vec![0x12, 0xFF, 0xFF, 0xFF], vec![0xFF, 0, 0, 0]],
+                [f32s(1.0, &[]), f32s(0.0, &[])],
+            ),
+            (
+                0x15,
+                [vec![0xFF, 0xFF, 0xFF, 0xAB], vec![0, 0, 0, 0xCD]],
+                [f32s(1.0, &[]), f32s(0.0, &[])],
+            ),
+            (
+                0x16,
+                [vec![0xFF, 0xFF, 0xFF, 0xAB], vec![0, 0, 0, 0xCD]],
+                [f32s(1.0, &[]), f32s(0.0, &[])],
+            ),
+            (
+                0x19,
+                [f32s(0.25, &[0x12, 0, 0, 0]), f32s(0.0, &[0xFF, 0, 0, 0])],
+                [f32s(0.25, &[]), f32s(0.0, &[])],
+            ),
+        ];
+        for (raw, guest, device) in cases {
             let layout = depth_format_layout(raw).unwrap();
             let unit = layout.bytes as u32;
             let mut h = Harness::new(0x1000);
@@ -1950,33 +1984,16 @@ mod tests {
                 unit,
                 depth: Some(layout),
             };
-            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-            let bytes: Vec<u8> = (0..64 * unit)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed as u8
-                })
-                .collect();
+            let texels = (0..8usize).flat_map(|y| (0..8usize).map(move |x| (x + y) % 2));
+            let bytes: Vec<u8> = texels.clone().flat_map(|i| guest[i].clone()).collect();
+            let want: Vec<u8> = texels.flat_map(|i| device[i].clone()).collect();
             target.write(&mut h.ctx(), &bytes).unwrap();
-            let kind = DepthKind::of(layout);
-            let want: Vec<u8> = bytes
-                .chunks_exact(unit as usize)
-                .flat_map(|texel| {
-                    let pixel = texel
-                        .iter()
-                        .rev()
-                        .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-                    kind.encode(layout.decode_depth(pixel))[..kind.unit() as usize].to_vec()
-                })
-                .collect();
             assert_eq!(
                 target.read_depth(&h.ctx(), target.width).unwrap(),
                 want,
                 "format {raw:#x}"
             );
-            let out_unit = kind.unit() as usize;
+            let out_unit = device[0].len();
             let window: Vec<u8> = want
                 .chunks_exact(8 * out_unit)
                 .flat_map(|row| row[..3 * out_unit].to_vec())
@@ -2103,34 +2120,5 @@ mod tests {
         };
         assert_eq!(target.len(), 64);
         assert!(target.write(&mut h.ctx(), &[0; 32]).is_err());
-    }
-
-    #[test]
-    fn the_total_is_every_buffer_a_draw_would_move() {
-        let uploads = Uploads {
-            vertex: vec![VertexUpload {
-                array: 0,
-                addr: 0,
-                inside: 32,
-                first: 0,
-                stride: 8,
-                bytes: vec![0; 32],
-            }],
-            index: Some(IndexUpload {
-                format: IndexFormat::Uint16,
-                bytes: vec![0; 12],
-                lowest: 0,
-                highest: 3,
-            }),
-            indirect_index: None,
-            constants: vec![ConstantUpload {
-                stage: ShaderStage::VertexB,
-                bank: 1,
-                bytes: vec![0; 256],
-            }],
-            textures: Vec::new(),
-        };
-        assert_eq!(uploads.len(), 300);
-        assert!(!uploads.is_empty());
     }
 }

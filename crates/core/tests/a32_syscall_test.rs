@@ -25,9 +25,18 @@ fn syscall(imm: u32, regs: [u32; 5]) -> Cpu {
 /// `svcGetSystemTick` answers in `r0:r1`.
 #[test]
 fn get_system_tick_comes_back_in_a_register_pair() {
-    // A sentinel in r1 catches an answer in r0 alone.
-    let cpu = syscall(0x1E, [0, 0xDEAD_BEEF, 0, 0, 0]);
-    assert_eq!(r(&cpu, 1), 0, "the top half was written, not left stale");
+    let mut cpu = cpu();
+    cpu.bootstrap();
+    cpu.set_pc_and_sp(BASE, 0x9000);
+    // 19.2 MHz over 1.02 GHz is 8/425: these cycles are tick 0x1_0000_0008.
+    cpu.cycles = 425 * 0x2000_0001;
+    cpu.set_reg(1, 0xDEAD_BEEF);
+    cpu.mem
+        .map(u64::from(BASE), &0xEF00_001Eu32.to_le_bytes())
+        .unwrap();
+    cpu.run(1).unwrap();
+    assert_eq!(r(&cpu, 0), 8, "the low half");
+    assert_eq!(r(&cpu, 1), 1, "the high half");
 }
 
 /// `svcGetThreadId` answers in `r1:r2`; the pseudo handle is the main thread, id 1.
@@ -68,6 +77,12 @@ fn get_info_reads_its_subvalue_from_r0_and_r3() {
         (r(&with_one, 1), r(&with_one, 2)),
         "the low half of the sub-value has to reach the syscall"
     );
+    let with_high = syscall(0x29, [0, 11, 0, 1, 0]);
+    assert_ne!(
+        (r(&with_zero, 1), r(&with_zero, 2)),
+        (r(&with_high, 1), r(&with_high, 2)),
+        "the high half of the sub-value has to reach the syscall"
+    );
 }
 
 /// `svcSleepThread`'s duration is `r0:r1`; reading `r0` alone turns a -1 yield
@@ -95,4 +110,10 @@ fn a_wait_timeout_spans_r0_and_r3() {
     let waited = syscall(0x18, [1, 0, 0, 0, 0]);
     assert!(!waited.halted);
     assert_eq!(waited.get_pc(), BASE, "the wait was parked, not answered");
+    let waited_high = syscall(0x18, [0, 0, 0, 1, 0]);
+    assert_eq!(
+        waited_high.get_pc(),
+        BASE,
+        "a timeout only in r3 is non-zero too"
+    );
 }

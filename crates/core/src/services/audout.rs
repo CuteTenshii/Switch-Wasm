@@ -295,7 +295,7 @@ impl Cpu {
     /// Fire the buffer event of every device that has finished a buffer since the last
     /// tick, and return the earliest cycle at which one of `handles` will finish another.
     /// A finish fires once: re-firing while the buffer waited to be collected kept
-    /// `nn::os` waiters spinning (Pokémon Legends: Z-A's audio sink thread).
+    /// `nn::os` waiters, such as an audio sink thread, spinning.
     pub(crate) fn audio_tick(&mut self, handles: &[u64]) -> Option<u64> {
         let now = self.cycles;
         let mut fire = Vec::new();

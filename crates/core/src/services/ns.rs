@@ -580,7 +580,12 @@ mod tests {
         let mut cpu = request(false, 2, &[0u8; 8]);
         cpu.pdm_request(TLS, Some(2)).unwrap();
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
-        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x20), vec![0u8; 0x20]);
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
+            4 + 10 + 4,
+            "0x28 bytes of statistics"
+        );
+        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x28), vec![0u8; 0x28]);
     }
 
     #[test]
@@ -701,12 +706,21 @@ mod tests {
         );
         cpu.ns_request(TLS, records, Some(0)).unwrap();
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
+            4 + 1 + 4,
+            "one data word"
+        );
         assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), 0, "has record");
 
-        cpu.mem.write_u32(TLS + 0x20, 0xFFFF_FFFF).unwrap();
         write_request(&mut cpu, 3, &0i32.to_le_bytes());
         cpu.ns_request(TLS, records, Some(3)).unwrap();
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
+            4 + 1 + 4,
+            "one data word"
+        );
         assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 0, "record count");
     }
 
@@ -922,7 +936,7 @@ mod tests {
     fn registered_add_on_content_is_counted_listed_and_mountable() {
         const PROGRAM_ID: u64 = 0x0100_BEE0_17FC_0000;
         const BUFFER: u64 = 0x4000;
-        // Just Dance 2023's two DLC containers: indices 1 and 4.
+        // Two DLC containers with a gap between their indices.
         let content = [PROGRAM_ID + 0x1001, PROGRAM_ID + 0x1004];
 
         let register = |cpu: &mut Cpu| {

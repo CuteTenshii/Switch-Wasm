@@ -773,6 +773,37 @@ mod tests {
         (inputs, shown)
     }
 
+    /// Coded as the VP9 spec lays out `diff_update_prob`, worked by hand from its tables.
+    #[test]
+    fn a_coded_probability_delta_reads_as_the_spec_lays_it_out() {
+        let cases = [
+            (128u8, &[(0u32, 1u32), (0, 4)][..], 124u8),
+            (200, &[(0, 1), (0, 4)], 204),
+            (128, &[(1, 1), (0, 1), (4, 4)], 127),
+            (128, &[(1, 1), (1, 1), (0, 1), (0, 5)], 135),
+            (128, &[(1, 1), (1, 1), (1, 1), (0, 7)], 103),
+            (128, &[(1, 1), (1, 1), (1, 1), (70, 7), (1, 1)], 62),
+        ];
+        let mut e = BoolEncoder::new();
+        e.write(false, 252);
+        for (_, fields, _) in cases {
+            e.write(true, 252);
+            for &(value, bits) in fields {
+                e.write_literal(value, bits);
+            }
+        }
+        let bytes = e.finish();
+        let mut r = BoolDecoder::new(&bytes).unwrap();
+        let mut kept = 77;
+        diff_update(&mut r, &mut kept);
+        assert_eq!(kept, 77);
+        for (from, fields, to) in cases {
+            let mut prob = from;
+            diff_update(&mut r, &mut prob);
+            assert_eq!(prob, to, "{fields:?} from {from}");
+        }
+    }
+
     #[test]
     fn every_probability_change_reads_back() {
         let mut e = BoolEncoder::new();

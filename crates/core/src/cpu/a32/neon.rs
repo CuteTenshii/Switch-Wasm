@@ -1,6 +1,5 @@
 //! Advanced SIMD (NEON), the AArch32 vector unit. `Qn` is `V(n)` and `Dn` its
-//! halves. Covers the encodings Mario Kart 8 Deluxe uses; anything else is
-//! reported by name rather than approximated.
+//! halves. Encodings not covered are reported by name rather than approximated.
 
 use crate::cpu::Cpu;
 use crate::{Error, Result};

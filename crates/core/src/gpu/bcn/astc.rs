@@ -953,16 +953,17 @@ mod tests {
 
     #[test]
     fn a_reserved_block_mode_decodes_to_the_error_colour() {
+        // A 12x12 footprint fits any weight grid, so only the reserved check can refuse these.
         // Bits 0..3 all zero is reserved, whatever the rest of the block says.
         let mut out = [[0.0f32; 4]; MAX_TEXELS];
-        decode_astc(&[0u8; 16], 4, 4, &mut out).unwrap();
+        decode_astc(&[0u8; 16], 12, 12, &mut out).unwrap();
         assert_eq!(out[0], ERROR_COLOUR);
         // So is bits[1:0] == 0 with bits[8:6] == 7.
         let mut block = [0u8; 16];
         block[0] = 0b0000_0100; // bits[3:2] non-zero so it is not the case above
         block[1] = 0b0000_0001; // bits 8 set
         block[0] |= 0b1100_0000; // bits 7, 6 set -> bits[8:6] == 7
-        decode_astc(&block, 4, 4, &mut out).unwrap();
+        decode_astc(&block, 12, 12, &mut out).unwrap();
         assert_eq!(out[0], ERROR_COLOUR);
     }
 

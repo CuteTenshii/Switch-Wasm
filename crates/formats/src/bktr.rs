@@ -171,7 +171,7 @@ pub fn patched_romfs_source<P: ByteSource, B: ByteSource>(
     let (subsections, subsection_total) = read_subsections(&patch_section, fs.subsection)?;
     // The data comes first and the tables after it. Older updates count the relocation table
     // as data, so the subsection table covers everything before itself (hactool's check);
-    // newer ones stop at the relocation table, as Pokémon Legends: Z-A 2.0.2 does.
+    // newer ones stop at the relocation table.
     let relocation_end = fs.relocation.offset.saturating_add(fs.relocation.size);
     if subsection_total > fs.subsection.offset || relocation_end > fs.subsection.offset {
         return Err(crate::error::nca(format!(
@@ -585,8 +585,8 @@ mod tests {
         );
     }
 
-    /// Newer updates' subsection tables stop where the relocation table starts (Pokémon
-    /// Legends: Z-A 2.0.2), and the image reads the same as under the older layout.
+    /// Newer updates' subsection tables stop where the relocation table starts, and the image
+    /// reads the same as under the older layout.
     #[test]
     fn a_subsection_table_that_stops_at_the_relocation_table_composes() {
         let p = pair_covering(Some(PATCH_DATA));

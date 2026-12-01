@@ -1187,8 +1187,10 @@ mod tests {
             Some(NetEvent::Closed { stream: 1 })
         );
         assert_eq!(state(&client, 1), State::Ended);
+        assert!(client.tls.contains_key(&1));
         // And what the guest closes goes: the TLS state with it, a plain Close to the relay.
         let pump = client.outgoing(vec![NetCommand::Close { stream: 1 }]);
         assert_eq!(decoded(pump), vec![ClientFrame::Close { stream: 1 }]);
+        assert!(!client.tls.contains_key(&1));
     }
 }

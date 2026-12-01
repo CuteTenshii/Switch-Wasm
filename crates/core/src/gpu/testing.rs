@@ -1630,7 +1630,7 @@ pub fn image_copy_program() -> Vec<u64> {
 }
 
 /// [`image_copy_program`], storing as a 2D array to the layer bank word
-/// [`IMAGE_COPY_LAYER`] holds, as Pokémon Legends: Z-A does.
+/// [`IMAGE_COPY_LAYER`] holds.
 pub fn image_copy_array_program() -> Vec<u64> {
     image_copy_program_as(switch_shader::isa::SurfaceDim::Array2d)
 }
@@ -1697,7 +1697,7 @@ fn image_copy_program_as(dim: switch_shader::isa::SurfaceDim) -> Vec<u64> {
 }
 
 /// Each thread queries the image's size through bound texture 8, at the level bank word
-/// [`IMAGE_SIZE_LEVEL`] holds, as Echoes of Wisdom's cubemap filter does, and stores `u` in
+/// [`IMAGE_SIZE_LEVEL`] holds, and stores `u` in
 /// every channel to the texel at that size.
 pub fn image_size_program() -> Vec<u64> {
     use switch_shader::Op;

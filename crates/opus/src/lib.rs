@@ -1050,12 +1050,13 @@ mod tests {
 
     #[test]
     fn decodes_at_every_supported_output_rate() {
-        for (rate, samples) in [
-            (8000, 160),
-            (12000, 240),
-            (16000, 320),
-            (24000, 480),
-            (48000, 960),
+        // RMS and the samples at a quarter, a half and three quarters, from libopus 1.6.1.
+        for (rate, samples, rms, quarters) in [
+            (8000, 160, 0.303679, [0.133054, -0.476168, -0.369655]),
+            (12000, 240, 0.304048, [0.133379, -0.476167, -0.369655]),
+            (16000, 320, 0.304218, [0.133327, -0.476167, -0.369655]),
+            (24000, 480, 0.304378, [0.133350, -0.476167, -0.369655]),
+            (48000, 960, 0.304529, [0.133350, -0.476167, -0.369655]),
         ] {
             let mut decoder = Decoder::new(rate, 1).unwrap();
             let mut pcm = vec![0.0f32; samples];
@@ -1066,6 +1067,16 @@ mod tests {
                 got, samples,
                 "{rate} Hz decoded {got} samples, not {samples}"
             );
+            let got_rms = (pcm.iter().map(|v| v * v).sum::<f32>() / samples as f32).sqrt();
+            assert!((got_rms - rms).abs() < 1e-3, "{rate} Hz rms {got_rms}");
+            for (i, want) in quarters.into_iter().enumerate() {
+                let at = samples * (i + 1) / 4;
+                assert!(
+                    (pcm[at] - want).abs() < 1e-3,
+                    "{rate} Hz sample {at} is {}",
+                    pcm[at]
+                );
+            }
         }
         assert_eq!(Decoder::new(44100, 1).err(), Some(Error::BadArgument));
         assert_eq!(Decoder::new(48000, 3).err(), Some(Error::BadArgument));

@@ -84,13 +84,18 @@ fn the_floating_point_arithmetic_runs_lane_by_lane() {
 #[test]
 fn the_integer_add_wraps_within_each_lane() {
     let mut cpu = new_cpu();
-    cpu.set_vreg(0, (u128::from(u32::MAX) << 96) | 5);
-    cpu.set_vreg(1, (1u128 << 96) | 7);
+    cpu.set_vreg(
+        0,
+        (u128::from(u32::MAX) << 96) | (5 << 32) | u128::from(u32::MAX),
+    );
+    cpu.set_vreg(1, (1u128 << 96) | (7 << 32) | 1);
     load(&mut cpu, &[0xF220_4842u32]);
     cpu.run(2).unwrap();
-    let v = cpu.read_vreg(2);
-    assert_eq!(v & 0xFFFF_FFFF, 12, "the low lane added");
-    assert_eq!(v >> 96, 0, "and the top lane wrapped inside itself");
+    assert_eq!(
+        cpu.read_vreg(2),
+        12 << 32,
+        "lanes 0 and 3 wrapped without carrying into the lane above"
+    );
 }
 
 /// The bitwise operations take their operation from the `size` field.
@@ -221,6 +226,12 @@ fn the_vector_loads_and_stores_move_two_registers_and_advance_the_base() {
         cpu.read_vreg(0),
         0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00,
         "the quad round-tripped through memory"
+    );
+    let stored = cpu.mem.read_u64_pair(u64::from(SCRATCH)).unwrap();
+    assert_eq!(
+        stored,
+        (0x99AA_BBCC_DDEE_FF00, 0x1122_3344_5566_7788),
+        "d2 was stored first, then d3"
     );
     assert_eq!(r(&cpu, 1), SCRATCH + 16, "the store advanced its base");
     assert_eq!(r(&cpu, 0), SCRATCH + 16, "and so did the load");

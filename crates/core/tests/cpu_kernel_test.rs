@@ -296,7 +296,6 @@ fn query_memory_writes_40_byte_memoryinfo() {
     cpu.mem.map(0x1000, &bytes).unwrap();
     cpu.set_pc(0x1000);
     cpu.run(1).unwrap();
-    // Only the first 40 bytes are written; byte 40+ must stay untouched (0).
     assert_eq!(cpu.mem.read_u64(0x3000).unwrap(), 0x1234000);
     assert_eq!(cpu.mem.read_u64(0x3008).unwrap(), 0x1000);
     assert_eq!(cpu.mem.read_u32(0x3010).unwrap(), 3); // type (mapped)
@@ -311,15 +310,15 @@ fn query_memory_writes_40_byte_memoryinfo() {
     cpu.set_reg(0, 0x3000);
     cpu.set_reg(1, 0x3040);
     cpu.set_reg(2, 0x1234000);
-    cpu.mem.map_zero(0x3000, 0x60).unwrap();
+    cpu.mem.map(0x3000, &[0xAA; 0x60]).unwrap();
     cpu.mem.map(0x1000, &svc(0x06).to_le_bytes()).unwrap();
     cpu.set_pc(0x1000);
     cpu.run(1).unwrap();
     // 0x1234000 is inside the soft-mapped range but never written -> unmapped.
     assert_eq!(cpu.mem.read_u32(0x3010).unwrap(), 0); // type (unmapped)
     assert_eq!(cpu.mem.read_u32(0x3018).unwrap(), 0); // perm
-    assert_eq!(cpu.mem.read_u64(0x3028).unwrap(), 0);
-    assert_eq!(cpu.mem.read_u64(0x3040).unwrap(), 0);
+    assert_eq!(cpu.mem.read_u64(0x3028).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
+    assert_eq!(cpu.mem.read_u64(0x3040).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
     assert_eq!(cpu.read_x(1), 0); // unmapped soft page -> page info 0
 }
 
@@ -1143,12 +1142,12 @@ fn the_guest_regions_are_disjoint_and_big_enough_for_what_they_promise() {
     assert!(wide.heap_addr >= 1 << 32);
     assert!(wide.heap_addr + wide.heap_size <= wide.alias_addr);
     assert!(wide.alias_addr + wide.alias_size <= wide.space_end);
-    // Paper Mario: The Origami King reserves 62 GiB itself, beside the SDK's 1 GiB Vamm arena.
+    // A process can reserve 62 GiB itself, beside the SDK's 1 GiB Vamm arena.
     assert!(0xF_8000_0000 + 0x4000_0000 <= wide.alias_size);
-    // Tears of the Kingdom sizes a heap from its total, holding 1080 MiB back for the alias route.
-    const TOTK_SYSTEM_RESOURCE: u64 = 0x0180_0000;
-    let totk_heap = ((GUEST_TOTAL_MEMORY_SIZE - TOTK_SYSTEM_RESOURCE) & !0x1F_FFFF) - 0x4380_0000;
-    assert!(totk_heap <= wide.heap_size);
+    // A heap sized from the total, holding 1080 MiB back for the alias route, still fits.
+    const SYSTEM_RESOURCE: u64 = 0x0180_0000;
+    let sized_heap = ((GUEST_TOTAL_MEMORY_SIZE - SYSTEM_RESOURCE) & !0x1F_FFFF) - 0x4380_0000;
+    assert!(sized_heap <= wide.heap_size);
     // Without Vamm, `nn::init` grows the heap region to the full total memory.
     assert!(GUEST_TOTAL_MEMORY_SIZE <= wide.heap_size);
     assert!(GUEST_TOTAL_MEMORY_SIZE <= u64::from(LOW_HEAP_REGION_SIZE));
@@ -1185,7 +1184,7 @@ fn the_guest_regions_are_disjoint_and_big_enough_for_what_they_promise() {
     assert_eq!(applet.heap_addr, wide.heap_addr);
 
     // A 36-bit process's regions sit between everything below 4 GiB and 2^36, which its
-    // `nnSdk` cannot describe an IPC buffer past (Breath of the Wild 1.0.0).
+    // `nnSdk` cannot describe an IPC buffer past.
     let narrow = MemoryLayout::for_process(true, AddressSpaceType::Bits36, 0, 0);
     assert_eq!(narrow, MemoryLayout::NARROW);
     assert_eq!(narrow.space_end, 1 << 36);

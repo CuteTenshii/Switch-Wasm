@@ -38,10 +38,10 @@ pub const APPLICATION_CORE_MASK: u64 = 0b0111;
 pub enum AddressSpaceType {
     /// `AddressSpace32Bit`.
     Bits32,
-    /// `AddressSpace64BitOld`: early titles (Breath of the Wild 1.0.0). Their `nnSdk` packs
+    /// `AddressSpace64BitOld`: early titles. Their `nnSdk` packs
     /// only 36 address bits into IPC buffer descriptors.
     Bits36,
-    /// `AddressSpace32BitNoReserved` (Mario Kart 8 Deluxe).
+    /// `AddressSpace32BitNoReserved`.
     Bits32NoReserved,
     /// `AddressSpace64Bit`, and what a manifest with a reserved value gets.
     Bits39,
@@ -60,7 +60,7 @@ impl AddressSpaceType {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Npdm {
-    /// Whether the process runs in AArch64 (Mario Kart 8 Deluxe does not).
+    /// Whether the process runs in AArch64 (32-bit titles do not).
     pub is_64_bit: bool,
     pub address_space: AddressSpaceType,
     /// The kernel's per-process reservation; non-zero means virtual address
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(parsed.name, "Application");
     }
 
-    /// Mario Kart 8 Deluxe's flags byte: bit 0 clear means AArch32.
+    /// A 32-bit title's flags byte: bit 0 clear means AArch32.
     #[test]
     fn a_thirty_two_bit_title_says_so_in_bit_zero() {
         let mut data = npdm(0);
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(parsed.address_space, AddressSpaceType::Bits32NoReserved);
     }
 
-    /// Breath of the Wild 1.0.0's flags byte: A64 code in the 36-bit space.
+    /// An early title's flags byte: A64 code in the 36-bit space.
     #[test]
     fn an_early_title_declares_the_36_bit_space() {
         let mut data = npdm(0);

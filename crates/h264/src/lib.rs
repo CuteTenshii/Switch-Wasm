@@ -425,8 +425,8 @@ mod tests {
         }
     }
 
-    /// Mario Kart 8 Deluxe's first menu movie picture: setup words `+0x40` to `+0xbf`.
-    fn mario_kart_setup() -> Vec<u8> {
+    /// A captured menu movie picture: setup words `+0x40` to `+0xbf`.
+    fn captured_setup() -> Vec<u8> {
         let words: [u32; 32] = [
             0,
             0,
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn the_parameter_sets_carry_what_the_setup_says_in_the_order_the_standard_reads_them() {
-        let sets = parameter_sets(&Picture::parse(&mario_kart_setup()), 3).unwrap();
+        let sets = parameter_sets(&Picture::parse(&captured_setup()), 3).unwrap();
 
         let (header, mut sps) = Reader::nal(&sets, 0);
         assert_eq!(header, 0x67);
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn a_scaling_matrix_reaches_the_pps_in_zigzag_order() {
-        let mut setup = mario_kart_setup();
+        let mut setup = captured_setup();
         setup[TRANSFORM_8X8_MODE] = 1;
         for (i, v) in setup[WEIGHT_SCALE_8X8..WEIGHT_SCALE_8X8 + 64]
             .iter_mut()
@@ -562,11 +562,13 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(read_list(16), vec![16; 16]);
         }
-        let zigzag = read_list(64);
-        let raster: Vec<u8> = (0..64)
-            .map(|at| zigzag[ZIGZAG_8X8.iter().position(|&z| z == at).unwrap()])
-            .collect();
-        assert_eq!(raster, (0..64).map(|i| 6 + i * 3).collect::<Vec<u8>>());
+        // The 8x8 frame scan of the H.264 spec, table 8-13.
+        let scan: [u8; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37,
+            44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+        assert_eq!(read_list(64), scan.map(|raster| 6 + raster * 3));
     }
 
     #[test]

@@ -38,7 +38,7 @@ const PC_AND_EXCLUSIVE: &[u32] = &[
 /// The sign and zero extends, plain and with an addend, at every rotation, taken and skipped.
 #[rustfmt::skip]
 const EXTENDS: &[u32] = &[
-    0xe3a01080, 0xe3811902, 0xe3811502, 0xe3811102, 0xe6af2071, 0xe6bf3471, 0xe6ef4871,
+    0xe3a01081, 0xe3811c82, 0xe3811883, 0xe3811484, 0xe6af2071, 0xe6bf3471, 0xe6ef4871,
     0xe6ff5c71, 0xe6a26471, 0xe6b37871, 0xe6e48071, 0xe6f59c71, 0x16e1a071, 0x06afb071,
     0xef000000,
 ];
@@ -183,6 +183,8 @@ fn a_translated_run_matches_an_interpreted_one() {
         ("conditional", CONDITIONAL),
         ("self-modifying", SELF_MODIFYING),
         ("pc and exclusive", PC_AND_EXCLUSIVE),
+        ("extends", EXTENDS),
+        ("media and multiplies", MEDIA_AND_MULTIPLIES),
     ] {
         compare(code, 1000, what);
     }
@@ -203,6 +205,16 @@ fn a_translated_run_matches_at_every_step_budget() {
     }
     for steps in 1..=CONDITIONAL.len() as u64 + 2 {
         compare(CONDITIONAL, steps, &format!("conditional, {steps} steps"));
+    }
+    for steps in 1..=EXTENDS.len() as u64 + 2 {
+        compare(EXTENDS, steps, &format!("extends, {steps} steps"));
+    }
+    for steps in 1..=MEDIA_AND_MULTIPLIES.len() as u64 + 2 {
+        compare(
+            MEDIA_AND_MULTIPLIES,
+            steps,
+            &format!("media and multiplies, {steps} steps"),
+        );
     }
 }
 

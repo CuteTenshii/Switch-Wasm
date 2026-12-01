@@ -201,8 +201,7 @@ pub(super) fn mem_size(bits: u64) -> MemSize {
         3 => MemSize::S16,
         4 => MemSize::B32,
         5 => MemSize::B64,
-        // 7 is `.U.128`, a 128-bit load as `.128` is; Echoes of Wisdom's depth reduction reads
-        // projection rows so.
+        // 7 is `.U.128`, a 128-bit load as `.128` is.
         _ => MemSize::B128,
     }
 }

@@ -1327,8 +1327,8 @@ mod tests {
         );
     }
 
-    /// Echoes of Wisdom's cubemap filter samples TIC entry 0, all zeros, as Eden's null
-    /// view; an entry with an address and no known format is still refused.
+    /// TIC entry 0, all zeros, samples as Eden's null view; an entry with an address and no
+    /// known format is still refused.
     #[test]
     fn a_tic_entry_with_no_address_is_a_null_image() {
         use crate::gpu::shader::sources::MemoryTextures;
@@ -1511,7 +1511,7 @@ mod tests {
         assert_eq!(right[1], 1.0);
     }
 
-    /// Tomodachi Life's environment cube array: 11 cubes of 64x64 `R11G11B10F`
+    /// An environment cube array: 11 cubes of 64x64 `R11G11B10F`
     /// faces with seven mips, 0x6000 apart (0x4000 with one level).
     #[test]
     fn a_mipmapped_cube_array_keeps_each_faces_mip_chain_in_its_layer() {

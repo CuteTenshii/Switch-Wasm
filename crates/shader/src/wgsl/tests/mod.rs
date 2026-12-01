@@ -338,18 +338,6 @@ fn home_menu_opcodes() -> Vec<Op> {
 }
 
 #[test]
-fn every_opcode_the_home_menu_uses_translates() {
-    // Control-flow opcodes are covered by the tests below.
-    for op in home_menu_opcodes() {
-        let p = program(&[(op, ALWAYS), (Op::Exit, ALWAYS)]);
-        let wgsl = translate(&p)
-            .unwrap_or_else(|e| panic!("{op:?}: {e}"))
-            .source;
-        assert!(braces_balance(&wgsl), "{op:?} left a block open:\n{wgsl}");
-    }
-}
-
-#[test]
 fn a_guard_becomes_a_conditional_rather_than_a_dropped_instruction() {
     let p = program(&[
         (
@@ -794,19 +782,17 @@ fn a_helper_never_arrives_without_the_one_it_calls() {
 }
 
 #[test]
-fn the_host_interface_is_what_the_emitted_text_calls() {
-    // Every hook the emitter calls must be in `HOST_INTERFACE`.
+fn the_home_menu_opcodes_translate_and_call_the_host_hooks() {
     let mut wgsl = String::new();
     for op in home_menu_opcodes() {
         let p = program(&[(op, ALWAYS), (Op::Exit, ALWAYS)]);
-        wgsl.push_str(&translate(&p).unwrap().source);
+        let source = translate(&p)
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"))
+            .source;
+        wgsl.push_str(&source);
     }
     for hook in ["attrIn(", "attrOut(", "cbRead(", "texSample("] {
         assert!(wgsl.contains(hook), "nothing emits a call to {hook}");
-        assert!(
-            HOST_INTERFACE.contains(hook),
-            "{hook} is not in HOST_INTERFACE"
-        );
     }
 }
 

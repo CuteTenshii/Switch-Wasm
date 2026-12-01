@@ -340,7 +340,7 @@ fn decodes_the_ipa_interpolation_modes() {
     assert_eq!(ipa(0xe043ff8800_37ff00), (Some(3), true));
     assert_eq!(ipa(0xe083ff8800_37ff00), (None, false));
     assert_eq!(ipa(0xe0c3ff8800_37ff00), (None, false));
-    // One of A Short Hike's own, whose multiplier field is already RZ.
+    // A multiplier field that is already RZ.
     assert_eq!(
         op(0xe083ff890ff7ff00),
         Op::Ipa {

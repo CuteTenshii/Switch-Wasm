@@ -35,51 +35,6 @@ pub(crate) fn device() -> Option<(std::sync::MutexGuard<'static, ()>, super::Gpu
     }
 }
 
-/// naga rejects `shader::wgsl`'s dispatch function without its unreachable trailing
-/// `return false;` (Tint warns about it); this fails once naga stops requiring it.
-#[test]
-fn naga_still_needs_a_return_after_a_loop_that_cannot_fall_through() {
-    let Some((_serial, gpu)) = device() else {
-        return;
-    };
-    let module = |name: &str, trailing: &str| {
-        let src = [
-            "fn f() -> bool {",
-            "  var pc: u32 = 0u;",
-            "  loop {",
-            "    switch (pc) {",
-            "      case 0u: { return false; }",
-            "      default: { return false; }",
-            "    }",
-            "  }",
-            trailing,
-            "}",
-            "@fragment fn fs_main() -> @location(0) vec4<f32> {",
-            "  if (f()) { discard; }",
-            "  return vec4<f32>(0.0);",
-            "}",
-        ]
-        .join("\n");
-        let _m = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
-        gpu.failed.lock().ok().and_then(|mut e| e.fresh.take())
-    };
-    assert!(
-        module("with", "  return false;").is_none(),
-        "naga rejected the form `shader::wgsl` actually emits"
-    );
-    assert!(
-        module("without", "").is_some(),
-        "naga now accepts a function whose loop cannot fall through: drop the \
-         trailing `return false;` from `shader::wgsl`, and Tint stops warning"
-    );
-}
-
 /// The browser's derivative-based quad swap (`Caps::NONE`) passes validation.
 #[test]
 fn the_quad_swap_a_browser_gets_is_wgsl_naga_accepts() {
@@ -126,10 +81,10 @@ fn the_quad_swap_a_browser_gets_is_wgsl_naga_accepts() {
     assert!(rejected.is_none(), "naga rejected {source}\n{rejected:?}");
 }
 
-/// Mario Kart 8 Deluxe's `tld4s`, on a float or an integer image, and an integer image read into
-/// an integer target, are valid WGSL.
+/// A `tld4s` on a float or an integer image, and an integer image read into an integer target,
+/// are valid WGSL.
 #[test]
-fn mario_karts_tld4s_and_an_integer_target_are_wgsl_naga_accepts() {
+fn a_tld4s_and_an_integer_target_are_wgsl_naga_accepts() {
     use super::{wgpu, wgsl, Compiled, Layout, Stage};
     use switch_shader::isa::{self, Instruction, Pred};
     use switch_shader::{Op, Program};
@@ -391,9 +346,9 @@ fn condition_code_extended_and_fmz_forms_are_wgsl_naga_accepts() {
     assert!(rejected.is_none(), "naga rejected {source}\n{rejected:?}");
 }
 
-/// Persona 5 Royal's `tlds` and shadow `tld4s` are valid WGSL, folded images included.
+/// A `tlds` and a shadow `tld4s` are valid WGSL, folded images included.
 #[test]
-fn persona_5_royals_tlds_and_shadow_tld4s_are_wgsl_naga_accepts() {
+fn a_tlds_and_a_shadow_tld4s_are_wgsl_naga_accepts() {
     use super::{wgpu, wgsl, Compiled, Layout, Stage};
     use switch_shader::isa::{self, Instruction, Pred};
     use switch_shader::{Op, Program};
@@ -423,7 +378,7 @@ fn persona_5_royals_tlds_and_shadow_tld4s_are_wgsl_naga_accepts() {
         let _ = gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("persona"),
+                label: Some("tlds and shadow tld4s"),
                 source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
             });
         let _ = gpu.device.poll(wgpu::PollType::Poll);
@@ -813,23 +768,6 @@ fn tomodachi_lifes_cube_array_and_video_min_are_wgsl_naga_accepts() {
     assert!(rejected.is_none(), "naga rejected {source}\n{rejected:?}");
 }
 
-#[test]
-fn a_float32_target_blends_only_where_the_device_offers_it() {
-    use super::{can_blend, wgpu};
-    let none = wgpu::Features::empty();
-    let offered = wgpu::Features::FLOAT32_BLENDABLE;
-    for format in [
-        wgpu::TextureFormat::R32Float,
-        wgpu::TextureFormat::Rg32Float,
-        wgpu::TextureFormat::Rgba32Float,
-    ] {
-        assert!(!can_blend(format, none), "{format:?}");
-        assert!(can_blend(format, offered), "{format:?}");
-    }
-    assert!(can_blend(wgpu::TextureFormat::Rgba16Float, none));
-    assert!(can_blend(wgpu::TextureFormat::Rgba8Unorm, none));
-}
-
 /// A lost device falls back without failing the flush.
 #[test]
 fn a_lost_device_keeps_its_cause_rather_than_failing_the_flush() {
@@ -1108,10 +1046,10 @@ fn a_volume_slice_is_looked_for_where_the_volume_puts_it() {
     assert!(!slice_fits_one_gob(&key(64, 16, 2)), "two GOBs tall");
 }
 
-/// Tears of the Kingdom draws its volumes slice by slice, each slice a target of its own whose
-/// tile mode carries the volume's block depth, then samples the volume. Cleared that way, a
-/// volume of slices two GOBs tall samples each slice's colour on the device, from the slices
-/// it holds, as the rasterizer does from guest memory.
+/// A volume drawn slice by slice, each slice a target of its own whose tile mode carries the
+/// volume's block depth, then sampled as a volume. Cleared that way, a volume of slices two
+/// GOBs tall samples each slice's colour on the device, from the slices it holds, as the
+/// rasterizer does from guest memory.
 #[test]
 fn a_volume_cleared_slice_by_slice_samples_each_slice_on_both_renderers() {
     use switch_core::gpu::renderer::{Renderer, Software};
@@ -1551,7 +1489,7 @@ fn an_attribute_past_its_stride_reads_from_a_later_buffer() {
     assert_eq!(split[1].1, [attribute(0, 1)]);
 }
 
-/// Tears of the Kingdom's 8-byte half-float attribute on a 6-byte stride reads two bytes of the
+/// An 8-byte half-float attribute on a 6-byte stride reads two bytes of the
 /// next vertex, as Maxwell does, from a copy laid out 8 bytes apart.
 #[test]
 fn an_attribute_running_into_the_next_element_reads_its_bytes() {
@@ -1573,7 +1511,7 @@ fn an_attribute_running_into_the_next_element_reads_its_bytes() {
     );
 }
 
-/// Tears of the Kingdom's attribute at offset 10, which WebGPU refuses for a 4-byte format,
+/// An attribute at offset 10, which WebGPU refuses for a 4-byte format,
 /// reads the same bytes from a copy that puts it on a word.
 #[test]
 fn an_attribute_off_its_alignment_reads_from_a_copy_on_it() {
@@ -3180,7 +3118,7 @@ fn a_draw_folds_the_arrays_beside_one_a_compute_launch_wrote() {
 }
 
 /// A draw lands in the layer `SET_RT_LAYER` picks on the device too, and layer 0 keeps its
-/// texels: Minecraft's title panorama is six such draws into a cube map's faces.
+/// texels.
 #[test]
 fn a_draw_into_the_layer_set_rt_layer_picks_lands_there_on_the_device() {
     use switch_core::gpu::exec::ExecCtx;

@@ -65,7 +65,6 @@ fn decodes_the_xmad_select_modes_and_operand_forms() {
     ] {
         assert_eq!(cmode(asm(0x5b00, &[(50, 3, mode)])), want, "mode {mode}");
     }
-    // A Short Hike's own.
     assert!(matches!(
         op(0x36247f9000180303),
         Op::Xmad {
@@ -270,7 +269,7 @@ fn a_negative_immediate_does_not_change_the_opcode() {
     ));
 }
 
-/// Pokémon Legends: Z-A turns a 64-bit tick difference into a single through a double.
+/// A 64-bit integer turned into a single through a double.
 #[test]
 fn a_conversion_through_a_double_decodes_as_its_two_halves() {
     assert_eq!(
@@ -297,7 +296,7 @@ fn a_conversion_through_a_double_decodes_as_its_two_halves() {
     ));
 }
 
-/// Pokémon Legends: Z-A's surface reduction, read with Eden's fields.
+/// A surface reduction, read with Eden's fields.
 #[test]
 fn a_surface_reduction_decodes_with_its_operation_and_type() {
     assert_eq!(
@@ -768,11 +767,17 @@ fn an_immediate_half_pair_reassembles_both_signs() {
         &[(20, 9, 0xf0), (29, 1, 1), (30, 9, 0x100), (56, 1, 0)],
     );
     assert_eq!(half_imm(insn), 0x4000_bc00);
+    // +1.0 in the low half (0x3c00) and -2.0 in the high (0xc000).
+    let insn = asm(
+        0x7a00,
+        &[(20, 9, 0xf0), (29, 1, 0), (30, 9, 0x100), (56, 1, 1)],
+    );
+    assert_eq!(half_imm(insn), 0xc000_3c00);
 }
 
 #[test]
 fn decodes_every_lea_form() {
-    // lea.hi r4, r4, r3, rz, 0x1f: Echoes of Wisdom's.
+    // lea.hi r4, r4, r3, rz, 0x1f
     assert_eq!(
         op(0x5bdf7f81f0370404),
         Op::Lea {
@@ -875,7 +880,6 @@ fn a_lea_that_writes_a_carry_or_predicate_is_refused() {
 
 #[test]
 fn f2i_reads_a_half_source_from_the_half_its_selector_names() {
-    // The instruction Just Dance 2023's vertex shader stopped the translator on.
     let Op::F2i {
         src_bits,
         hi,
@@ -893,7 +897,6 @@ fn f2i_reads_a_half_source_from_the_half_its_selector_names() {
 
 #[test]
 fn pset_keeps_its_three_predicates_and_picks_the_true_value() {
-    // The instruction after `f2i` that Just Dance 2023's vertex shader needs.
     let Op::Pset { dst, a, float, .. } = crate::isa::decode(0x5088_0380_e007_1006).op else {
         panic!("not decoded as pset");
     };
@@ -910,7 +913,6 @@ fn pset_keeps_its_three_predicates_and_picks_the_true_value() {
 
 #[test]
 fn fcmp_immediate_selects_between_a_register_and_the_immediate() {
-    // The instruction Just Dance 2023's fragment shader needs after its handle.
     let Op::Fcmp {
         dst,
         a,
@@ -1091,10 +1093,10 @@ fn lop3_decodes_its_constant_bank_form() {
     );
 }
 
-/// `shf.l` shares `bfi`'s twelve opcode bits; Echoes of Wisdom's light volumes use it.
+/// `shf.l` shares `bfi`'s twelve opcode bits.
 #[test]
 fn shf_decodes_apart_from_bfi() {
-    // The game's "shf.l.w.u32 r2, RZ, r5, r2".
+    // shf.l.w.u32 r2, RZ, r5, r2
     assert_eq!(
         op(0x5bfc_0100_0057_ff02),
         Op::Shf {
@@ -1298,7 +1300,6 @@ fn a_video_operand_extends_the_part_it_selects() {
     assert_eq!(video(32, 2, true).extract(raw), raw);
 }
 
-/// Echoes of Wisdom's lit shader masks two light masks against an immediate so.
 #[test]
 fn lop3_decodes_the_third_operand_of_its_immediate_form() {
     // lop3.lut r34, r35, 0x1234, r36, 0x80
@@ -1443,7 +1444,7 @@ fn fadd32i_reads_the_negation_and_absolute_value_of_its_immediate() {
 
 #[test]
 fn iadd3_register_form_decodes_its_half_selects_and_shift() {
-    // The word Echoes of Wisdom draws with: iadd3.rs r3, r4, r6, r3.
+    // iadd3.rs r3, r4, r6, r3
     assert_eq!(
         op(0x5cc0_01a0_0067_0403),
         Op::Iadd3 {

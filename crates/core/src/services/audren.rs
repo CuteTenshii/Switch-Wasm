@@ -622,7 +622,7 @@ impl Cpu {
     ///
     /// A title mixes one frame per wake, so frames that came due together (the clock jumps
     /// to catch up with real time) fire one at a time as the guest takes each signal;
-    /// collapsing them into one signal starved the mix and slowed Just Dance 2017's music.
+    /// collapsing them into one signal starves the mix and slows the music.
     pub(crate) fn audren_tick(&mut self, handles: &[u64]) -> Option<u64> {
         let now = self.cycles;
         let mut candidates = Vec::new();

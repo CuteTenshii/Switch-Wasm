@@ -400,18 +400,21 @@ mod tests {
 
     #[test]
     fn an_unseen_symbol_leaves_a_probability_alone_and_a_seen_one_moves_it() {
+        // Worked by hand from libvpx's `mode_mv_merge_probs`.
         assert_eq!(mode_mv_merge(77, [0, 0]), 77);
-        assert!(mode_mv_merge(77, [20, 0]) > 77);
-        assert!(mode_mv_merge(77, [0, 20]) < 77);
+        assert_eq!(mode_mv_merge(77, [20, 0]), 166);
+        assert_eq!(mode_mv_merge(77, [0, 20]), 39);
+        assert_eq!(mode_mv_merge(77, [3, 1]), 88);
     }
 
     #[test]
     fn tree_merge_visits_every_node_once() {
         let pre = [128u8; 9];
         let mut out = [0u8; 9];
-        let counts = [10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // DC, V, H, D45, D135, D117, D153, D207, D63, TM.
+        let counts = [4, 2, 1, 3, 5, 0, 6, 2, 1, 8];
         merge_tree(&INTRA_MODE_TREE, &pre, &counts, &mut out);
-        assert!(out[0] > 128);
-        assert_eq!(out[1], 128);
+        // Each node merged by hand from the counts on its two sides.
+        assert_eq!(out, [80, 101, 77, 109, 115, 144, 109, 106, 141]);
     }
 }

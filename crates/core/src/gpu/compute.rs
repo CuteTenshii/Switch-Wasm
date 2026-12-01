@@ -591,7 +591,7 @@ mod tests {
         )
     }
 
-    /// `sust.p.2d.rgba [coords], src, handle_reg`, Echoes of Wisdom's form.
+    /// `sust.p.2d.rgba [coords], src, handle_reg`.
     fn sust_p_2d(coords: u8, src: u8, handle_reg: u8) -> u64 {
         encode(
             0xeb20u64 << 48
@@ -612,7 +612,7 @@ mod tests {
         )
     }
 
-    /// `sured.op.u32 [coords], src, handle_reg` on a 2D image, Pokémon Legends: Z-A's form.
+    /// `sured.op.u32 [coords], src, handle_reg` on a 2D image.
     fn sured_2d(op: isa::AtomOp, code: u64, coords: u8, src: u8, handle_reg: u8) -> u64 {
         encode(
             0xeb50u64 << 48

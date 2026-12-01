@@ -164,7 +164,7 @@ fn a_translated_run_matches_an_interpreted_one() {
 #[test]
 fn a_translated_run_matches_at_every_step_budget() {
     // A budget ending mid-block stops on the next instruction with an exact retired count.
-    for steps in 1..=CORPUS.len() as u64 + 8 {
+    for steps in 1..=CORPUS.len() as u64 + 32 {
         compare(CORPUS, steps, &format!("corpus, {steps} steps"));
     }
 }
@@ -349,7 +349,7 @@ fn control_landing_inside_a_translated_block_re_enters_it() {
 #[test]
 fn a_syscall_terminates_a_block_and_resumes_after_it() {
     // `Term::Svc` retires the `svc` first; both engines must agree on the pc.
-    for steps in 1..=REENTRY.len() as u64 + 4 {
+    for steps in 1..=REENTRY.len() as u64 + 16 {
         compare(REENTRY, steps, &format!("syscall block, {steps} steps"));
     }
 }

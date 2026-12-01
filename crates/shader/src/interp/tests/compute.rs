@@ -14,7 +14,6 @@ fn sr_y_direction_reads_a_sign_and_never_a_zero() {
     assert_eq!(f32::from_bits(down.read(0x12).unwrap()), -1.0);
 }
 
-/// Echoes of Wisdom's lit shader ORs its light masks across a warp with `SR_LTMASK`.
 #[test]
 fn the_lane_masks_are_relative_to_the_lane() {
     let masks = |lane: u32| {

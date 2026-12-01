@@ -66,6 +66,7 @@ test('leaving the page asks first while a program is loaded', async ({ page }) =
 });
 
 test('leaving the page after Stop does not ask', async ({ page }) => {
+  test.skip(dev, 'the dev server never asks');
   await openElf(page, 'running');
   await page.locator('#btn-stop').click();
   await expectState(page, 'idle');
@@ -101,6 +102,8 @@ test.describe('on iOS', () => {
   test.use({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' });
 
   test('file pickers take any file, since iOS greys out unknown extensions', async ({ page }) => {
-    await expect(page.locator('input[type=file][accept^="."]')).toHaveCount(0);
+    for (const id of ['nro-file', 'nsp-file', 'prod-keys', 'title-keys', 'firmware-zip']) {
+      await expect(page.locator(`#${id}`)).not.toHaveAttribute('accept');
+    }
   });
 });

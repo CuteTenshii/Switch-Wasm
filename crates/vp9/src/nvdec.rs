@@ -453,6 +453,10 @@ mod tests {
         seg.tree_probs[6] = 40;
         seg.pred_probs[2] = 41;
         let p = write_prob_table(&fc, &seg);
+        assert_eq!(
+            (p[1315], p[1387], p[3742], p[909], p[912]),
+            (17, 77, 9, 40, 41)
+        );
         assert_eq!(parse_prob_table(&p), fc);
         let mut read = Segmentation::default();
         read_segmentation_probs(&mut read, &p);
@@ -465,12 +469,12 @@ mod tests {
     #[test]
     fn the_probability_table_is_read_from_its_documented_offsets() {
         let mut p = vec![0u8; 3744];
-        p[table::SKIP..table::SKIP + 3].copy_from_slice(&[242, 128, 64]);
-        p[table::MV_JOINTS..table::MV_JOINTS + 3].copy_from_slice(&[32, 64, 96]);
-        p[table::MV_CLASS0 + 1] = 208;
-        p[table::Y_MODE_FIRST8 + 8] = 7;
-        p[table::Y_MODE_NINTH + 1] = 99;
-        p[table::COEF + 24 + 8] = 55;
+        p[1335..1338].copy_from_slice(&[242, 128, 64]);
+        p[1339..1342].copy_from_slice(&[32, 64, 96]);
+        p[1345] = 208;
+        p[1160] = 7;
+        p[1149] = 99;
+        p[1472] = 55;
         let fc = parse_prob_table(&p);
         assert_eq!(fc.skip, [242, 128, 64]);
         assert_eq!(fc.mv.joints, [32, 64, 96]);

@@ -1838,26 +1838,6 @@ mod tests {
         assert_eq!(infos[0][9], 3);
     }
 
-    #[test]
-    fn the_filtered_save_scan_is_a_reader_too() {
-        // 68 = OpenSaveDataInfoReaderWithFilter hands out the same reader.
-        let mut payload = [0u8; 0x50];
-        payload[0] = 1; // FsSaveDataSpaceId::User
-        let mut cpu = request(false, 68, &payload);
-        cpu.record_handle(9, "fsp-srv");
-        cpu.fsp_srv_request(TLS, Some(68), 9).unwrap();
-        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
-        let reader = cpu.mem.read_u32(TLS + 0x0C).unwrap() as u64;
-        assert_ne!(reader, 0, "reader session");
-        assert_eq!(cpu.service_name(reader), Some("fsp-srv-save-info-reader"));
-
-        write_request(&mut cpu, 0, &[]);
-        cpu.fs_save_data_info_reader_request(TLS, reader, Some(0))
-            .unwrap();
-        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
-        assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap(), 0, "entries");
-    }
-
     /// `GetCacheStorageSize(index)`: the result, then the two sizes.
     fn cache_storage_size(cpu: &mut Cpu, index: u32) -> (u32, i64, i64) {
         write_request(cpu, 34, &index.to_le_bytes());

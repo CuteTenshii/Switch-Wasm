@@ -1051,7 +1051,7 @@ impl Gpu {
     }
 
     /// The texture draws into a colour target larger than their depth surface render to, one per
-    /// format and size: Breath of the Wild draws tens of thousands of them.
+    /// format and size: a title draws tens of thousands of them.
     fn colour_scratch(
         &mut self,
         format: wgpu::TextureFormat,

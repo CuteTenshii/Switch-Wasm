@@ -108,7 +108,6 @@ fn p2r_packs_predicates_and_flags_and_cset_writes_a_flag_test() {
     assert_eq!(inv.reg(7), 1, "only Z is set");
 }
 
-/// Echoes of Wisdom's light volumes build their light's bit with `shf.l.w`.
 #[test]
 fn a_funnel_shift_answers_the_word_its_direction_keeps() {
     let shf = |dst: u8, shift: Operand, left: bool, wrap: bool, max: ShfMax| Op::Shf {
@@ -448,7 +447,7 @@ fn lop3_evaluates_its_truth_table() {
 }
 
 #[test]
-fn f2i_pset_and_fcmp_run_the_way_just_dance_2023_uses_them() {
+fn f2i_pset_and_fcmp_run_together() {
     let imm = |dst, imm| (Op::Mov32i { dst, imm }, Pred::ALWAYS);
     let program = prog_at(&[
         // 2.5 and 7.0 as f16, in the low and high halves.
@@ -854,7 +853,7 @@ fn ftz_flushes_a_subnormal_half_but_not_a_small_float() {
     assert_eq!(f32::from_bits(inv.reg(0)), subnormal);
 }
 
-/// `lea.hi` adds the low word of a 64-bit shift right; Echoes of Wisdom's halves r4 into r3.
+/// `lea.hi` adds the low word of a 64-bit shift right.
 #[test]
 fn lea_hi_adds_the_low_word_of_a_wide_shift() {
     let run = |word: u64, regs: &[(u8, u32)]| run_half(regs, &[isa::decode(word).op]).reg(4);

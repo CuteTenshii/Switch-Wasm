@@ -873,6 +873,11 @@ mod tests {
             };
             engine.write(SRC_Y0_INT, 0, &mut ctx).unwrap();
             assert_eq!(stats.copies, 1);
+            assert_eq!(
+                engine.resolved_from.is_some(),
+                !watch,
+                "the staged path ran"
+            );
             mem.dump(SRC, 0x2_0000).unwrap()
         };
         let (staged, walked) = (resolve(false), resolve(true));
@@ -974,6 +979,7 @@ mod tests {
                 trace: false,
             };
             engine.write(SRC_Y0_INT, y0_int, &mut ctx).unwrap();
+            assert!(!engine.rows_out.is_empty(), "the filtered path ran");
             let as_engine = |v: f64| {
                 let (int_part, frac) = fixed_pair(v);
                 fixed(int_part, frac)
@@ -1054,6 +1060,7 @@ mod tests {
                 trace: false,
             };
             engine.write(SRC_Y0_INT, 0, &mut ctx).unwrap();
+            assert!(engine.resolved_from.is_some(), "the staged path ran");
         };
         // Destination texel (5, 7) comes from source texel (10, 14).
         let (from, to) = (SRC + (14 * 64 + 10) * 4, DST + (7 * 32 + 5) * 4);
@@ -1144,5 +1151,7 @@ mod tests {
         assert_eq!(fixed(1, 0), 1.0);
         assert_eq!(fixed(0, 0x8000_0000), 0.5);
         assert_eq!(fixed(2, 0x8000_0000), 2.5);
+        assert_eq!(fixed(0xFFFF_FFFF, 0), -1.0);
+        assert_eq!(fixed(0xFFFF_FFFE, 0x8000_0000), -1.5);
     }
 }

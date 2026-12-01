@@ -802,6 +802,49 @@ mod tests {
     }
 
     #[test]
+    fn the_documented_stream_frames_are_these_bytes() {
+        let frames: [(ClientFrame, &[u8]); 5] = [
+            (
+                ClientFrame::ShutdownWrite { stream: 1 },
+                &[0x03, 1, 0, 0, 0],
+            ),
+            (ClientFrame::Close { stream: 1 }, &[0x04, 1, 0, 0, 0]),
+            (
+                ClientFrame::Credit {
+                    stream: 1,
+                    bytes: 0x0102,
+                },
+                &[0x05, 1, 0, 0, 0, 2, 1, 0, 0],
+            ),
+            (
+                ClientFrame::UdpOpen {
+                    stream: 2,
+                    port: 0x1f90,
+                    window: 0x0001_0000,
+                },
+                &[0x06, 2, 0, 0, 0, 0x90, 0x1f, 0, 0, 1, 0],
+            ),
+            (
+                ClientFrame::Listen {
+                    stream: 3,
+                    port: 0x1f90,
+                    window: 0x0400,
+                },
+                &[0x08, 3, 0, 0, 0, 0x90, 0x1f, 0, 4, 0, 0],
+            ),
+        ];
+        for (frame, bytes) in frames {
+            assert_eq!(frame.encode(), bytes, "{frame:?}");
+            assert_eq!(ClientFrame::decode(bytes), Ok(frame));
+        }
+        for (reason, byte) in [(Failure::Refused, 0), (Failure::InUse, 5)] {
+            let failed = ServerFrame::Failed { stream: 1, reason };
+            assert_eq!(failed.encode(), [0x82, 1, 0, 0, 0, byte], "{reason:?}");
+            assert_eq!(ServerFrame::decode(&failed.encode()), Ok(failed));
+        }
+    }
+
+    #[test]
     fn the_documented_server_frames_are_these_bytes() {
         let hello = ServerFrame::Hello {
             version: VERSION,

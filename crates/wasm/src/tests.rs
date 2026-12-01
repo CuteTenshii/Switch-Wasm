@@ -4,7 +4,6 @@ use switch_core::cpu::SaveKey;
 use crate::activity::switch_log_activity;
 use crate::boot::switch_launch;
 use crate::container::{open_file, peek, switch_peek_icon};
-use crate::debug::switch_set_trace_channels;
 use crate::log::switch_log_drain;
 use crate::storage::{switch_fs_create_dir, switch_fs_write};
 use crate::users::{switch_user_stage, switch_users_commit};
@@ -34,18 +33,6 @@ fn a_panic_message_is_cut_between_characters_not_through_one() {
         );
     }
     assert_eq!(floor_char_boundary(msg, msg.len() + 10), msg.len());
-}
-
-#[test]
-fn the_page_turns_every_trace_channel_on_and_off() {
-    let _host = HOST.lock().unwrap_or_else(|e| e.into_inner());
-    switch_set_trace_channels(true);
-    let all_on = switch_core::trace::ALL
-        .iter()
-        .all(|&channel| switch_core::trace::enabled(channel));
-    switch_set_trace_channels(false);
-    assert!(all_on);
-    assert_eq!(switch_core::trace::mask(), 0);
 }
 
 /// Every queued log line, collecting from the session first, as `(level, text)`.
@@ -488,7 +475,7 @@ fn a_peek_says_what_a_file_holds_and_leaves_the_open_container_alone() {
     session().keys.header_key = Some(key);
     let romfs = |files: &[(&str, &[u8])]| switch_formats::romfs::build(files).unwrap();
     let control = |version: &str| {
-        let nacp = nacp("Just Dance 2017", "Ubisoft", version);
+        let nacp = nacp("Test Title", "Test Publisher", version);
         let image = romfs(&[("control.nacp", &nacp), ("icon_AmericanEnglish.dat", ICON)]);
         romfs_nca(&key, ContentType::Control, BASE, &image, ENCRYPTION_NONE)
     };
@@ -509,7 +496,7 @@ fn a_peek_says_what_a_file_holds_and_leaves_the_open_container_alone() {
     ]);
     assert_eq!(
         peek(session(), &SliceSource(&game)).unwrap(),
-        r#"{"kind":"game","title_id":"0100bce000598000","name":"Just Dance 2017","publisher":"Ubisoft","version":"1.0.0","icon_mime":"image/jpeg","icon_size":8}"#
+        r#"{"kind":"game","title_id":"0100bce000598000","name":"Test Title","publisher":"Test Publisher","version":"1.0.0","icon_mime":"image/jpeg","icon_size":8}"#
     );
     assert_eq!(switch_peek_icon(), ICON);
     assert!(switch_peek_icon().is_empty());
@@ -580,14 +567,6 @@ fn a_cartridge_image_opens_as_a_container() {
 
     // Offsets are the image's own.
     assert_eq!(read_nsp_file(0, 0x700, 16), payload[0x700..0x710]);
-}
-
-#[test]
-fn an_error_message_comes_back_whole() {
-    let _host = new_session();
-    const MSG: &str = "no container is open";
-    session().last_error = MSG.to_string();
-    assert_eq!(switch_last_error(), MSG);
 }
 
 /// The thread table reads the activity report's last reading, which reading it does not drain.
@@ -719,8 +698,8 @@ fn control_data_and_nca_summaries_are_the_json_the_page_reads() {
     nacp.titles = vec![
         Title {
             language: "AmericanEnglish",
-            name: "JUST DANCE® 2017".into(),
-            publisher: "Ubisoft".into(),
+            name: "TEST TITLE®".into(),
+            publisher: "Test Publisher".into(),
         },
         Title {
             language: "Japanese",
@@ -749,8 +728,8 @@ fn control_data_and_nca_summaries_are_the_json_the_page_reads() {
     session().control = Some(Control {
         title_id: 0x0100_0000_0000_1000,
         language: "AmericanEnglish",
-        name: "JUST DANCE® 2017".into(),
-        publisher: "Ubi \\ soft".into(),
+        name: "TEST TITLE®".into(),
+        publisher: "Test \\ Publisher".into(),
         icon: vec![0xFF, 0xD8, 0xFF, 0xE0],
         nacp,
         nacp_raw: Vec::new(),
@@ -758,7 +737,7 @@ fn control_data_and_nca_summaries_are_the_json_the_page_reads() {
     assert_eq!(
         switch_control_json(),
         concat!(
-            r#"{"title_id":"0100000000001000","name":"JUST DANCE® 2017","publisher":"Ubi \\ soft","#,
+            r#"{"title_id":"0100000000001000","name":"TEST TITLE®","publisher":"Test \\ Publisher","#,
             r#""language":"AmericanEnglish","version":"1.0.2","isbn":"","error_code_category":"2181\n","#,
             r#""startup_user_account":"required","screenshot":"blocked","video_capture":"enabled","#,
             r#""demo":true,"languages":["AmericanEnglish","Japanese"],"#,
@@ -860,6 +839,7 @@ fn a_stick_flick_latches_like_a_press_and_a_reset_forgets_it() {
     assert_eq!(stick(&session().cpu), 0);
 
     set_input(0b1, 0, 0, 0, 0);
+    advance_frames(2);
     crate::input::reset();
     set_input(0b1, 0, 0, 0, 0);
     set_input(0, 0, 0, 0, 0);

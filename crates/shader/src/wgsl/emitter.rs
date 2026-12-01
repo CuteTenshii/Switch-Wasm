@@ -133,8 +133,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A descriptor plus an offset, each half written once on every path to the access, with
-    /// other writes of the pair in between on paths that never reach it, as Pokémon Legends:
-    /// Z-A's compute kernels build theirs:
+    /// other writes of the pair in between on paths that never reach it:
     ///
     /// ```text
     /// iadd.cc r6, r10, c0[0x320]
@@ -241,7 +240,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The indexed form of [`Emitter::global_base`]. Either half may have been computed into
-    /// another register and copied in, as Persona 5 Royal's skinning does:
+    /// another register and copied in:
     ///
     /// ```text
     /// iadd.cc r23, r23, c0[0x330]
@@ -251,8 +250,7 @@ impl<'a> Emitter<'a> {
     /// ldg     r23, [r28]
     /// ```
     ///
-    /// The low half may also be the descriptor's word moved in and moved on by an immediate,
-    /// as Echoes of Wisdom's atomics address theirs:
+    /// The low half may also be the descriptor's word moved in and moved on by an immediate:
     ///
     /// ```text
     /// mov     r0, c0[0x320]

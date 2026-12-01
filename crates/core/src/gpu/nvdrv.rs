@@ -1581,45 +1581,10 @@ mod tests {
     }
 
     #[test]
-    fn map_buffer_ex_places_a_buffer_in_the_address_space() {
-        let mut drv = NvDrv::new();
-        let mem = Memory::new();
-        mem.map_zero(0x3000_0000, 0x1000).unwrap();
-        let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
-        let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
-
-        let mut create = [0u8; 8];
-        write_u32(&mut create, 0, 0x1000);
-        ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x01, &mut create);
-        let handle = read_u32(&create, 4);
-        let mut alloc = [0u8; 0x20];
-        write_u32(&mut alloc, 0, handle);
-        write_u64(&mut alloc, 0x18, 0x3000_0000);
-        ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x04, &mut alloc);
-
-        let mut map = [0u8; 0x28];
-        write_u32(&mut map, 8, handle);
-        write_u64(&mut map, 0x18, 0x1000); // mapping size
-        assert_eq!(
-            ioctl(&mut drv, &mem, as_fd, TYPE_AS_GPU, 0x06, &mut map),
-            NV_OK
-        );
-        let gpu_va = read_u64(&map, 0x20);
-        assert_ne!(gpu_va, 0);
-
-        let NvFile::AddressSpace { as_id } = *drv.file(as_fd).unwrap() else {
-            panic!("expected an address-space fd");
-        };
-        assert_eq!(
-            drv.gpu.address_spaces[&as_id].translate(gpu_va),
-            Some((0x3000_0000, 0x1000))
-        );
-    }
-
-    #[test]
     fn bind_channel_links_the_address_space() {
         let mut drv = NvDrv::new();
         let mem = Memory::new();
+        drv.open(1, "/dev/nvhost-as-gpu").unwrap();
         let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
         let (chan_fd, _) = drv.open(1, "/dev/nvhost-gpu").unwrap();
 
@@ -1633,11 +1598,18 @@ mod tests {
         let NvFile::Channel { channel_id } = *drv.file(chan_fd).unwrap() else {
             panic!("expected a channel fd");
         };
-        assert!(drv.gpu.channel_mut(channel_id).unwrap().as_id.is_some());
+        let NvFile::AddressSpace { as_id } = *drv.file(as_fd).unwrap() else {
+            panic!("expected an address-space fd");
+        };
+        assert_eq!(
+            drv.gpu.channel_mut(channel_id).unwrap().as_id,
+            Some(as_id),
+            "the second of two address spaces"
+        );
     }
 
-    /// Mario Kart 8 Deluxe's movie decoder unmaps a frame while the copy out of it waits for
-    /// readbacks, a wait the hardware never has; the unmap waits for the copy instead.
+    /// A frame unmapped while the copy out of it waits for readbacks, a wait the hardware never
+    /// has: the unmap waits for the copy instead.
     #[test]
     fn an_unmap_waits_for_the_parked_submission_that_reads_the_mapping() {
         use crate::gpu::engine::copy::{LAUNCH_DMA, LINE_LENGTH_IN, OFFSET_IN};

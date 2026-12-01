@@ -1107,8 +1107,7 @@ mod tests {
     }
 
     /// A slice of a deep-block volume drawn as a surface of its own, with the volume's block
-    /// depth in its layout, puts every texel where the volume does once based at the slice:
-    /// Tears of the Kingdom draws its 64x64x64 volumes, 16 GOBs deep, slice by slice.
+    /// depth in its layout, puts every texel where the volume does once based at the slice.
     #[test]
     fn a_slice_laid_out_with_its_block_depth_addresses_as_the_volume_does() {
         for (width_bytes, height) in [(64u32, 64u32), (64, 32), (256, 40), (100, 9)] {
@@ -1315,37 +1314,22 @@ mod tests {
         assert_eq!(layout.offset(8, 3, 256), 3 * 256 + 8);
     }
 
-    /// `row_offset + column_offset` must equal `offset` for every layout.
+    /// Blocks run row-major, each one GOB wide and `block_height_gobs` GOBs tall.
     #[test]
-    fn a_row_and_a_column_sum_to_the_offset() {
-        let layouts = [
-            Layout::Pitch { pitch: 320 },
-            Layout::BlockLinear {
-                block_height_gobs: 1,
-                block_depth_gobs: 1,
-            },
-            Layout::BlockLinear {
-                block_height_gobs: 2,
-                block_depth_gobs: 1,
-            },
-            Layout::BlockLinear {
-                block_height_gobs: 16,
-                block_depth_gobs: 1,
-            },
-        ];
-        for layout in layouts {
-            for width_bytes in [64u32, 128, 320] {
-                for y in 0..40u32 {
-                    for x in 0..width_bytes {
-                        assert_eq!(
-                            layout.offset(x, y, width_bytes),
-                            layout.row_offset(y, width_bytes) + layout.column_offset(x),
-                            "{layout:?} width {width_bytes} at ({x},{y})"
-                        );
-                    }
-                }
-            }
-        }
+    fn block_linear_offsets_match_known_values() {
+        let two_gobs = Layout::BlockLinear {
+            block_height_gobs: 2,
+            block_depth_gobs: 1,
+        };
+        assert_eq!(two_gobs.offset(64, 0, 128), 1024, "the next block across");
+        assert_eq!(two_gobs.offset(0, 8, 128), 512, "the next GOB down");
+        assert_eq!(two_gobs.offset(0, 16, 128), 2048, "the next row of blocks");
+        assert_eq!(two_gobs.offset(65, 17, 128), 3089);
+        let sixteen_gobs = Layout::BlockLinear {
+            block_height_gobs: 16,
+            block_depth_gobs: 1,
+        };
+        assert_eq!(sixteen_gobs.offset(100, 130, 320), 49476);
     }
 
     #[test]

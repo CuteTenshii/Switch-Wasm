@@ -211,26 +211,27 @@ mod tests {
         let (name, image) = synthesize(0x0100_0000_0000_0823).unwrap();
         assert_eq!(name, "NgWord2");
         let romfs = RomFs::parse(&image).unwrap();
-        let mut expected: Vec<String> = (0..18)
-            .map(|i| i.to_string())
-            .chain(["common".to_owned()])
-            .flat_map(|set| {
-                [
-                    format!("/ac_{set}_b1_nx"),
-                    format!("/ac_{set}_b2_nx"),
-                    format!("/ac_{set}_not_b_nx"),
-                ]
-            })
-            .chain(["/version.dat".to_owned()])
-            .collect();
-        expected.sort();
-        let mut listed: Vec<String> = romfs.files().iter().map(|f| f.path.clone()).collect();
-        listed.sort();
-        assert_eq!(listed, expected);
+        let listed: Vec<String> = romfs.files().iter().map(|f| f.path.clone()).collect();
+        // 21.2.0 has sets 0 to 17 and common, each b1, b2 and not_b, then version.dat.
+        assert_eq!(listed.len(), 19 * 3 + 1);
+        for path in [
+            "/ac_0_b1_nx",
+            "/ac_9_b2_nx",
+            "/ac_17_not_b_nx",
+            "/ac_common_b1_nx",
+            "/ac_common_not_b_nx",
+            "/version.dat",
+        ] {
+            assert!(listed.iter().any(|p| p == path), "{path} is missing");
+        }
+        assert!(
+            !listed.iter().any(|p| p == "/ac_18_b1_nx"),
+            "there is no set 18"
+        );
 
         for path in listed.iter().filter(|p| p.starts_with("/ac_")) {
             let automaton = gunzip_stored(romfs.read_path(path).unwrap());
-            assert_eq!(automaton, empty_aho_corasick(), "{path}");
+            assert_eq!(automaton, [0u8; 195], "{path}");
         }
         assert_eq!(romfs.read_path("/version.dat").unwrap(), [0, 0, 0, 0x41]);
     }
@@ -256,7 +257,7 @@ mod tests {
         }
     }
 
-    /// `.rodata` as Mario Kart 8 Deluxe's `main` holds the Mii renderer's resource paths.
+    /// `.rodata` holding the Mii renderer's resource paths, as a title's `main` does.
     fn mii_renderer_rodata() -> Vec<u8> {
         let mut rodata = b"\0padding\0".to_vec();
         rodata.extend_from_slice(b"MiiResource:/NXTextureMidSRGB.dat\0MiiResource:/ShapeMid.dat\0");

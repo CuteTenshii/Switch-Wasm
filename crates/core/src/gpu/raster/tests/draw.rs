@@ -60,7 +60,6 @@ fn a_solid_colour_triangle_matches_a_clear_color_equivalent_fill() {
 }
 
 /// `SET_RT_LAYER` sends a draw to that layer of a layered target and leaves layer 0 alone.
-/// Minecraft renders each face of its title panorama's cube map this way.
 #[test]
 fn a_draw_renders_into_the_layer_set_rt_layer_picks() {
     let (mut mem, vmm, mut engine) = pipeline_harness();
@@ -617,11 +616,10 @@ fn a_face_is_judged_by_its_winding_in_window_space() {
     ];
     // Clockwise: across the top, then down to the bottom-left corner.
     let cw = [ccw[0], ccw[2], ccw[1]];
-    // Tomodachi Life: front=CCW, and its quad lands counter-clockwise.
+    // front=CCW, and the quad lands counter-clockwise.
     assert!(!culls(cull(true), ccw), "a front face survives");
     assert!(culls(cull(true), cw));
-    // Echoes of Wisdom: front=CCW reversed by FlipY, so clockwise is
-    // front, and its quad lands clockwise.
+    // front=CCW reversed by FlipY, so clockwise is front, and the quad lands clockwise.
     assert!(!culls(cull(false), cw), "a front face survives");
     assert!(culls(cull(false), ccw));
 }
@@ -1148,8 +1146,7 @@ const RED: u32 = 0xff00_00ff;
 const BLUE: u32 = 0xffff_0000;
 const UNTOUCHED: u32 = 0x1234_5678;
 
-/// Breath of the Wild writes its G-buffer through six outputs at once; each lands in the
-/// target its slot holds.
+/// A draw writing six outputs at once lands each in the target its slot holds.
 #[test]
 fn a_draw_writes_each_colour_output_into_its_own_target() {
     let mut h = Harness::with_fragment_shader(with_output_map(0xFF, two_colour_fragment_body()));

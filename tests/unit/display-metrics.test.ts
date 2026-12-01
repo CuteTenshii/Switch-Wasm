@@ -35,5 +35,6 @@ describe('display metrics', () => {
     const metrics = displayMetrics();
     expect([metrics.guestFrames, metrics.skippedFrames, metrics.canvasUpdates]).toEqual([0, 0, 0]);
     expect(metrics.canvasWrite.count).toBe(0);
+    expect(metrics.runSlice).toEqual({ count: 0, last: 0, mean: 0, max: 0 });
   });
 });

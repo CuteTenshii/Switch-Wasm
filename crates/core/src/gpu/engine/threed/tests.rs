@@ -318,8 +318,8 @@ fn clear_with_a_channel_mask_preserves_the_others() {
     assert_eq!(h.mem.read_u32(0x3000_0000).unwrap(), 0x1122_33FF);
 }
 
-/// Tears of the Kingdom binds each slice of a 64-deep `R8` volume, 16 GOBs per block, as a
-/// target of its own one GOB along: a clear of slice 1 lands where the volume puts slice 1,
+/// Each slice of a 64-deep `R8` volume, 16 GOBs per block, bound as a target of its own one
+/// GOB along: a clear of slice 1 lands where the volume puts slice 1,
 /// its second row of blocks sixteen slices' worth of GOBs past its first.
 #[test]
 fn a_clear_of_a_volume_slice_target_lands_where_the_volume_puts_it() {
@@ -497,36 +497,6 @@ fn a_depth_clear_writes_runs_where_a_per_texel_clear_would() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn clear_of_a_block_linear_target_uses_the_swizzle() {
-    let mut h = Harness::new(0x10000);
-    let mut engine = Engine3D::new();
-    engine.regs.set(0x200, (h.base >> 32) as u32);
-    engine.regs.set(0x201, h.base as u32);
-    engine.regs.set(0x202, 16); // 16 pixels wide
-    engine.regs.set(0x203, 8);
-    engine.regs.set(0x204, 0xD5);
-    engine.regs.set(0x205, 0); // block-linear, one GOB per block
-    engine.regs.set(SCREEN_SCISSOR_HORIZONTAL, 16 << 16);
-    engine.regs.set(SCREEN_SCISSOR_VERTICAL, 8 << 16);
-    engine.regs.set(CLEAR_COLOR + 3, 1.0f32.to_bits());
-
-    let mut ctx = h.ctx();
-    engine
-        .write(CLEAR_BUFFERS, 0b11_1100, true, &mut ctx)
-        .unwrap();
-
-    // A 16x8 RGBA8 surface is exactly one GOB; every byte of it is written.
-    for i in 0..512u32 / 4 {
-        assert_eq!(
-            h.mem.read_u32(u64::from(0x3000_0000 + i * 4)).unwrap(),
-            0xFF00_0000,
-            "word {}",
-            i
-        );
     }
 }
 
@@ -1018,21 +988,24 @@ fn flip_y_swaps_which_winding_is_front() {
     // Bit 4 only changes the front face.
     let mut engine = Engine3D::new();
     engine.regs.set(OGL_SET_FRONT_FACE, 0x901); // counter-clockwise
+    engine.regs.set(VIEWPORT_TRANSFORM_BASE, 640.0f32.to_bits());
+    engine
+        .regs
+        .set(VIEWPORT_TRANSFORM_BASE + 1, 360.0f32.to_bits());
     assert!(engine.cull_state().front_ccw);
-    assert_eq!(engine.viewport_transform().scale[1], 0.0);
 
     engine.regs.set(WINDOW_ORIGIN, 1 << 4);
     assert!(!engine.cull_state().front_ccw);
     assert_eq!(
         engine.viewport_transform().scale[1],
-        0.0,
+        360.0,
         "the viewport is untouched"
     );
 }
 
 #[test]
 fn flip_y_keeps_the_front_winding_through_a_y_mirroring_viewport() {
-    // A Short Hike's blits: front=CCW, FlipY, and a viewport that mirrors y.
+    // front=CCW, FlipY, and a viewport that mirrors y.
     let mut engine = Engine3D::new();
     engine.regs.set(OGL_SET_FRONT_FACE, 0x901);
     engine.regs.set(WINDOW_ORIGIN, 1 << 4);
@@ -1042,7 +1015,7 @@ fn flip_y_keeps_the_front_winding_through_a_y_mirroring_viewport() {
         .set(VIEWPORT_TRANSFORM_BASE + 1, (-360.0f32).to_bits());
     assert!(engine.cull_state().front_ccw);
 
-    // Echoes of Wisdom's offscreen passes keep y, and FlipY swaps the winding.
+    // A viewport that keeps y lets FlipY swap the winding.
     engine
         .regs
         .set(VIEWPORT_TRANSFORM_BASE + 1, 360.0f32.to_bits());

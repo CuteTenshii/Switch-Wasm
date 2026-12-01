@@ -254,8 +254,7 @@ fn mvp_vertex_shader_transforms_a_known_position_via_a_fake_constant_buffer() {
 
 #[test]
 fn textured_fragment_shader_multiplies_the_real_sample_by_vertex_colour() {
-    // tex.frag (`oColor = texture(uTex, vTexCoord) * vColor;`). With a white vertex
-    // colour the output is exactly the sampled colour.
+    // tex.frag (`oColor = texture(uTex, vTexCoord) * vColor;`).
     let mut bytes = block(
         (0xe1a0070f, 0x003c0401),
         (0xcff7ff00, 0xe003ff87), // ipa pass $r0 a[0x7c] 0x0 0x0 0x1
@@ -290,17 +289,17 @@ fn textured_fragment_shader_multiplies_the_real_sample_by_vertex_colour() {
 
     struct StubTex;
     impl TextureSource for StubTex {
-        fn sample(&self, _handle: u32, _u: f32, _v: f32, _layer: u32) -> ShaderResult<[f32; 4]> {
-            Ok([0.2, 0.4, 0.6, 0.8])
+        fn sample(&self, _handle: u32, u: f32, v: f32, _layer: u32) -> ShaderResult<[f32; 4]> {
+            Ok([u, v, 0.5, 0.75])
         }
     }
 
     let w = 2.0f32;
-    let color = [1.0f32, 1.0, 1.0, 1.0];
+    let color = [0.5f32, 0.25, 2.0, 1.0];
     let mut inv = Invocation::new();
     inv.attr_in.set(0x7c, 1.0 / w);
-    inv.attr_in.set(0x90, 0.5 / w); // u
-    inv.attr_in.set(0x94, 0.5 / w); // v
+    inv.attr_in.set(0x90, 0.25 / w); // u
+    inv.attr_in.set(0x94, 0.75 / w); // v
     inv.attr_in.set(0x80, color[0] / w);
     inv.attr_in.set(0x84, color[1] / w);
     inv.attr_in.set(0x88, color[2] / w);
@@ -310,15 +309,15 @@ fn textured_fragment_shader_multiplies_the_real_sample_by_vertex_colour() {
     inv.execute(&program, &Env::new(&no_consts, &StubTex))
         .unwrap();
 
-    assert_eq!(inv.reg_f32(0), 0.2);
-    assert_eq!(inv.reg_f32(1), 0.4);
-    assert_eq!(inv.reg_f32(2), 0.6);
-    assert_eq!(inv.reg_f32(3), 0.8);
+    assert_eq!(inv.reg_f32(0), 0.125);
+    assert_eq!(inv.reg_f32(1), 0.1875);
+    assert_eq!(inv.reg_f32(2), 1.0);
+    assert_eq!(inv.reg_f32(3), 0.75);
 }
 
 #[test]
 fn an_f16_texs_lands_its_channels_packed_as_halves() {
-    // Asphalt 9's splash shader: packed `texs`, read back as half pairs by `h*2` ops.
+    // Packed `texs`, read back as half pairs by `h*2` ops.
     let sample = [0.25f32, 0.5, 0.75, 1.0];
     struct StubTex([f32; 4]);
     impl TextureSource for StubTex {

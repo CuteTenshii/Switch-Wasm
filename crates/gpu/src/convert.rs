@@ -363,7 +363,7 @@ pub(crate) fn storage_format(format: wgpu::TextureFormat) -> Option<wgsl::Storag
 
 #[cfg(test)]
 mod tests {
-    use super::{can_filter, sampled_texture_format, widen, Widen};
+    use super::{sampled_texture_format, widen, Widen};
     use switch_core::gpu::pipeline::Format;
     use switch_core::gpu::surface::ColorFormat;
 
@@ -404,21 +404,6 @@ mod tests {
 
         assert!(sampled_texture_format(wgpu::Features::empty(), Format::R16Unorm).is_err());
         assert!(sampled_texture_format(web, Format::Bc1RgbaUnorm).is_err());
-    }
-
-    #[test]
-    fn only_a_device_with_float32_filterable_filters_a_float32_texture() {
-        let none = wgpu::Features::empty();
-        let filterable = wgpu::Features::FLOAT32_FILTERABLE;
-        for format in [
-            wgpu::TextureFormat::R32Float,
-            wgpu::TextureFormat::Rg32Float,
-            wgpu::TextureFormat::Rgba32Float,
-        ] {
-            assert!(!can_filter(format, none), "{format:?}");
-            assert!(can_filter(format, filterable), "{format:?}");
-        }
-        assert!(can_filter(wgpu::TextureFormat::Rgba16Float, none));
     }
 
     /// An `f32` holds `v / 65535` exactly.

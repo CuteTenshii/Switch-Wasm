@@ -616,7 +616,8 @@ mod tests {
             &[7 | (0 << 4) | (0 << 11) | ((0i32 as u32) << 14)],
         );
         engine.start(0, 0);
-        assert!(run_collect(&mut engine, |_| 0).is_err());
+        let err = run_collect(&mut engine, |_| 0).unwrap_err().to_string();
+        assert!(err.contains("without exiting"), "{err}");
     }
 
     /// deko3d's `FillRegisters` shape: the branch must cancel the exit in its delay slot.

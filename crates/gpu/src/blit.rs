@@ -97,8 +97,8 @@ impl Gpu {
                 self.space.held.values().any(|held| {
                     held.target.addr != surface.addr && overlap(&span(&held.target), &range)
                 }) || self.space.retired.iter().any(|retired| {
-                    // A clean one owes guest memory nothing, and the source is only read. Pokémon
-                    // Legends: Z-A otherwise flushed its depth every frame over its own colour view.
+                    // A clean one owes guest memory nothing, and the source is only read. A title
+                    // otherwise flushed its depth every frame over its own colour view.
                     (retired.held.dirty || !only_read)
                         && overlap(&span(&retired.held.target), &range)
                 })
@@ -351,7 +351,7 @@ impl Gpu {
     }
 
     /// A depth surface held as a crop of `surface`, with `surface`'s size kept beside it, goes
-    /// back to that size on the device so its words are moved there. Pokémon Legends: Z-A moves
+    /// back to that size on the device so its words are moved there. A title moves
     /// words of its 1920x1080 depth after drawing it as a 960x540 crop, and the flush that took
     /// instead read the depth back and uploaded it twice a frame.
     fn uncrop_for_words(&mut self, surface: &Target) -> Option<()> {
@@ -382,7 +382,7 @@ impl Gpu {
 
     /// The engine's move of `S8D24` words between two depth surfaces held on the device: the
     /// depth is drawn there, and the stencil bytes, which the device never holds, are moved in
-    /// guest memory. Pokémon Legends: Z-A copies its depth whole and at half size every frame.
+    /// guest memory. A title copies its depth whole and at half size every frame.
     fn blit_words_into_depth(
         &mut self,
         blit: &Blit,
@@ -522,8 +522,8 @@ impl Gpu {
     }
 
     /// The stencil bytes `blit` moves as guest memory holds them, one texel for each in its
-    /// destination rectangle. Reading the whole source for them was 13% of Pokémon Legends:
-    /// Z-A's frames, most of whose moves take a few texels of a 1920x1080 depth surface.
+    /// destination rectangle. Reading the whole source for them was 13% of a title's
+    /// frames, most of whose moves take a few texels of a 1920x1080 depth surface.
     fn picked_stencil_texture(&mut self, blit: &Blit, ctx: &ExecCtx) -> Option<wgpu::Texture> {
         let picked = picked_stencil(blit, ctx)?;
         let (_, _, width, height) = blit.dst_rect;

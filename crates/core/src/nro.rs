@@ -905,7 +905,6 @@ mod tests {
         let nro = build_nro(&text, &data);
         let mem = Memory::new();
         let loaded = load_nro(&mem, &nro).unwrap();
-        // this was locked down) now faults instead of silently succeeding.
         assert!(mem
             .write_u32(u64::from(loaded.text.mem_addr), 0xDEAD_BEEF)
             .is_err());

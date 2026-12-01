@@ -18,7 +18,7 @@ fn can_blend(format: wgpu::TextureFormat, features: wgpu::Features) -> bool {
 
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     let wanted = wgpu::Features::TEXTURE_COMPRESSION_BC
-        // BC volumes; Breath of the Wild samples a `BC4` one.
+        // BC volumes, such as a sampled `BC4` one.
         | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC
         | wgpu::Features::TEXTURE_COMPRESSION_ETC2
@@ -39,8 +39,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
     // Raise the storage buffer limit to the adapter's: a shader may read more than the guaranteed
     // eight banks. Sampled textures too, past 16, and storage textures past 4; samplers stay at
     // 16, which is all a browser gives, so textures share them past that (`Gpu::share_samplers`)
-    // natively as well. Colour attachment bytes too, past 32: Breath of the Wild's G-buffer takes
-    // 48 a sample.
+    // natively as well. Colour attachment bytes too, past 32: a G-buffer can take 48 a sample.
     let (default, offered) = (wgpu::Limits::default(), adapter.limits());
     let required_limits = wgpu::Limits {
         max_storage_buffers_per_shader_stage: default
@@ -307,8 +306,8 @@ type VertexPart<'a> = (
 
 /// Split a vertex array so each attribute lies inside its stride at an offset its format
 /// aligns, as WebGPU requires and Maxwell does not: one past the stride reads the same bytes
-/// from a buffer starting whole strides later, and one running into the next element (Tears of
-/// the Kingdom's 8-byte `Float16x4` on a 6-byte stride) or off its alignment (its offset 10)
+/// from a buffer starting whole strides later, and one running into the next element (an
+/// 8-byte `Float16x4` on a 6-byte stride) or off its alignment (an offset of 10)
 /// reads them from a copy laid out as WebGPU takes it. The buffer keeps its element count, zeros
 /// where the array ended, so a draw still fits.
 fn within_stride<'a>(
@@ -771,12 +770,12 @@ struct Input {
 }
 
 /// The constants draws place, kept across submits; a draw's are at most 18 banks of 64 KiB.
-/// It holds a frame's: Breath of the Wild's draws place about 10 MiB of them a frame, and at
+/// It holds a frame's: a title's draws place about 10 MiB of them a frame, and at
 /// 8 MiB the arena started over before any came round again.
 const CONSTANT_ARENA_BYTES: u64 = 64 << 20;
 
-/// Past this, every shared vertex and index buffer is dropped. It holds a frame's: Pokémon
-/// Legends: Z-A's draws fetch about 150 MiB of them a frame, and at 64 MiB every frame
+/// Past this, every shared vertex and index buffer is dropped. It holds a frame's: a
+/// title's draws fetch about 150 MiB of them a frame, and at 64 MiB every frame
 /// uploaded them anew.
 const SHARED_BUFFER_BYTES: u64 = 256 << 20;
 

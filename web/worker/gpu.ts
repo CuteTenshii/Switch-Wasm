@@ -20,7 +20,7 @@ const GPU_DEVICE_MSAA = false;
 const GPU_INTERLEAVE = false;
 
 // wgpu has no name for WebGPU's subgroups, so it never asks for them; compute kernels need
-// them for warp instructions (Pokémon Legends: Z-A culls with votes and shuffles). Ask on its
+// them for warp instructions such as votes and shuffles. Ask on its
 // behalf and say so, for the core to use them.
 if (typeof GPUAdapter !== 'undefined') {
   // The original method, called with the adapter as `this` below.

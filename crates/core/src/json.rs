@@ -243,11 +243,11 @@ mod tests {
     #[test]
     fn strings_escape_what_json_requires_and_keep_the_rest() {
         let text = array(|a| {
-            a.push("quote \" backslash \\ line\nreturn\rtab\t bell\u{7} JUST DANCE® 2017");
+            a.push("quote \" backslash \\ line\nreturn\rtab\t bell\u{7} TEST TITLE®");
         });
         assert_eq!(
             text,
-            r#"["quote \" backslash \\ line\nreturn\rtab\t bell\u0007 JUST DANCE® 2017"]"#
+            r#"["quote \" backslash \\ line\nreturn\rtab\t bell\u0007 TEST TITLE®"]"#
         );
     }
 

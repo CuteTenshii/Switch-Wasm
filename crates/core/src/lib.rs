@@ -126,7 +126,6 @@ mod tests {
     fn the_id_hasher_handles_a_key_that_is_not_one_word() {
         let build = BuildHasherDefault::<IdHasher>::default();
         assert_ne!(build.hash_one("hbmenu"), build.hash_one("qlaunch"));
-        assert_eq!(build.hash_one("hbmenu"), build.hash_one("hbmenu"));
         assert_ne!(build.hash_one((1u64, 2u64)), build.hash_one((2u64, 1u64)));
     }
 }

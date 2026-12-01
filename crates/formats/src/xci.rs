@@ -236,11 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn a_trimmed_dump_reports_the_data_it_holds() {
-        let image = retail_shaped();
+    fn an_untrimmed_dump_reports_the_data_it_holds() {
+        let mut image = retail_shaped();
+        let data = image.len() as u64;
+        image.resize(image.len() + 0x1000, 0xff);
         let xci = Xci::read_from(&SliceSource(&image)).unwrap();
-        assert_eq!(xci.valid_data_size, image.len() as u64);
-        assert_eq!(xci.image_size, image.len() as u64);
+        assert_eq!(xci.valid_data_size, data);
+        assert_eq!(xci.image_size, data + 0x1000);
     }
 
     #[test]

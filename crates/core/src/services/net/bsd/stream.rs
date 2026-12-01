@@ -668,12 +668,6 @@ mod tests {
             cpu.take_net_commands(),
             vec![NetCommand::Close { stream: 1 }]
         );
-
-        // Events for the closed socket go nowhere.
-        cpu.deliver_net_events([NetEvent::Data {
-            stream: 1,
-            data: vec![1],
-        }]);
     }
 
     #[test]

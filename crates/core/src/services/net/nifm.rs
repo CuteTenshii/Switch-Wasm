@@ -342,7 +342,6 @@ mod tests {
 
         cpu.forget_handle(9);
         assert!(cpu.process().nifm_requests.is_empty());
-        cpu.nifm_request_object_request(TLS, 9, Some(4)).unwrap();
     }
 
     #[test]

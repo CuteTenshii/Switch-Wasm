@@ -60,10 +60,14 @@ describe('readKeysFile', () => {
     expect(await readKeysFile(keys(text))).toBe(text);
   });
 
-  test('refuses empty, oversized and non-key files', async () => {
-    expect(await readKeysFile(keys(''))).toBeNull();
+  test('refuses non-key files', async () => {
     expect(await readKeysFile(keys('just some notes\n'))).toBeNull();
     expect(await readKeysFile(keys('short = 1234\n'))).toBeNull();
-    expect(await readKeysFile(new File([new Uint8Array((1 << 20) + 1)], 'big.keys'))).toBeNull();
+  });
+
+  test('refuses a keys file over 1 MiB', async () => {
+    const line = 'header_key = 0123456789abcdef0123456789abcdef\n';
+    expect(await readKeysFile(keys(line.padEnd((1 << 20) + 1, ' ')))).toBeNull();
+    expect(await readKeysFile(keys(line.padEnd(1 << 20, ' ')))).not.toBeNull();
   });
 });

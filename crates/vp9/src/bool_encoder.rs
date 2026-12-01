@@ -157,6 +157,12 @@ mod tests {
         encoder.write_literal(0x5a, 7);
         encoder.write_literal(3, 2);
         let bytes = encoder.finish();
+        let mut bits = BoolDecoder::new(&bytes).unwrap();
+        let read: Vec<bool> = (0..9).map(|_| bits.read(128)).collect();
+        assert_eq!(
+            read,
+            [true, false, true, true, false, true, false, true, true]
+        );
         let mut decoder = BoolDecoder::new(&bytes).unwrap();
         assert_eq!(decoder.read_literal(7), 0x5a);
         assert_eq!(decoder.read_literal(2), 3);
@@ -170,7 +176,8 @@ mod tests {
         writer.write_signed(4, 4);
         writer.write_bit(true);
         let bytes = writer.into_bytes();
-        assert_eq!(bytes.len(), 2);
+        // 101, 001001 then the sign 1, 0100 then 0, then 1.
+        assert_eq!(bytes, [0xa4, 0xd1]);
         let mut reader = BitReader::new(&bytes);
         assert_eq!(reader.read(3).unwrap(), 0b101);
         assert_eq!(reader.read_signed(6).unwrap(), -9);

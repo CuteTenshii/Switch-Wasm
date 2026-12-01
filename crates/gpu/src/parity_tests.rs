@@ -301,8 +301,6 @@ fn bind_global(h: &mut Harness, words: &[u32]) {
 
 /// A `ldg` through a constant-bank descriptor reads the address the add made, even
 /// when the shader rewrites the register the offset came from before loading.
-/// Echoes of Wisdom's controller applet builds its glyph quads this way, and the
-/// device read the wrong record words, so none of its text showed.
 #[test]
 fn a_global_load_reads_where_the_address_points_after_its_offset_register_changes() {
     use switch_shader::isa::{self, MemSize};
@@ -384,8 +382,7 @@ fn a_global_load_reads_where_the_address_points_after_its_offset_register_change
 }
 
 /// `red` on a descriptor's buffer lands in guest memory as the rasterizer leaves it: one
-/// add per covered fragment, and an or of a bit. Echoes of Wisdom's visibility pass marks
-/// a buffer this way, and the device refused every draw of it.
+/// add per covered fragment, and an or of a bit.
 #[test]
 fn a_global_reduction_leaves_the_same_words_in_guest_memory_on_both_renderers() {
     use switch_shader::testing::block;
@@ -657,8 +654,7 @@ fn global_atomics_leave_the_same_words_on_both_renderers() {
 }
 
 /// A draw that writes a buffer through one descriptor and reads it through another binds it
-/// twice, both writable as WebGPU asks, and leaves the words the rasterizer does: Tears of
-/// the Kingdom's draws fell back on it.
+/// twice, both writable as WebGPU asks, and leaves the words the rasterizer does.
 #[test]
 fn a_buffer_a_draw_writes_and_reads_through_two_descriptors_runs_on_the_device() {
     let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
@@ -683,7 +679,7 @@ fn a_buffer_a_draw_writes_and_reads_through_two_descriptors_runs_on_the_device()
 
 /// A draw whose vertex stage reads a buffer held on the device that its fragment stage writes
 /// runs there, the vertex stage reading a copy made before the draw, since it cannot bind
-/// storage writable: Tears of the Kingdom's draws fell back on it.
+/// storage writable.
 #[test]
 fn a_vertex_read_of_a_buffer_the_fragment_stage_writes_runs_on_the_device() {
     use switch_shader::isa::{self, MemSize};
@@ -799,8 +795,6 @@ fn a_vertex_read_of_a_buffer_the_fragment_stage_writes_runs_on_the_device() {
 
 /// A draw that only reads a buffer an earlier draw in the same pass writes opens a pass of its
 /// own: a pass is one usage scope, and a buffer bound writable in it cannot be bound read-only.
-/// Tears of the Kingdom's draws read buffers the ones before them wrote, and the device rejected
-/// the pass.
 #[test]
 fn a_draw_reading_a_buffer_the_pass_writes_opens_a_pass_of_its_own() {
     use switch_shader::testing::block;
@@ -906,8 +900,7 @@ fn a_draw_reading_a_buffer_the_pass_writes_opens_a_pass_of_its_own() {
 }
 
 /// A draw reading through a descriptor that points inside a buffer written on the device
-/// reads it there, from the word the address names: Tears of the Kingdom reads 0x1c0 bytes into
-/// a buffer an earlier draw wrote, and fell back until the flush.
+/// reads it there, from the word the address names.
 #[test]
 fn a_read_inside_a_buffer_written_on_the_device_reads_it_there() {
     let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
@@ -1020,7 +1013,7 @@ fn global_stores_and_narrow_loads_leave_the_same_words_on_both_renderers() {
 }
 
 /// A byte store through a descriptor sized under a word runs on the device and leaves the
-/// rest of its word alone. Minecraft's compute launches write such one-byte buffers.
+/// rest of its word alone.
 #[test]
 fn a_byte_store_to_a_one_byte_buffer_runs_on_the_device() {
     let stg_u8 = 0xeed8u64 << 48 | PT | 10 << 8 | 2;
@@ -1208,7 +1201,7 @@ fn a_quad_vote_gives_the_same_verdicts_and_ballot_on_both_renderers() {
 }
 
 /// A fragment's lane id and lane masks name its place in its quad on both renderers, as its
-/// shuffles and votes do. Echoes of Wisdom's lit shader ORs light masks across lanes so.
+/// shuffles and votes do.
 #[test]
 fn a_fragments_lane_registers_name_its_place_in_its_quad_on_both_renderers() {
     use switch_shader::isa;
@@ -1303,7 +1296,6 @@ fn a_fragments_lane_registers_name_its_place_in_its_quad_on_both_renderers() {
 }
 
 /// `a[0x3fc]` tells a fragment which way its triangle faces, the same on both renderers.
-/// Echoes of Wisdom flips its normals by it, so a zero there darkened every lit wall.
 #[test]
 fn a_fragment_reads_its_facing_the_same_on_both_renderers() {
     use switch_shader::isa;
@@ -1687,7 +1679,6 @@ fn a_funnel_shift_gives_the_same_words_on_both_renderers() {
 }
 
 /// `bfe.brev` reverses the source before extracting, the same on both renderers.
-/// Echoes of Wisdom's shaders use it, and the decoder refused it.
 #[test]
 fn a_reversing_bit_field_extract_gives_the_same_word_on_both_renderers() {
     use switch_shader::isa;
@@ -1900,8 +1891,8 @@ fn a_tlds_fetches_the_texel_the_rasterizer_fetches() {
     }
 }
 
-/// A `tlds` naming its level in a register reads that level, as Pokémon Legends: Z-A's depth
-/// pyramid does, on both renderers; a level past the chain reads zero.
+/// A `tlds` naming its level in a register reads that level, as a depth pyramid does, on both
+/// renderers; a level past the chain reads zero.
 #[test]
 fn a_tlds_fetches_the_level_its_register_names() {
     use testing::{bindless_texel, tlds_fragment_shader};
@@ -2151,8 +2142,7 @@ fn the_other_gather_forms_read_the_texels_the_rasterizer_reads() {
 }
 
 /// A one-layer image sampled as a cube, or as the second cube of an array, reads its one layer
-/// for every face, as the rasterizer clamps a face to the image: Pokémon Legends: Z-A binds one
-/// after naming the player.
+/// for every face, as the rasterizer clamps a face to the image.
 #[test]
 fn a_one_layer_image_sampled_as_a_cube_reads_its_layer_on_every_face() {
     // Directions over the +z face's edges onto -x and +x, so three faces are read.
@@ -2214,7 +2204,7 @@ fn a_constant_texel_offset_samples_what_the_rasterizer_samples() {
 }
 
 /// A `tmml.b` asking for the level a sample reads answers level 0, the one both renderers sample.
-/// Breath of the Wild's, writing r3 over a one, so the pixel's alpha is that level.
+/// It writes r3 over a one, so the pixel's alpha is that level.
 #[test]
 fn a_level_of_detail_query_answers_the_level_both_renderers_sample() {
     let one = 1.0f32.to_bits();
@@ -2385,7 +2375,7 @@ fn an_integer_image_reads_through_its_swizzle_on_both_renderers() {
 }
 
 /// An 8-byte half-float colour on a 6-byte stride takes its alpha from the next vertex's red,
-/// as Tears of the Kingdom's arrays do, on both renderers.
+/// on both renderers.
 #[test]
 fn an_attribute_running_into_the_next_vertex_draws_alike() {
     let Some((_serial, mut gpu)) = device() else {
@@ -2579,8 +2569,7 @@ fn a_held_depth_surface_samples_as_the_depth_it_holds() {
 
 /// A depth surface last drawn as a crop beside a narrower colour target samples whole: the
 /// crop's corner over the rest, which is the full surface the device holds or, when it never
-/// drew it, guest memory. Echoes of Wisdom samples its depth so after a quarter-size pass.
-/// Tears of the Kingdom samples a layer of a shadow map array so, out of the corner of a
+/// drew it, guest memory. A layer of a shadow map array samples so too, out of the corner of a
 /// padded surface, after post-processing draws beside the last cascade.
 #[test]
 fn a_depth_surface_held_as_a_crop_samples_at_its_full_size() {
@@ -3022,7 +3011,6 @@ fn a_held_depth_surface_is_the_shadow_map_the_rasterizer_compares_against() {
 
 /// A depth surface cropped twice, to narrower colour targets of two sizes, keeps what only the
 /// whole surface held: sampled whole after, its last rows are the depths drawn on the device.
-/// Tears of the Kingdom crops its 384x376 shadow cascade to 384x360, then to 320x180.
 #[test]
 fn a_depth_surface_cropped_to_two_sizes_keeps_what_only_the_whole_held() {
     const COLOUR_ADDRESS_LOW: u32 = 0x201;
@@ -3123,8 +3111,7 @@ fn a_depth_surface_cropped_to_two_sizes_keeps_what_only_the_whole_held() {
 }
 
 /// A `Z16` shadow map array with one layer held on the device and the other only in guest
-/// memory compares each layer against what it holds: Tears of the Kingdom holds some of its
-/// shadow cascades on the device and not others.
+/// memory compares each layer against what it holds.
 #[test]
 fn a_shadow_map_array_held_in_part_compares_each_layer_as_the_rasterizer_does() {
     use switch_shader::isa::{self, TexDim};
@@ -3212,7 +3199,7 @@ fn a_shadow_map_array_held_in_part_compares_each_layer_as_the_rasterizer_does() 
 }
 
 /// A held `R32Float` colour surface sampled as a `ZF32` shadow map compares against the depths it
-/// holds. Breath of the Wild samples one so.
+/// holds.
 #[test]
 fn a_held_float_colour_surface_is_the_shadow_map_the_rasterizer_compares_against() {
     let Some((_serial, mut gpu)) = device() else {
@@ -3329,7 +3316,7 @@ fn a_held_surface_stands_in_for_a_smaller_texture_laid_out_the_same_way() {
 }
 
 /// A texture the device holds whole is sampled from there with its guest memory left unread,
-/// and draws what the rasterizer draws. Breath of the Wild samples its targets every frame.
+/// and draws what the rasterizer draws.
 #[test]
 fn a_texture_held_whole_on_the_device_is_not_read_from_guest_memory() {
     let Some((_serial, mut gpu)) = device() else {
@@ -3390,7 +3377,7 @@ fn a_texture_held_whole_on_the_device_is_not_read_from_guest_memory() {
 }
 
 /// A held colour surface sampled as an `S8D24` image of the same size gives its bytes as the
-/// words, converted as guest memory's would be. Echoes of Wisdom reads a `B8G8R8A8` target so.
+/// words, converted as guest memory's would be.
 #[test]
 fn a_held_colour_surface_samples_as_packed_depth_words_of_its_bytes() {
     let Some((_serial, mut gpu)) = device() else {
@@ -3454,7 +3441,7 @@ fn a_held_colour_surface_samples_as_packed_depth_words_of_its_bytes() {
 }
 
 /// A texture the guest writes over a held render target is sampled as the guest wrote it, and
-/// the target's readback leaves it so. Just Dance 2022 puts a `BC3` image where a target was.
+/// the target's readback leaves it so.
 #[test]
 fn a_texture_the_guest_writes_over_a_held_target_is_what_draws_and_memory_keep() {
     let Some((_serial, mut gpu)) = device() else {
@@ -3522,7 +3509,7 @@ fn a_texture_the_guest_writes_over_a_held_target_is_what_draws_and_memory_keep()
 }
 
 /// A stage sampling more textures than the device has samplers binds each distinct sampler
-/// once. Echoes of Wisdom samples 19 textures in one fragment shader; a browser gives 16.
+/// once: 19 textures in one fragment shader, where a browser gives 16.
 #[test]
 fn textures_past_the_sampler_limit_share_their_samplers() {
     use switch_shader::testing::block;
@@ -3849,7 +3836,7 @@ fn a_depth_only_pass_still_writes_depth() {
 
 #[test]
 fn a_draw_with_only_an_unused_depth_surface_runs_on_the_device() {
-    // Paper Mario: The Origami King leaves depth bound, tested and written by nothing.
+    // Depth bound and tested, written by nothing.
     let set_up = |h: &mut Harness| {
         h.depth_target(0x0207);
         h.engine.regs.set(testing::DEPTH_TEST_ENABLE, 0);
@@ -4648,6 +4635,9 @@ fn an_indirect_draw_counts_its_indices_from_the_held_arguments() {
     // No indices drawn: what the held words say, not the whole buffer the upload covers.
     let (got, drew) = indexed_triangle(Some(&mut gpu), Some([0, 1, 0, 0, 0]));
     assert!(drew, "declined: {:?}", gpu.reasons);
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the draw");
     assert!(
         !got.contains(&0xff00_00ff),
         "it drew indices the arguments did not count"
@@ -4849,7 +4839,7 @@ fn samples_programmed_to_the_pixel_centre_run_on_the_device() {
 fn programmed_sample_locations_reach_the_same_texels_the_rasterizer_reaches() {
     // `x | (y << 4)` in sixteenths of a pixel, four samples to a register.
     let rotated: &[u32] = &[0xEAA2_6E26];
-    // The 4x2 pattern A Short Hike programs.
+    // A programmed 4x2 pattern.
     let jittered: &[u32] = &[0xB735_9D59, 0x1FFB_71D3];
     for (mode, x, y, words) in [(2, 2, 2, rotated), (3, 4, 2, jittered)] {
         compare(mode, x, y, |h| {
@@ -4887,6 +4877,8 @@ fn two_address_spaces_with_a_surface_at_one_address_keep_their_own() {
 
     below.draw_with(&mut gpu).expect("the first draw");
     above.draw_with(&mut gpu).expect("the second draw");
+    assert_eq!(gpu.fallbacks, 0, "{:?}", gpu.last_fallback);
+    assert_eq!(gpu.drawn, 2, "a draw did not stay on the device");
     below.flush_with(&mut gpu);
     above.flush_with(&mut gpu);
     assert_eq!(
@@ -4927,7 +4919,7 @@ fn presented_frames_land_in_the_order_they_were_submitted() {
     let (first, second) = (generation(first), generation(second));
     if let (Some(first), Some(second)) = (first, second) {
         assert!(
-            second >= first,
+            second > first,
             "the second frame was queued before the first"
         );
     }
@@ -5204,7 +5196,7 @@ fn converting_blit_agrees_with_the_engine(texels: &[u32], source: u32, target: u
 
 const SRGB8: u32 = 0xD6;
 
-/// Echoes of Wisdom's upscale of its `B10G11R11_FLOAT` frame into the `sRGB` one it presents.
+/// An upscale of a `B10G11R11_FLOAT` frame into an `sRGB` one.
 #[test]
 fn a_blit_from_small_floats_into_srgb_converts_on_the_device_as_the_engine_does() {
     // Channels below one, where the sRGB curve decides the byte.
@@ -5240,7 +5232,7 @@ fn a_blit_out_of_srgb_stays_with_the_engine() {
     assert_eq!(gpu.blit_on_device(&blit, &mut h.ctx()), BlitRoute::Flush);
 }
 
-/// Echoes of Wisdom's copy of its `Z24S8` depth surface, word for word, into a `B8G8R8A8` one.
+/// A copy of a `Z24S8` depth surface, word for word, into a `B8G8R8A8` one.
 #[test]
 fn a_depth_surface_moved_into_colour_on_the_device_carries_the_words_the_engine_moves() {
     const DEPTH: u64 = 0x1000;
@@ -5315,7 +5307,7 @@ fn a_depth_surface_moved_into_colour_on_the_device_carries_the_words_the_engine_
     assert_eq!(words(&mut h, COPY), expected);
 }
 
-/// Pokémon Legends: Z-A's move of its `Z24S8` depth, every other word, into a half-size surface,
+/// A move of a `Z24S8` depth surface, every other word, into a half-size surface,
 /// a depth surface also held on the device or a colour one: the words land as the engine moves
 /// them once both surfaces are back in guest memory.
 fn depth_words_moved_at_half_size_agree_with_the_engine(into_depth: bool) {
@@ -5467,7 +5459,7 @@ fn a_depth_surface_moved_into_colour_at_half_size_agrees_with_the_engine() {
     depth_words_moved_at_half_size_agree_with_the_engine(false);
 }
 
-/// Minecraft's world pass: each surface is larger one way, and the draw lands in their overlap.
+/// Colour and depth surfaces each larger one way: the draw lands in their overlap.
 #[test]
 fn a_depth_surface_alternating_with_its_crop_stays_on_the_device_and_agrees() {
     const COLOUR_ADDRESS_LOW: u32 = 0x201;
@@ -6139,7 +6131,7 @@ fn a_fragment_reads_its_window_position_on_both_renderers() {
 }
 
 /// A draw with every colour channel masked off, writing depth and storing to an image over its
-/// colour target, as Pokémon Legends: Z-A's depth pass does, runs on the device: the target
+/// colour target runs on the device: the target
 /// takes nothing, so it is left unattached, and the image and depth land as the rasterizer's.
 #[test]
 fn a_masked_colour_target_stored_to_as_an_image_draws_on_the_device() {
@@ -6249,7 +6241,7 @@ fn an_output_after_an_unwritten_one_reads_the_same_registers_on_both_renderers()
 }
 
 /// Output 0 masked off beside a depth surface is left unattached, and output 1 still draws at
-/// its own location: Breath of the Wild writes a later G-buffer plane alone so.
+/// its own location.
 #[test]
 fn a_later_output_draws_beside_a_masked_output_0_on_both_renderers() {
     colour_outputs_agree_with(0xFF, 2, |h| {

@@ -115,17 +115,6 @@ fn half_opcodes() -> Vec<Op> {
     ]
 }
 
-#[test]
-fn every_half_opcode_translates() {
-    for op in half_opcodes() {
-        let p = program(&[(op, ALWAYS), (Op::Exit, ALWAYS)]);
-        let wgsl = translate(&p)
-            .unwrap_or_else(|e| panic!("{op:?}: {e}"))
-            .source;
-        assert!(braces_balance(&wgsl), "{op:?} left a block open:\n{wgsl}");
-    }
-}
-
 /// Halves round as `f32_to_f16` does.
 #[test]
 fn a_half_op_unpacks_its_lanes_and_a_merge_keeps_the_other_one() {

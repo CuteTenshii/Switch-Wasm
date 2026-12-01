@@ -253,7 +253,7 @@ pub fn translate_for(program: &Compiled, caps: Caps) -> Result<Translation, Unsu
     let mut emitter = Emitter::new(program);
     emitter.warp_caps = caps.warp;
     emitter.emit_blocks(&leaders)?;
-    // Nintendo Switch Sports queries texture sizes without sampling.
+    // Textures whose size is queried without being sampled.
     let mut sized_only = Vec::new();
     for &slot in &emitter.queried {
         if !emitter.textures.iter().any(|&(seen, _, _)| seen == slot) {

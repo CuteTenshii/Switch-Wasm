@@ -404,10 +404,10 @@ mod tests {
             "there is no seventh"
         );
 
-        // Hair colour 0 in the old palette is 8 in the new one.
+        // Colour 0 in the old palettes is 8 in the new ones.
         let first = super::default_mii_char_info(0).unwrap();
-        assert_eq!(first[0x32], super::MII_HAIR_COLORS[0], "hair_color");
-        assert_eq!(first[0x35], super::MII_EYE_COLORS[0], "eye_color");
+        assert_eq!(first[0x32], 8, "hair_color");
+        assert_eq!(first[0x35], 8, "eye_color");
     }
 
     #[test]

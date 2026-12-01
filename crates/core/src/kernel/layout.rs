@@ -148,9 +148,8 @@ pub const LOW_VAMM_ALIAS_REGION_SIZE: u32 = SHARED_BUFFER_ADDR - LOW_VAMM_ALIAS_
 pub const LOW_VAMM_TOTAL_MEMORY_SIZE: u64 = 0x3800_0000;
 
 /// A 64-bit process's heap and alias regions, above the 4 GiB the emulator's own furniture sits
-/// in, at a console's sizes. Both routes fit at once, so a title that uses both (Tears of the
-/// Kingdom), or reserves tens of GiB of address space (Paper Mario: The Origami King, Pokémon
-/// Legends: Z-A), gets what it would on a console.
+/// in, at a console's sizes. Both routes fit at once, so a title that uses both, or reserves tens
+/// of GiB of address space, gets what it would on a console.
 pub const HEAP_REGION_ADDR: u64 = 0x10_0000_0000;
 pub const HEAP_REGION_SIZE: u64 = 0x1_8000_0000;
 pub const ALIAS_REGION_ADDR: u64 = 0x20_0000_0000;
@@ -167,8 +166,8 @@ pub const NARROW_SPACE_END: u64 = 1 << 36;
 const _: () = assert!(NARROW_ALIAS_REGION_ADDR + NARROW_ALIAS_REGION_SIZE <= NARROW_SPACE_END);
 
 /// `svcGetInfo`'s total memory for an application, which `nn::init` sizes its heap from: about
-/// the 3.2 GiB a console gives. Titles size pools from hardcoded constants (Just Dance 2019's
-/// 699 MiB graphics pool), so less than a console's fails their allocations.
+/// the 3.2 GiB a console gives. Titles size pools from hardcoded constants (a 699 MiB graphics
+/// pool, for one), so less than a console's fails their allocations.
 pub const GUEST_TOTAL_MEMORY_SIZE: u64 = LOW_HEAP_REGION_SIZE as u64;
 /// The same for firmware library applets.
 pub const APPLET_TOTAL_MEMORY_SIZE: u64 = 0x2000_0000;

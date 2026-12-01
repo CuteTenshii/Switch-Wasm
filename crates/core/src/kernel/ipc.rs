@@ -1923,6 +1923,12 @@ mod tests {
         }
         cpu.register_service_handle(9, "ngct:u");
         cpu.ngc_request(TLS, 9, Some(0)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
+            4 + 1 + 4,
+            "one data word"
+        );
         assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), 0, "nothing matched");
 
         write_buffer_request(&mut cpu, 1, &[], &[(IN, TEXT.len() as u32)], &[(OUT, 0x80)]);

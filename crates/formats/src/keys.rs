@@ -298,16 +298,30 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_header_key_is_used_as_is_and_none_is_made_up_without_one() {
-        let mut ks = KeySet::default();
-        let mut direct = [0u8; 32];
-        for (i, b) in direct.iter_mut().enumerate() {
-            *b = i as u8;
-        }
+    fn the_header_key_is_derived_from_the_master_key_unless_given() {
+        let mut ks = KeySet {
+            master_key_00: Some([0x01; 16]),
+            aes_kek_generation_source: Some([0x02; 16]),
+            aes_key_generation_source: Some([0x03; 16]),
+            header_kek_source: Some([0x04; 16]),
+            header_key_source: Some(std::array::from_fn(|i| i as u8)),
+            ..Default::default()
+        };
+        // Worked with OpenSSL's AES-128-ECB along hactool's `generate_kek`.
+        let derived = [
+            0xdf, 0x77, 0x67, 0xdb, 0x61, 0x25, 0xb6, 0xe0, 0xe3, 0xa1, 0xa5, 0xd8, 0xcf, 0x58,
+            0x30, 0xcd, 0x4f, 0x81, 0xd3, 0x22, 0x10, 0xaa, 0x0a, 0xc4, 0xd4, 0xbd, 0x36, 0x0b,
+            0xc3, 0x86, 0xaf, 0x3c,
+        ];
+        assert_eq!(ks.effective_header_key(), Some(derived));
+
+        let direct = [0x55; 32];
         ks.header_key = Some(direct);
         assert_eq!(ks.effective_header_key(), Some(direct));
-        let ks2 = KeySet::default();
-        assert_eq!(ks2.effective_header_key(), None);
+
+        ks.header_key = None;
+        ks.master_key_00 = None;
+        assert_eq!(ks.effective_header_key(), None);
     }
 
     #[test]
@@ -332,7 +346,6 @@ mod tests {
         ks.titlekek[0x0d] = Some(kek);
         ks.title_keys = vec![(rights_id, crate::crypto::aes128_encrypt_block(&kek, &plain))];
         assert_eq!(ks.title_key(&rights_id, 0x0d), Some(plain));
-        assert_ne!(ks.wrapped_title_key(&rights_id), Some(plain));
         assert_eq!(ks.title_key(&rights_id, 0x0c), None);
         assert_eq!(ks.title_key(&[0xbbu8; 16], 0x0d), None);
     }

@@ -84,7 +84,7 @@ const LOAD_CONSTBUF_OFFSET: u32 = 0x8E3;
 const LOAD_CONSTBUF_DATA: u32 = 0x8E4;
 const LOAD_CONSTBUF_DATA_LAST: u32 = 0x8F3;
 
-/// The indexed indirect draw macro Pokémon Legends: Z-A loads: it masks the instance count
+/// A known indexed indirect draw macro: it masks the instance count
 /// with [`INDIRECT_INSTANCE_MASK`], writes the base vertex and instance to
 /// [`INDIRECT_BASE_CONSTANTS`] of the selected constant buffer, draws, and clears them.
 const INDEXED_INDIRECT_MACROS: &[(usize, u64)] = &[(31, 0x3907_82da_e873_75ff)];

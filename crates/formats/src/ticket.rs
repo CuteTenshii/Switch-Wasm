@@ -143,13 +143,10 @@ mod tests {
     ) -> Vec<u8> {
         let mut data = vec![0u8; 0x140 + 0x170];
         data[0..4].copy_from_slice(&0x010004u32.to_le_bytes()); // RSA-2048 SHA-256
-        let body = 0x140;
-        data[body + BODY_OFFSET_TITLEKEY_BLOCK..body + BODY_OFFSET_TITLEKEY_BLOCK + 16]
-            .copy_from_slice(&wrapped_key);
-        data[body + BODY_OFFSET_TITLEKEY_TYPE] = titlekey_type;
-        data[body + BODY_OFFSET_COMMON_KEY_ID] = common_key_id;
-        data[body + BODY_OFFSET_RIGHTS_ID..body + BODY_OFFSET_RIGHTS_ID + 16]
-            .copy_from_slice(&rights_id);
+        data[0x180..0x190].copy_from_slice(&wrapped_key);
+        data[0x281] = titlekey_type;
+        data[0x285] = common_key_id;
+        data[0x2a0..0x2b0].copy_from_slice(&rights_id);
         data
     }
 
@@ -165,7 +162,7 @@ mod tests {
         assert_eq!(tik.wrapped_title_key, wrapped);
     }
 
-    /// Asphalt 9's ticket says `common_key_id` 0 while its content needs `titlekek_07`.
+    /// A ticket can say `common_key_id` 0 while its content needs `titlekek_07`.
     #[test]
     fn a_ticket_hands_over_the_key_block_unwrapped_by_itself() {
         let wrapped = [0x22u8; 16];

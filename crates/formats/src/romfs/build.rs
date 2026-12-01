@@ -176,6 +176,15 @@ mod tests {
         None
     }
 
+    /// Values worked by hand from hactool's `romfs_calc_path_hash` and bucket count.
+    #[test]
+    fn the_hash_and_bucket_count_are_nintendos() {
+        assert_eq!(super::path_hash(0, b""), 123_456_789);
+        assert_eq!(super::path_hash(0, b"a"), 0xa83a_de09);
+        let lens = [0, 2, 3, 4, 18, 19, 20, 40].map(super::hash_table_len);
+        assert_eq!(lens, [3, 3, 3, 5, 19, 19, 23, 41]);
+    }
+
     #[test]
     fn every_built_file_is_found_through_the_hash_tables() {
         // Enough files for the prime-sized table and for buckets to collide.
@@ -187,7 +196,6 @@ mod tests {
             .map(|(n, p)| (n.as_str(), p.as_slice()))
             .collect();
         let image = super::build(&files).unwrap();
-        assert_eq!(super::hash_table_len(40), 41);
         for (name, payload) in files {
             let (offset, size) = lookup_by_hash(&image, name).unwrap();
             let start = (super::FILE_DATA_OFFSET + offset) as usize;

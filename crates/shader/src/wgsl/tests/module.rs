@@ -62,8 +62,7 @@ fn a_layout_is_read_off_what_translating_the_program_touched() {
 }
 
 /// A fixed-function texture coordinate (`a[0x300]`) is a varying on both renderers, slot 40
-/// counting on from the generic ones. The Vulkan driver's blits pass their coordinates there;
-/// dropped, every texel read was (0, 0) and Minecraft's panorama faces came out one colour.
+/// counting on from the generic ones. The Vulkan driver's blits pass their coordinates there.
 #[test]
 fn a_fixed_function_texture_coordinate_is_a_varying() {
     let texcoord = 0x300;
@@ -862,7 +861,7 @@ fn a_bindless_handle_that_is_not_a_constant_is_refused() {
     );
 }
 
-/// Just Dance 2023's split handle: `mov r2, c2[0x168]; lop.or r2, r2, <second>; tex.b ..., r2`.
+/// A split handle: `mov r2, c2[0x168]; lop.or r2, r2, <second>; tex.b ..., r2`.
 fn split_handle(second: Operand) -> Vec<(Op, Pred)> {
     use crate::isa::LogicOp;
     let tex = crate::isa::decode(TEX_B).op;
@@ -900,7 +899,7 @@ fn sampler_word(offset: u16) -> Operand {
 
 #[test]
 fn a_split_handle_set_up_in_the_entry_block_reaches_a_later_block() {
-    // Just Dance 2023 loads the handle first and samples it across the shader.
+    // The handle is loaded first and sampled across the shader.
     let mut ops = split_handle(sampler_word(0x578));
     let tex = ops.pop().unwrap();
     ops.push((Op::Ssy { target: at(4) }, ALWAYS));
@@ -1007,7 +1006,7 @@ fn a_handle_ored_with_a_register_is_refused() {
     );
 }
 
-/// Just Dance 2023's guard on a split handle: `@!p0 mov`, `@!p0 lop.or`, then `between`
+/// A guard on a split handle: `@!p0 mov`, `@!p0 lop.or`, then `between`
 /// unguarded, then the sample under `sample_guard`.
 fn guarded_split_handle(between: Option<Op>, sample_guard: Pred) -> Vec<(Op, Pred)> {
     let load_guard = Pred {
@@ -1099,8 +1098,8 @@ fn two_handles_keyed_by_one_first_word_are_refused() {
     );
 }
 
-/// Pokémon Legends: Z-A's compute kernels set the address pair again in each `ssy` region;
-/// an earlier region's `sync` returns to its own target, not to the load after the next region.
+/// The address pair is set again in each `ssy` region; an earlier region's `sync` returns to
+/// its own target, not to the load after the next region.
 #[test]
 fn a_global_load_after_two_sync_regions_reads_the_descriptor_set_in_the_last() {
     let mov = |dst, offset| Op::Mov {
@@ -1702,7 +1701,7 @@ fn shared_memory_and_barriers_are_refused_even_through_a_traced_descriptor() {
     }
 }
 
-/// Nintendo Switch Sports: a size-only texture query and an RZ-cleared offset.
+/// A size-only texture query and an RZ-cleared offset.
 #[test]
 fn a_size_query_alone_and_a_zeroed_offset_translate() {
     let txq = crate::isa::decode(0xdf48008180470800).op;
@@ -1785,7 +1784,7 @@ fn a_module_is_complete_enough_to_stand_on_its_own() {
 #[test]
 fn an_image_folds_into_as_few_overlapping_tiles_as_hold_it() {
     use crate::wgsl::Fold;
-    // Nintendo Switch Sports' glyph atlas under a browser's limits.
+    // A 32768x8192 atlas under a browser's limits.
     let atlas = Fold::of(32768, 8192, 256, false).expect("folds");
     assert_eq!((atlas.tile_rows, atlas.layers), (8192, 5));
     for row in [0, 8190, 8191, 16381, 16382, 32766] {
@@ -2224,8 +2223,8 @@ fn a_global_load_store_or_atomic_outside_its_buffer_reads_zero_and_changes_nothi
     assert!(atom.contains("if (word < arrayLength(&g0))"), "{atom}");
 }
 
-/// Persona 5 Royal's skinning builds each address into other registers and copies the pair
-/// into place; only an unconditional copy of an unchanged source counts.
+/// Each address is built into other registers and the pair copied into place; only an
+/// unconditional copy of an unchanged source counts.
 #[test]
 fn an_address_copied_into_place_still_reads_its_descriptor() {
     let iadd = |dst, a, offset, cin, cout| Op::Iadd {

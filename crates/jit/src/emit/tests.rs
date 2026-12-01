@@ -52,13 +52,17 @@ fn an_unwritable_op_refuses_the_whole_block() {
 }
 
 #[test]
-fn a_followed_branch_is_emitted() {
+fn a_followed_branch_adds_nothing_to_the_block() {
     use crate::ir::{Branch, Exit};
 
     let ops = vec![Op::Nop, Op::MovConst { rd: 0, val: 7 }];
     let exits = vec![Branch::new(0, Exit::Jump { target: 0x2000 })];
-    let b = Block::new(0x1000, ops, vec![0, 0], exits, None, vec![1]);
-    assert!(emit_block(&b, LAYOUT, true).is_ok());
+    let followed = Block::new(0x1000, ops.clone(), vec![0, 0], exits, None, vec![1]);
+    let straight = Block::new(0x1000, ops, vec![0, 0], Vec::new(), None, vec![1]);
+    assert_eq!(
+        emit_block(&followed, LAYOUT, true),
+        emit_block(&straight, LAYOUT, true)
+    );
 }
 
 #[test]
@@ -71,52 +75,132 @@ fn an_exit_past_the_body_refuses_rather_than_being_dropped() {
     assert_eq!(emit_block(&b, LAYOUT, true), Err(Refused::ControlFlow));
 }
 
+fn i32_const(v: u32) -> Vec<u8> {
+    let mut out = vec![0x41];
+    crate::wasm::sleb(&mut out, i64::from(v as i32));
+    out
+}
+
+fn contains(bytes: &[u8], want: &[u8]) -> bool {
+    bytes.windows(want.len()).any(|w| w == want)
+}
+
 #[test]
-fn every_conditional_branch_is_written() {
+fn every_conditional_branch_leaves_for_its_target_and_reads_its_operands() {
     use crate::ir::{Branch, Exit};
 
-    let branches = [
-        Exit::Cond {
-            cond: 0,
-            target: 0x2000,
-        },
-        Exit::Cbz {
-            rt: 3,
-            sf: true,
-            nz: false,
-            target: 0x2000,
-        },
-        Exit::Tbz {
-            rt: 3,
-            bit: 40,
-            nz: true,
-            target: 0x2000,
-        },
-        Exit::CmpImm {
-            rn: 3,
-            imm: 0x20,
-            carry: 1,
-            sf: false,
-            cond: 11,
-            target: 0x2000,
-        },
-        Exit::CmpReg {
-            rn: 3,
-            rm: 4,
-            carry: 1,
-            sf: true,
-            cond: 11,
-            target: 0x2000,
-        },
-    ];
-    for exit in branches {
+    let emitted = |exit: Exit| {
         // Ops before and after the branch.
         let ops = vec![Op::MovConst { rd: 0, val: 7 }, Op::Nop, Op::Nop];
-        let exits = vec![Branch::new(1, exit)];
-        let b = Block::new(0x1000, ops, vec![0; 3], exits, None, vec![1]);
+        let branch = Branch::new(1, exit);
+        let retired = branch.at + u32::from(branch.span);
+        let b = Block::new(0x1000, ops, vec![0; 3], vec![branch], None, vec![1]);
+        let bytes = emit_block(&b, LAYOUT, true).unwrap_or_else(|e| panic!("{exit:?}: {e:?}"));
         assert!(
-            emit_block(&b, LAYOUT, true).is_ok(),
-            "{exit:?} was not written out"
+            contains(&bytes, &i32_const(0x2000)),
+            "{exit:?} has no target"
+        );
+        assert!(
+            contains(&bytes, &i32_const(retired | LEFT)),
+            "{exit:?} does not leave having retired {retired}"
+        );
+        bytes
+    };
+    let pairs = [
+        (
+            Exit::Cond {
+                cond: 0,
+                target: 0x2000,
+            },
+            Exit::Cond {
+                cond: 1,
+                target: 0x2000,
+            },
+        ),
+        (
+            Exit::Cbz {
+                rt: 3,
+                sf: true,
+                nz: false,
+                target: 0x2000,
+            },
+            Exit::Cbz {
+                rt: 3,
+                sf: true,
+                nz: true,
+                target: 0x2000,
+            },
+        ),
+        (
+            Exit::Tbz {
+                rt: 3,
+                bit: 40,
+                nz: true,
+                target: 0x2000,
+            },
+            Exit::Tbz {
+                rt: 3,
+                bit: 40,
+                nz: false,
+                target: 0x2000,
+            },
+        ),
+        (
+            Exit::Tbz {
+                rt: 3,
+                bit: 40,
+                nz: true,
+                target: 0x2000,
+            },
+            Exit::Tbz {
+                rt: 3,
+                bit: 41,
+                nz: true,
+                target: 0x2000,
+            },
+        ),
+        (
+            Exit::CmpImm {
+                rn: 3,
+                imm: 0x20,
+                carry: 1,
+                sf: false,
+                cond: 11,
+                target: 0x2000,
+            },
+            Exit::CmpImm {
+                rn: 3,
+                imm: 0x20,
+                carry: 1,
+                sf: false,
+                cond: 10,
+                target: 0x2000,
+            },
+        ),
+        (
+            Exit::CmpReg {
+                rn: 3,
+                rm: 4,
+                carry: 1,
+                sf: true,
+                cond: 11,
+                target: 0x2000,
+            },
+            Exit::CmpReg {
+                rn: 3,
+                rm: 4,
+                carry: 1,
+                sf: true,
+                cond: 10,
+                target: 0x2000,
+            },
+        ),
+    ];
+    for (exit, other) in pairs {
+        assert_ne!(
+            emitted(exit),
+            emitted(other),
+            "{exit:?} and {other:?} emit alike"
         );
     }
 }
@@ -147,11 +231,8 @@ fn a_fused_compare_retires_the_pair() {
         vec![1],
     );
     let bytes = emit_block(&b, LAYOUT, true).expect("a fused compare is written");
-    // `2 | LEFT` as the signed LEB128 `i32.const` operand.
-    let mut want = Vec::new();
-    crate::wasm::sleb(&mut want, i64::from((2u32 | LEFT) as i32));
     assert!(
-        bytes.windows(want.len()).any(|w| w == want),
+        contains(&bytes, &i32_const(2 | LEFT)),
         "the leave does not report the pair"
     );
 }

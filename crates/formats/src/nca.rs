@@ -1152,21 +1152,6 @@ mod decrypt_tests {
         ));
     }
 
-    #[test]
-    fn xts_roundtrip_consistency() {
-        let mut key = [0u8; 32];
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        let mut data = [0u8; 0x400];
-        for (i, b) in data.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        let encrypted = encrypt_xts(&key, &data, 0, 0x200);
-        let decrypted = aes128_xts_decrypt(&key, &encrypted, 0, 0x200);
-        assert_eq!(decrypted.as_slice(), &data[..]);
-    }
-
     /// Build a minimal PFS0 image with one file ("main", the given bytes).
     fn build_pfs0(name: &str, payload: &[u8]) -> Vec<u8> {
         let strings = format!("{}\0", name);

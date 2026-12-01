@@ -110,12 +110,18 @@ fn the_one_operand_arithmetic() {
 /// `VABS` and `VNEG` only touch the sign bit, including on NaN.
 #[test]
 fn abs_and_neg_move_the_sign_bit_of_a_nan() {
-    let nan = 0xFFC0_0000u32; // a negative quiet NaN
+    let nan = 0xFFC0_1234u32; // a negative quiet NaN with a payload
     let cpu = with_singles(f32::from_bits(nan), 0.0, &[0xEEF0_1AC0, 0xEE11_3A90]);
     assert_eq!(
         r(&cpu, 3),
-        0x7FC0_0000,
+        0x7FC0_1234,
         "vabs cleared the sign and kept the payload"
+    );
+    let cpu = with_singles(f32::from_bits(nan), 0.0, &[0xEEF1_1A40, 0xEE11_3A90]);
+    assert_eq!(
+        r(&cpu, 3),
+        0x7FC0_1234,
+        "vneg flipped the sign and kept the payload"
     );
 }
 
@@ -222,22 +228,34 @@ fn the_loads_and_stores_move_singles_and_doubles() {
     assert_eq!((r(&cpu, 2), r(&cpu, 3)), (0x1111_1111, 0x2222_2222));
 }
 
-/// `vpush {d0-d7}` is the first VFP instruction Mario Kart 8 Deluxe's `rtld` reaches.
 #[test]
 fn vpush_and_vpop_round_trip_eight_doubles() {
     let mut code: Vec<u32> = Vec::new();
-    // Fill d0 with a known value, push the bank, clobber d0, pop it back.
+    // Fill d0 and d7, push the bank, clobber both, pop them back.
     code.extend_from_slice(&load(1, 0xAAAA_AAAA));
     code.extend_from_slice(&load(2, 0xBBBB_BBBB));
     code.push(0xEC42_1B10); // vmov d0, r1, r2
+    code.extend_from_slice(&load(1, 0xCCCC_CCCC));
+    code.extend_from_slice(&load(2, 0xDDDD_DDDD));
+    code.push(0xEC42_1B17); // vmov d7, r1, r2
     code.push(0xED2D_0B10); // vpush {d0-d7}
     code.extend_from_slice(&load(1, 0));
     code.extend_from_slice(&load(2, 0));
     code.push(0xEC42_1B10); // vmov d0, r1, r2  -- clobber
+    code.push(0xEC42_1B17); // vmov d7, r1, r2  -- clobber
     code.push(0xECBD_0B10); // vpop {d0-d7}
     code.push(0xEC53_2B10); // vmov r2, r3, d0
+    code.push(0xEC55_4B17); // vmov r4, r5, d7
     let cpu = run(&code);
     assert_eq!((r(&cpu, 2), r(&cpu, 3)), (0xAAAA_AAAA, 0xBBBB_BBBB));
+    assert_eq!((r(&cpu, 4), r(&cpu, 5)), (0xCCCC_CCCC, 0xDDDD_DDDD));
+    let pushed = |at: u64| cpu.mem.read_u64(at).unwrap();
+    assert_eq!(pushed(0x8FC0), 0xBBBB_BBBB_AAAA_AAAA, "d0 at the new sp");
+    assert_eq!(
+        pushed(0x8FF8),
+        0xDDDD_DDDD_CCCC_CCCC,
+        "d7 just below the old sp"
+    );
     assert_eq!(cpu.sp(), 0x9000, "the stack came back to where it started");
 }
 
@@ -250,8 +268,7 @@ fn a_block_transfer_writes_its_base_back() {
     assert_eq!(r(&cpu, 0), SCRATCH + 16, "two doubles is sixteen bytes");
 }
 
-/// Mario Kart 8 Deluxe restores `d14-d15` with `vldmia sp`; P and W clear with U set
-/// is a block transfer, not the core-pair `vmov` that would write `sp`.
+/// `vldmia sp` with P and W clear and U set is a block transfer, not the core-pair `vmov` that would write `sp`.
 #[test]
 fn an_increment_after_transfer_without_writeback_leaves_its_base() {
     let mut code: Vec<u32> = Vec::new();

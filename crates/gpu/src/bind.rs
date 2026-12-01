@@ -1007,7 +1007,7 @@ impl Gpu {
     /// Upload a texture, then copy the held layers over it. When the held layers are the whole
     /// texture, guest memory is not read and the copy is kept until a source is written: a
     /// title samples one shadow map in hundreds of draws. A kept copy whose sources were only
-    /// written or added to takes just those layers: Breath of the Wild draws an array layer by
+    /// written or added to takes just those layers: a title draws an array layer by
     /// layer, sampling it after every draw. A `feedback` draw, which renders to a surface it
     /// samples, is promised what earlier draws rendered only past a texture barrier, so until
     /// one it samples the kept copy as it is rather than ending the pass to update it.
@@ -1026,7 +1026,7 @@ impl Gpu {
         };
         // A 16-bit shadow map is copied together only from 16-bit layers, every one held; beside
         // others they are drawn into the float map the rest fill, which holds their depths
-        // exactly. Tears of the Kingdom holds some of its four cascades on the device.
+        // exactly. A title holds some of its four cascades on the device.
         let whole_sixteen =
             held.len() == upload.layers.max(1) as usize && held.iter().all(|(_, s)| sixteen(s));
         let drawn: Vec<(u32, HeldLayer)>;

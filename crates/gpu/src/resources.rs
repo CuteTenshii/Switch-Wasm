@@ -491,7 +491,7 @@ impl Gpu {
                 return Some((offset, size));
             }
         }
-        // Frames repeat their constants: Breath of the Wild's draws placed 3.9 GiB of them, 97%
+        // Frames repeat their constants: a title's draws placed 3.9 GiB of them, 97%
         // the same bytes placed before. The arena keeps them across submits, found by content.
         let print = bytes_fingerprint(bytes);
         if let Some(&offset) = self.placed_constants.get(&print) {

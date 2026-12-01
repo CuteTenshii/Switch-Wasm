@@ -148,7 +148,7 @@ fn each_motor_keeps_its_own_vibration() {
 
 #[test]
 fn a_batch_of_vibration_values_plays_on_the_pad_there_is() {
-    // SendVibrationValues(aruid, handles[], values[]) as Just Dance sends it: every player's
+    // SendVibrationValues(aruid, handles[], values[]) with every player's
     // Joy-Con motors, the absent players' at zero after player 1's.
     const HANDLES: u32 = 0x2_0000;
     const VALUES: u32 = 0x2_1000;

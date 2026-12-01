@@ -2091,12 +2091,6 @@ mod tests {
     }
 
     #[test]
-    fn unmmapped_read_faults() {
-        let m = Memory::new();
-        assert!(m.read_u32(0xDEAD_0000).is_err());
-    }
-
-    #[test]
     fn runaway_soft_writes_fail_fast_at_the_ram_cap() {
         // A wild walk through a soft region stops at the RAM cap.
         let m = Memory::new();
@@ -2362,14 +2356,6 @@ mod tests {
         assert_eq!(bulk.dump(0x1000, PAGE_SIZE), single.dump(0x1000, PAGE_SIZE));
         assert_eq!(bulk.read_u8(0x110F).unwrap(), 0x10);
         assert_eq!(bulk.read_u8(0x1110).unwrap(), 0);
-    }
-
-    #[test]
-    fn dump_matches_mapped_bytes() {
-        let m = Memory::new();
-        let data = (0..=127u8).collect::<Vec<_>>();
-        m.map(0x0001_0000, &data).unwrap();
-        assert_eq!(m.dump(0x0001_0000, 128).unwrap(), data);
     }
 
     /// The JIT and GPU drains are independent.

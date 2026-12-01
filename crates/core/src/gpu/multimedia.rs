@@ -1170,7 +1170,7 @@ mod tests {
         let stream = [
             0x1000_0000 | (THI_METHOD0 << 16) | 2,
             NVDEC_EXECUTE,
-            0,
+            0x100,
             0x4000_0000 | (THI_INCR_SYNCPT << 16) | syncpt,
         ];
         for (i, word) in stream.iter().enumerate() {
@@ -1208,7 +1208,7 @@ mod tests {
         );
         let channel = video.channel(id).unwrap();
         assert_eq!(channel.executes, 1);
-        assert_eq!(channel.method(NVDEC_EXECUTE), 0);
+        assert_eq!(channel.method(NVDEC_EXECUTE), 0x100);
     }
 
     type Shared<T> = std::rc::Rc<std::cell::RefCell<Vec<T>>>;

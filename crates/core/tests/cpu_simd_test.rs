@@ -26,8 +26,8 @@ fn simd_dup_umov_and_q_store() {
 
 #[test]
 fn simd_three_same_add_sub_compare() {
-    // dup v0.16b, w1 (0x5a) ; dup v1.16b, w2 (0x3d) ; sub v2.4s, v0.4s, v1.4s
-    // → lanes of 0x5a5a5a5a - 0x3d3d3d3d ; mov x3, v2.d[0]
+    // dup v0.16b, w1 (0x01) ; dup v1.16b, w2 (0x02) ; sub v2.4s, v0.4s, v1.4s
+    // → lanes of 0x01010101 - 0x02020202, borrowing inside each lane ; mov x3, v2.d[0]
     let code = [
         dup16(0, 1),
         dup16(1, 2),
@@ -36,13 +36,13 @@ fn simd_three_same_add_sub_compare() {
         nop(),
     ];
     let mut cpu = cpu_at(0x1000);
-    cpu.set_reg(1, 0x5a);
-    cpu.set_reg(2, 0x3d);
+    cpu.set_reg(1, 0x01);
+    cpu.set_reg(2, 0x02);
     cpu.set_reg(3, 0xA5A5);
     cpu.set_vreg(2, u128::MAX);
     let cpu = run_program(cpu, 0x1000, &code);
-    assert_eq!(cpu.read_vreg(2), 0x1d1d1d1d_1d1d1d1d_1d1d1d1d_1d1d1d1d);
-    assert_eq!(cpu.read_x(3), 0x1d1d1d1d_1d1d1d1d);
+    assert_eq!(cpu.read_vreg(2), 0xfefefeff_fefefeff_fefefeff_fefefeff);
+    assert_eq!(cpu.read_x(3), 0xfefefeff_fefefeff);
 
     // cmeq v4.16b, v0.16b, v1.16b → all-ones since equal ; mov x5, v4.d[0]
     let code = [
@@ -57,8 +57,14 @@ fn simd_three_same_add_sub_compare() {
     cpu.set_reg(2, 0x3d);
     let cpu = run_program(cpu, 0x1000, &code);
     assert_eq!(cpu.read_x(5), u64::MAX);
+    let mut cpu = cpu_at(0x1000);
+    cpu.set_reg(1, 0x3d);
+    cpu.set_reg(2, 0x3e);
+    let cpu = run_program(cpu, 0x1000, &code);
+    assert_eq!(cpu.read_x(5), 0, "unequal bytes compare false");
 
-    // uhadd v6.16b, v0.16b, v1.16b with unequal bytes (1 + 3) >> 1 = 2
+    // uhadd v6.16b, v0.16b, v1.16b: (0xff + 0xfe) >> 1 = 0xfe, truncating and without
+    // losing the ninth bit of the sum
     let code = [
         dup16(0, 1),
         dup16(1, 2),
@@ -67,10 +73,10 @@ fn simd_three_same_add_sub_compare() {
         nop(),
     ];
     let mut cpu = cpu_at(0x1000);
-    cpu.set_reg(1, 1);
-    cpu.set_reg(2, 3);
+    cpu.set_reg(1, 0xff);
+    cpu.set_reg(2, 0xfe);
     let cpu = run_program(cpu, 0x1000, &code);
-    assert_eq!(cpu.read_x(7), 0x0202_0202_0202_0202);
+    assert_eq!(cpu.read_x(7), 0xfefe_fefe_fefe_fefe);
 }
 
 #[test]
@@ -407,18 +413,19 @@ fn scalar_cmge_with_zero_masks_predicate() {
 fn simd_multiply_and_multiply_accumulate() {
     // `mul v26.4s, v26.4s, v28.4s` = 0x4ebc9f5a.
     let mut cpu = cpu_at(0x1000);
-    cpu.set_vreg(26, 0x0000_0002_0000_0003_0000_0004_0000_0005);
-    cpu.set_vreg(28, 0x0000_0002_0000_0002_0000_0002_0000_0002);
+    // Products that carry across bytes and halfwords, and one that wraps past 32 bits.
+    cpu.set_vreg(26, 0xFFFF_FFFF_0000_0005_8000_0001_0001_0203);
+    cpu.set_vreg(28, 0xFFFF_FFFF_0000_0003_0000_0002_0000_0101);
     let cpu = run_program(cpu, 0x1000, &[0x4ebc_9f5a, nop()]);
-    assert_eq!(cpu.read_vreg(26), 0x0000_0004_0000_0006_0000_0008_0000_000A);
+    assert_eq!(cpu.read_vreg(26), 0x0000_0001_0000_000F_0000_0002_0103_0503);
 
     // `mla v0.4s, v1.4s, v2.4s` = 0x4ea29420 accumulates into Vd.
     let mut cpu = cpu_at(0x1000);
-    cpu.set_vreg(0, 0x0000_0001_0000_0001_0000_0001_0000_0001);
-    cpu.set_vreg(1, 0x0000_0002_0000_0002_0000_0002_0000_0002);
-    cpu.set_vreg(2, 0x0000_0003_0000_0003_0000_0003_0000_0003);
+    cpu.set_vreg(0, 0x0000_0000_0000_0010_FFFF_FFFF_0000_0001);
+    cpu.set_vreg(1, 0x0000_0007_0000_0100_0000_0001_0001_0203);
+    cpu.set_vreg(2, 0x0000_0009_0000_0100_0000_0001_0000_0101);
     let cpu = run_program(cpu, 0x1000, &[0x4ea2_9420, nop()]);
-    assert_eq!(cpu.read_vreg(0), 0x0000_0007_0000_0007_0000_0007_0000_0007);
+    assert_eq!(cpu.read_vreg(0), 0x0000_003F_0001_0010_0000_0000_0103_0504);
 }
 
 #[test]
@@ -840,6 +847,16 @@ fn simd_scalar_compares_and_add_sub_on_a_doubleword() {
     assert_eq!(cpu.read_vreg(12), u128::from(ONES), "cmhs: unsigned");
     assert_eq!(cpu.read_vreg(15), 1, "add wraps");
     assert_eq!(cpu.read_vreg(18), u128::from(ONES), "sub: 5 - 6 wraps");
+
+    let mut cpu = cpu_at(0x1000);
+    map_code(&mut cpu, 0x1000, &code[..2]);
+    cpu.set_vreg(19, 5);
+    cpu.set_vreg(4, 6);
+    cpu.set_vreg(1, 0b1010);
+    cpu.set_vreg(2, 0b0010);
+    cpu.run(2).unwrap();
+    assert_eq!(cpu.read_vreg(4), 0, "cmeq: unequal");
+    assert_eq!(cpu.read_vreg(0), u128::from(ONES), "cmtst: a bit in common");
 }
 
 #[test]

@@ -338,8 +338,8 @@ fn xts_mul_x(tweak: &mut [u8; 16]) {
     }
 }
 
-/// AES-128-XTS decrypt with a 32-byte key. Nintendo's tweak puts the little-endian
-/// sector number in the high 8 bytes.
+/// AES-128-XTS decrypt with a 32-byte key. Nintendo's tweak is the sector number as a
+/// big-endian 128-bit value.
 pub fn aes128_xts_decrypt(key: &[u8; 32], data: &[u8], sector: u64, sector_size: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for (s, chunk) in (sector..).zip(data.chunks(sector_size)) {
@@ -541,6 +541,18 @@ mod tests {
         aes128_xts_decrypt_sector(&key, &ct, &tweak, &mut out);
         let exp: Vec<u8> = (0..32u8).collect();
         assert_eq!(out, exp);
+    }
+
+    #[test]
+    fn xts_sectors_take_a_big_endian_tweak() {
+        // Sectors 0x1ff and 0x200 of 32 bytes, checked against OpenSSL's EVP_aes_128_xts.
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let ct = hex_vec(
+            "de951b26a160332ffcc539c16f3d49f800bf022fdb3dc18aac489f23472741b7\
+             f63f5978df20cdcf278d12874ad5b25e59fbe465b56509eba281b3ea3eacaa90",
+        );
+        let pt: Vec<u8> = (0..64u8).collect();
+        assert_eq!(aes128_xts_decrypt(&key, &ct, 0x1ff, 32), pt);
     }
 
     #[test]

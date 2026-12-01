@@ -176,10 +176,20 @@ mod tests {
 
     #[test]
     fn the_gyro_is_scaled_to_revolutions_per_second() {
-        let spin = [0, 0, 0, 0, 0, 15335];
-        let [(_, gyro), ..] =
-            samples(&report([spin; 3]), Kind::Left, &Calibration::default()).unwrap();
-        assert!((gyro[2] - 936.0 / 360.0).abs() < 1e-5, "{gyro:?}");
+        let mut cal = Calibration::default();
+        cal.gyro[2] = Axis {
+            offset: 100.0,
+            scale: 13471.0,
+        };
+        let gyro_of =
+            |z: i16| samples(&report([[0, 0, 0, 0, 0, z]; 3]), Kind::Left, &cal).unwrap()[0].1;
+        // The scale reads 936 degrees per second over the offset: 2.6 turns.
+        assert!(
+            (gyro_of(13471)[2] - 2.6).abs() < 1e-5,
+            "{:?}",
+            gyro_of(13471)
+        );
+        assert_eq!(gyro_of(100), [0.0; 3]);
     }
 
     #[test]
@@ -207,6 +217,7 @@ mod tests {
     #[test]
     fn only_controllers_with_an_imu_are_recognised() {
         assert_eq!(Kind::from_product(0x2006), Some(Kind::Left));
+        assert_eq!(Kind::from_product(0x2007), Some(Kind::Right));
         assert_eq!(Kind::from_product(0x2009), Some(Kind::Pro));
         assert_eq!(Kind::from_product(0x200e), None);
     }

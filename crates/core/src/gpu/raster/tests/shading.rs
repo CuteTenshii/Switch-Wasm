@@ -56,15 +56,23 @@ fn three_vertex_colours_interpolate_correctly_at_a_known_interior_point() {
 
 #[test]
 fn depth_test_passes_matches_gl_comparison_op() {
-    assert!(!depth_test_passes(0x0200, 0.1, 0.5)); // Never
-    assert!(depth_test_passes(0x0201, 0.1, 0.5)); // Less
-    assert!(!depth_test_passes(0x0201, 0.5, 0.5));
-    assert!(depth_test_passes(0x0202, 0.5, 0.5)); // Equal
-    assert!(depth_test_passes(0x0203, 0.5, 0.5)); // Lequal
-    assert!(depth_test_passes(0x0204, 0.6, 0.5)); // Greater
-    assert!(depth_test_passes(0x0205, 0.6, 0.5)); // NotEqual
-    assert!(depth_test_passes(0x0206, 0.5, 0.5)); // Gequal
-    assert!(depth_test_passes(0x0207, 0.9, 0.1)); // Always
+    // Whether a nearer, an equal and a farther depth pass, in GL order from Never to Always.
+    let table = [
+        [false, false, false],
+        [true, false, false],
+        [false, true, false],
+        [true, true, false],
+        [false, false, true],
+        [true, false, true],
+        [false, true, true],
+        [true, true, true],
+    ];
+    for (i, want) in (0u32..).zip(table) {
+        for func in [0x0200 + i, 1 + i] {
+            let got = [0.4, 0.5, 0.6].map(|new| depth_test_passes(func, new, 0.5));
+            assert_eq!(got, want, "func {func:#x}");
+        }
+    }
 }
 
 #[test]
@@ -590,7 +598,7 @@ fn depth_test_keeps_the_nearer_of_two_overlapping_triangles() {
 }
 
 /// Min and max compare the source and destination as they are: GL, D3D and the hardware all
-/// ignore the factors, which Breath of the Wild leaves at source alpha beside a min.
+/// ignore the factors, even source alpha beside a min.
 #[test]
 fn min_and_max_ignore_the_blend_factors() {
     let min = BlendTarget {

@@ -185,7 +185,7 @@ impl Gpu {
             Some(other) if other.target == *target => *other,
             earlier => {
                 // A third size: the one before last may hold texels neither of the others does,
-                // so the two are merged rather than it dropped. Tears of the Kingdom crops its
+                // so the two are merged rather than it dropped. A title crops its
                 // 384x376 shadow cascade to 384x360 and then to 320x180.
                 if let Some(earlier) = earlier {
                     old.other = Some(earlier);
@@ -222,7 +222,7 @@ impl Gpu {
     /// A depth surface held as crops narrower colour targets drew it at, sampled at a larger
     /// size with the same rows, is held at that size instead: the crop already held at it or
     /// one that holds it, or guest memory with the crops drawn over its corner, the current one
-    /// last. Each layer of an array is its own surface: Tears of the Kingdom's post-processing
+    /// last. Each layer of an array is its own surface: a title's post-processing
     /// draws beside the last shadow cascade still bound, so that layer alone is held cropped.
     pub(super) fn hold_at_sampled_size(
         &mut self,
@@ -419,7 +419,7 @@ impl Gpu {
 
     /// Ask for a surface back without waiting, and stop holding it; [`Gpu::flush`] collects it.
     /// A surface the guest rebinds goes back at once rather than at the next `submit_frame`,
-    /// which a frame shown on the device skips: Breath of the Wild rebinds its G-buffer memory
+    /// which a frame shown on the device skips: a title rebinds its G-buffer memory
     /// every frame, and the textures waiting ran the GPU out of memory.
     pub(super) fn ask_for(&mut self, held: Held) {
         // Retired surfaces under it are older, so they land first.
@@ -429,7 +429,7 @@ impl Gpu {
     }
 
     /// Stop holding a surface the guest rebound or overlapped and keep its texture, rather than
-    /// reading it back: Breath of the Wild cycles its render targets through the same memory
+    /// reading it back: a title cycles its render targets through the same memory
     /// every frame, and reading each back was most of what its frames waited on in a browser.
     /// Held again as the same surface, it comes back as it was ([`Gpu::resurrect`]); anything
     /// reading its memory sends it back first ([`Gpu::settle_retired_where`]), and so does a
@@ -610,7 +610,7 @@ impl Gpu {
         // A cropped target takes the left of each row.
         let values = target.read_depth(ctx, target.width)?;
         // The guest's 16-bit values are the texels as they are. A pass, a staging image twice the
-        // size and a submit for each were most of what Breath of the Wild uploaded.
+        // size and a submit for each were most of what a title uploaded.
         if kind == DepthKind::Unorm16 {
             self.queue.write_texture(
                 texture.as_image_copy(),

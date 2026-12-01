@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_jump_table_naming_one_arm_twice_lists_it_once() {
-        // Tears of the Kingdom's shaders have such tables; two `case 1992u` arms failed naga.
+        // Two `case 1992u` arms fail naga.
         let (bytes, _) = brx_switch_fixture();
         let program = decode_with_table(&bytes, [0x338, 0x338, 0x350]).unwrap();
         assert_eq!(program.indirect.get(&0x330), Some(&vec![0x338, 0x350]));

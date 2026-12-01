@@ -767,7 +767,10 @@ mod tests {
             let got = rsqrt_estimate_bits(u64::from(input.to_bits()), 32) as u32;
             assert_eq!(got, expected, "frsqrte {input}: {got:#010x}");
         }
-        assert_eq!(rsqrt_estimate_bits((-1.0f64).to_bits(), 64) >> 63, 0);
+        assert_eq!(
+            rsqrt_estimate_bits((-1.0f64).to_bits(), 64),
+            0x7FF8_0000_0000_0000
+        );
     }
 
     #[test]

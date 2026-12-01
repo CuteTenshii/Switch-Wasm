@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     /// Min and max ignore the factors, and WebGPU refuses a pipeline that names any but one
-    /// beside them: Breath of the Wild leaves source alpha beside a min.
+    /// beside them, such as source alpha beside a min.
     #[test]
     fn a_min_or_max_blend_takes_one_for_both_factors() {
         let target = crate::gpu::engine::threed::BlendTarget {
@@ -1047,8 +1047,8 @@ mod tests {
         );
     }
 
-    /// Breath of the Wild's `R16G16B16A16_UNORM` probes blend a constant alpha against its
-    /// complement, which a float stand-in can do without the clamp.
+    /// An `R16G16B16A16_UNORM` target blending a constant alpha against its complement, which a
+    /// float stand-in can do without the clamp.
     #[test]
     fn a_constant_mix_stays_in_range_while_its_constant_does() {
         use BlendFactor::*;
@@ -1278,7 +1278,7 @@ mod tests {
         for (d3d, gl) in (1..=8u32).zip(0x0200..=0x0207u32) {
             assert_eq!(of(d3d), of(gl), "D3D {d3d} against GL {gl:#x}");
         }
-        assert_eq!(of(4), Compare::LessEqual, "the one Just Dance 2019 sends");
+        assert_eq!(of(4), Compare::LessEqual);
         assert_eq!(of(0x0203), Compare::LessEqual);
 
         let on = DepthState {

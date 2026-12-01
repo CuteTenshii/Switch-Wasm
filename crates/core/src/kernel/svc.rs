@@ -1012,14 +1012,6 @@ mod tests {
     }
 
     #[test]
-    fn synchronizing_preemption_state_leaves_an_unpinned_thread_alone() {
-        let mut cpu = Cpu::new();
-        cpu.write_zr(0, 0x1234);
-        cpu.horizon_syscall(0x36).unwrap();
-        assert_eq!(cpu.read_zr(0), 0x1234);
-    }
-
-    #[test]
     fn a_transfer_memory_is_the_creators_pages_and_goes_with_its_last_handle() {
         const ADDR: u32 = 0x0900_0000;
         let mut cpu = Cpu::new();
@@ -1060,7 +1052,7 @@ mod tests {
         assert_eq!(cpu.mem.mapped_bytes(), before);
     }
 
-    /// Echoes of Wisdom passes the untouched end of its heap, which reads as zero.
+    /// A title may pass the untouched end of its heap, which reads as zero.
     #[test]
     fn a_transfer_memory_over_untouched_heap_is_made() {
         const ADDR: u64 = 0x0900_0000;

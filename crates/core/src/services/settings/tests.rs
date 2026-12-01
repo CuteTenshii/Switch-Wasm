@@ -354,6 +354,7 @@ fn settings_that_were_never_stored_keep_their_defaults() {
     // A block from an older build restores the missing settings as defaults.
     let settings = super::SystemSettings {
         color_set: 1,
+        panel_crc_mode: 1,
         ..Default::default()
     };
     let mut stored = settings.serialize();
@@ -363,11 +364,7 @@ fn settings_that_were_never_stored_keep_their_defaults() {
     assert!(parsed.fallbacks.is_empty(), "{:?}", parsed.fallbacks);
     let read = parsed.settings;
     assert_eq!(read.color_set, 1, "what was stored");
-    assert_eq!(
-        read.panel_crc_mode,
-        super::SystemSettings::default().panel_crc_mode,
-        "and the default for what was not"
-    );
+    assert_eq!(read.panel_crc_mode, 0, "and the default for what was not");
 
     // Bytes this build did not write are not a settings block at all.
     assert!(super::SystemSettings::parse(b"not a settings block").is_err());

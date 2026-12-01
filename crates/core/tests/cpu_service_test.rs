@@ -309,6 +309,11 @@ fn caps_a_reports_a_mounted_empty_album() {
     for cmd in [0u32, 1, 100, 101] {
         ipc_request_plain(&mut cpu, CAPS, cmd, &0u8.to_le_bytes());
         assert_eq!(
+            cpu.mem.read_u32(tls + 0x10).unwrap(),
+            0x4F43_4653,
+            "caps:a {cmd} was answered with SFCO"
+        );
+        assert_eq!(
             cpu.mem.read_u32(tls + 0x18).unwrap(),
             0,
             "caps:a {cmd} failed"

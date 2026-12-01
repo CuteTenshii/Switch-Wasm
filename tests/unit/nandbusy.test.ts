@@ -3,21 +3,21 @@ import { bootRefusal, nandBusy, nandOperation, onNandBusy } from '../../web/main
 
 describe('nandOperation', () => {
   test('refuses a boot only while an operation runs', async () => {
-    expect(bootRefusal('Minecraft')).toBeNull();
+    expect(bootRefusal('Test Title')).toBeNull();
     let release = (): void => {};
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     const running = nandOperation('Registering system data archives and applets', () => held);
     expect(nandBusy()).toBe('Registering system data archives and applets');
-    expect(bootRefusal('Minecraft')).toBe(
-      'Minecraft was not started: registering system data archives and applets is still'
+    expect(bootRefusal('Test Title')).toBe(
+      'Test Title was not started: registering system data archives and applets is still'
       + ' running on the NAND. Start it again once that ends.',
     );
     release();
     await running;
     expect(nandBusy()).toBeNull();
-    expect(bootRefusal('Minecraft')).toBeNull();
+    expect(bootRefusal('Test Title')).toBeNull();
   });
 
   test('stays busy until every nested operation ends', async () => {

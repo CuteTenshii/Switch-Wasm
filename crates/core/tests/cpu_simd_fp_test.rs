@@ -32,9 +32,14 @@ fn scalar_fp_fcvtzs() {
     // a fixed 1; rmode is bits[20:19], opcode bits[18:16].
     let code = [0x1e22_0020u32, 0x1e38_0002, nop()];
     let mut cpu = cpu_at(0x1000);
-    cpu.set_reg(1, 1000);
+    cpu.set_reg(1, 0xFFFF_FC18); // -1000
     let cpu = run_program(cpu, 0x1000, &code);
-    assert_eq!(cpu.read_x(2), 1000);
+    assert_eq!(
+        cpu.read_vreg(0),
+        0xC47A_0000,
+        "s0 is -1000.0, converted as signed"
+    );
+    assert_eq!(cpu.read_x(2), 0xFFFF_FC18, "and back to -1000 in w2");
 }
 
 #[test]

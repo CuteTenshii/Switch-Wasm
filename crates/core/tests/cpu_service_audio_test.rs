@@ -114,7 +114,7 @@ fn audout_plays_the_buffers_the_guest_hands_it() {
         0,
         "the played buffer did not fire"
     );
-    // `nn::os` takes a wake only if its reset finds the signal; Just Dance 2019 waited forever.
+    // `nn::os` takes a wake only if its reset finds the signal.
     assert_eq!(
         reset_signal(&mut cpu, event),
         0,
@@ -830,7 +830,7 @@ fn take_frame_wakes(cpu: &mut Cpu, event: u32) -> u64 {
 
 #[test]
 fn audren_frames_that_come_due_together_each_get_a_wake() {
-    // Just Dance 2017 mixes one frame per wake; one wake for three frames slowed its music.
+    // A guest that mixes one frame per wake needs a wake for each frame that came due.
     let (mut cpu, event) = renderer_with_frame_event();
     cpu.cycles += AUDREN_FRAME_CYCLES * 3;
     assert_eq!(take_frame_wakes(&mut cpu, event), 3);

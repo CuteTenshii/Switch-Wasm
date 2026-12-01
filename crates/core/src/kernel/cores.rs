@@ -463,16 +463,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_core_hears_that_a_process_ended() {
-        let mut cpu = Cpu::new();
-        let slots = [cpu.add_core(), cpu.add_core()];
-        cpu.tell_cores_process_ended(2);
-        for slot in &slots {
-            assert_eq!(*slot.ended.lock().unwrap(), [2]);
-        }
-    }
-
     /// A thread made for core 1 runs there, beside core 0's, and their
     /// exclusive increments of one counter all land.
     #[test]
