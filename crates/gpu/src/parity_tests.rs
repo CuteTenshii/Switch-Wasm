@@ -6760,3 +6760,83 @@ fn a_wider_texture_over_a_held_target_reads_the_targets_texels_where_they_lie() 
         assert_eq!(got, want, "target layout {target_layout:#x}");
     }
 }
+
+/// A `BC3` texture over a held `RGBA32_UINT` target of one texel a block, as a title packs
+/// blocks it compressed on the device, samples the target's words as its blocks.
+#[test]
+fn a_compressed_texture_over_a_held_integer_target_reads_its_words_as_blocks() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    const BLOCKS_WIDE: u32 = testing::TARGET_WIDTH / 4;
+    const BLOCKS_HIGH: u32 = testing::TARGET_HEIGHT / 4;
+    // Opaque red, every float a normal one; the alpha indices pick a0 or a1, both 0xff.
+    let block = [0x1240_ffff_u32, 0, 0xf800_f800, 0];
+    let build = |gpu: Option<&mut dyn Renderer>| {
+        let mut h = Harness::with_fragment_shader(testing::bindless_fragment_shader());
+        h.bindless_texture();
+        let (tic, target) = (h.base + 0x1400 + 32, h.base);
+        h.engine.regs.set(0x202, BLOCKS_WIDE * 16);
+        h.engine.regs.set(0x203, BLOCKS_HIGH);
+        h.engine.regs.set(0x204, 0xC2);
+        h.engine.regs.set(0x300, BLOCKS_WIDE << 16);
+        h.engine.regs.set(0x301, BLOCKS_HIGH << 16);
+        let identity = (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
+        let mut ctx = h.ctx();
+        for (word, value) in [
+            (
+                0,
+                0x26 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | identity,
+            ),
+            (1, target as u32),
+            (2, (target >> 32) as u32 | (2 << 21)),
+            (3, BLOCKS_WIDE * 16 / 32),
+            (4, (testing::TARGET_WIDTH - 1) | (1 << 23)),
+            (5, testing::TARGET_HEIGHT - 1),
+        ] {
+            ctx.write_u32(tic + word * 4, value).unwrap();
+        }
+        h.write_vertex(0, [-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]);
+        h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+        h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+        let mut software = Software;
+        let renderer: &mut dyn Renderer = match gpu {
+            Some(gpu) => gpu,
+            None => &mut software,
+        };
+        for (i, word) in block.into_iter().enumerate() {
+            h.engine.regs.set(0x360 + i as u32, word);
+        }
+        h.clear_with(renderer, [true; 4]).expect("the clear");
+        let drawn = h.base + 0x3800;
+        h.engine.regs.set(0x200, (drawn >> 32) as u32);
+        h.engine.regs.set(0x201, drawn as u32);
+        h.engine.regs.set(0x202, testing::TARGET_WIDTH * 4);
+        h.engine.regs.set(0x203, testing::TARGET_HEIGHT);
+        h.engine.regs.set(0x204, 0xD5);
+        h.engine.regs.set(0x300, testing::TARGET_WIDTH << 16);
+        h.engine.regs.set(0x301, testing::TARGET_HEIGHT << 16);
+        h.draw_with(renderer).expect("the draw");
+        h.flush_with(renderer);
+        let ctx = h.ctx();
+        (0..testing::TARGET_WIDTH * testing::TARGET_HEIGHT)
+            .map(|i| ctx.read_u32(drawn + u64::from(i) * 4).unwrap())
+            .collect::<Vec<u32>>()
+    };
+    let want = build(None);
+    assert!(
+        want.contains(&0xff00_00ff),
+        "the blocks' red was not sampled: {want:x?}"
+    );
+    let (fallbacks, drawn, misses) = (gpu.fallbacks, gpu.drawn, gpu.texture_misses);
+    let got = build(Some(&mut gpu));
+    assert_eq!(gpu.fallbacks, fallbacks, "{:?}", gpu.last_fallback);
+    assert_eq!(gpu.drawn, drawn + 1, "the draw did not run on the device");
+    assert_eq!(
+        gpu.texture_misses, misses,
+        "the held texture was read from guest memory"
+    );
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the pass");
+    assert_eq!(got, want);
+}

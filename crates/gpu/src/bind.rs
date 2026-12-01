@@ -828,11 +828,15 @@ impl Gpu {
                     held.target.layout
                 ));
             }
-            // A texture may be the top-left corner of a larger surface with the same rows.
+            let (format, widening) = sampled_texture_format(self.features(), upload.format)
+                .map_err(|e| format!("{e:?}"))?;
+            // A texture may be the top-left corner of a larger surface with the same rows; a
+            // compressed one covers a texel of the surface with each block.
             let size = held.texture.size();
+            let (block_width, block_height) = format.block_dimensions();
             if !same_rows(&held.target, &rows)
-                || upload.width > size.width
-                || upload.height > size.height
+                || upload.width.div_ceil(block_width) > size.width
+                || upload.height.div_ceil(block_height) > size.height
             {
                 if !compare && !deep_volume && self.remaps(upload, held, view) {
                     layers.push((
@@ -859,8 +863,6 @@ impl Gpu {
                     held.dirty
                 ));
             }
-            let (format, widening) = sampled_texture_format(self.features(), upload.format)
-                .map_err(|e| format!("{e:?}"))?;
             // A float colour surface sampled as a shadow map is drawn into it as depth.
             if compare {
                 if held.texture.format() != wgpu::TextureFormat::R32Float
@@ -1335,8 +1337,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Copy the top-left `extent` of a colour surface into `into` byte for byte, whatever the
-    /// two formats are, through a buffer; texture copies need matching formats.
     /// Whether `held`, at a layer's address with rows laid out unlike `upload`'s, can be moved
     /// over the layer's guest bytes unit for unit ([`HeldLayer::Remapped`]): both hold guest
     /// memory's bytes in units of one size, in layouts the shader reads, and the surface lies
@@ -1554,6 +1554,9 @@ impl Gpu {
         pipeline
     }
 
+    /// Copy the top-left `extent` of `into`'s format out of a colour surface byte for byte,
+    /// whatever the two formats are, through a buffer; texture copies need matching formats.
+    /// Each compressed block of `into` takes one texel of the surface.
     fn copy_through_buffer(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1562,18 +1565,24 @@ impl Gpu {
         extent: wgpu::Extent3d,
     ) {
         let texel = surface.format().block_copy_size(None).unwrap_or(4);
-        let row = (extent.width * texel).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        let (block_width, block_height) = into.texture.format().block_dimensions();
+        let source = wgpu::Extent3d {
+            width: extent.width.div_ceil(block_width),
+            height: extent.height.div_ceil(block_height),
+            depth_or_array_layers: extent.depth_or_array_layers,
+        };
+        let row = (source.width * texel).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("held bytes"),
-            size: u64::from(row) * u64::from(extent.height),
+            size: u64::from(row) * u64::from(source.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(row),
-            rows_per_image: Some(extent.height),
+            rows_per_image: Some(source.height),
         };
         encoder.copy_texture_to_buffer(
             surface.as_image_copy(),
@@ -1581,7 +1590,7 @@ impl Gpu {
                 buffer: &staging,
                 layout,
             },
-            extent,
+            source,
         );
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
@@ -2568,9 +2577,9 @@ fn stale_layers(
     Some(stale)
 }
 
-/// Whether a held colour surface's texels are the sampled image's texels in another format of
-/// the same size, so a byte copy is exact: a 16-bit norm widening would need converting, and
-/// an `S8D24` image's words are converted only as the one layer of a 2D image.
+/// Whether a held colour surface's texels are the sampled image's texels, or compressed blocks,
+/// in another format of the same size, so a byte copy is exact: a 16-bit norm widening would
+/// need converting, and an `S8D24` image's words are converted only as the one layer of a 2D image.
 fn same_bytes_per_texel(
     held: wgpu::TextureFormat,
     sampled: wgpu::TextureFormat,
@@ -2588,7 +2597,7 @@ fn same_bytes_per_texel(
             && !format.has_depth_aspect()
     };
     plain(held)
-        && plain(stored)
+        && (plain(stored) || stored.is_compressed())
         && held.block_copy_size(None).is_some()
         && held.block_copy_size(None) == stored.block_copy_size(None)
 }
