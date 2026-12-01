@@ -9,6 +9,7 @@ mod attrib;
 mod draw;
 mod fragment;
 mod setup;
+mod stencil;
 #[cfg(test)]
 mod tests;
 mod vertex;

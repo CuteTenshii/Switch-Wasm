@@ -34,6 +34,8 @@ pub enum Unsupported {
     DepthCompare {
         code: u32,
     },
+    /// A stencil test against a surface whose stencil byte the device does not hold.
+    Stencil,
     /// A colour or depth surface format with no equivalent.
     Format {
         raw: u32,
@@ -60,6 +62,7 @@ impl fmt::Display for Unsupported {
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
             Unsupported::DepthCompare { code } => write!(f, "no depth comparison for {code:#x}"),
+            Unsupported::Stencil => write!(f, "a stencil test"),
             Unsupported::Format { raw } => write!(f, "no surface format for {raw:#x}"),
             Unsupported::VertexFormat { size, ty } => {
                 write!(f, "no vertex format for size {size:#x} type {ty}")
@@ -674,7 +677,7 @@ pub fn culls_every_triangle(engine: &Engine3D) -> bool {
 }
 
 /// Whether the draw's fragment stage is disabled and it leaves depth alone, so it changes
-/// nothing: with no fragment program the hardware writes no colour, and stencil is not emulated.
+/// nothing: with no fragment program the hardware writes no colour.
 pub fn writes_no_surface(engine: &Engine3D) -> bool {
     engine
         .program(crate::gpu::engine::threed::ShaderStage::Fragment)
@@ -833,6 +836,9 @@ pub fn depth_format(layout: DepthLayout) -> Result<Format, Unsupported> {
 }
 
 fn depth(layout: DepthLayout, state: DepthState) -> Result<Depth, Unsupported> {
+    if state.stencil_enabled && layout.packs_stencil() {
+        return Err(Unsupported::Stencil);
+    }
     Ok(Depth {
         format: depth_format(layout)?,
         write_enabled: state.write_enabled,
@@ -1247,6 +1253,7 @@ mod tests {
             test_enabled: false,
             write_enabled: true,
             func: 0xdead,
+            stencil_enabled: false,
         };
         assert_eq!(
             depth(layout, off),
@@ -1272,6 +1279,7 @@ mod tests {
                 test_enabled: true,
                 write_enabled: false,
                 func,
+                stencil_enabled: false,
             };
             depth(layout, on).unwrap().compare
         };
@@ -1285,11 +1293,35 @@ mod tests {
             test_enabled: true,
             write_enabled: false,
             func: 0x40,
+            stencil_enabled: false,
         };
         assert_eq!(
             depth(layout, on),
             Err(Unsupported::DepthCompare { code: 0x40 })
         );
+    }
+
+    #[test]
+    fn a_stencil_test_is_unsupported_only_where_the_surface_has_a_stencil_byte() {
+        let layout = |stencil_shift| DepthLayout {
+            bytes: 4,
+            depth_bits: 24,
+            depth_shift: 8,
+            stencil_shift,
+        };
+        let state = DepthState {
+            test_enabled: true,
+            write_enabled: true,
+            func: 4,
+            stencil_enabled: true,
+        };
+        assert_eq!(depth(layout(Some(0)), state), Err(Unsupported::Stencil));
+        assert!(depth(layout(None), state).is_ok());
+        let off = DepthState {
+            stencil_enabled: false,
+            ..state
+        };
+        assert!(depth(layout(Some(0)), off).is_ok());
     }
 
     fn shape(format: Format) -> (u32, bool) {

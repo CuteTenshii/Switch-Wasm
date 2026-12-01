@@ -9,6 +9,7 @@ use switch_shader::testing::solid_fragment_shader;
 mod attrib;
 mod draw;
 mod shading;
+mod stencil;
 
 #[test]
 fn triangles_assemble_into_disjoint_triples() {

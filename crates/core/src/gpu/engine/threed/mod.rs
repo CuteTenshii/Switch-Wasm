@@ -130,6 +130,14 @@ const DEPTH_TEST_ENABLE: u32 = 0x4B3;
 const INDEPENDENT_BLEND_ENABLE: u32 = 0x4B9;
 const DEPTH_WRITE_ENABLE: u32 = 0x4BA;
 const DEPTH_TEST_FUNC: u32 = 0x4C3;
+const STENCIL_ENABLE: u32 = 0x4E0;
+/// `StencilOp { fail, zfail, zpass, func }`, then reference, compare mask and write mask.
+const STENCIL_FRONT_OP: u32 = 0x4E1;
+const STENCIL_FRONT_REF: u32 = 0x4E5;
+const STENCIL_TWO_SIDE_ENABLE: u32 = 0x565;
+const STENCIL_BACK_OP: u32 = 0x566;
+/// Reference, write mask and compare mask, in a different order from the front's.
+const STENCIL_BACK_REF: u32 = 0x3D5;
 
 // --- Blend ---
 const BLEND_CONSTANT: u32 = 0x4C7;
@@ -275,13 +283,47 @@ pub struct DepthState {
     pub test_enabled: bool,
     pub write_enabled: bool,
     pub func: u32,
+    pub stencil_enabled: bool,
 }
 
 impl DepthState {
     /// Whether a draw under this state reads or writes its depth surface.
     pub fn reaches_surface(&self) -> bool {
         const ALWAYS: [u32; 2] = [8, 0x0207];
-        self.test_enabled && (self.write_enabled || !ALWAYS.contains(&self.func))
+        self.stencil_enabled
+            || self.test_enabled && (self.write_enabled || !ALWAYS.contains(&self.func))
+    }
+}
+
+/// One facing's stencil state; `func` and the ops are the raw codes, in either numbering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilFace {
+    pub func: u32,
+    pub reference: u8,
+    /// Bits of the reference and the stored value the comparison reads.
+    pub compare_mask: u8,
+    /// Bits of the stored value an op may change.
+    pub write_mask: u8,
+    pub fail: u32,
+    pub zfail: u32,
+    pub zpass: u32,
+}
+
+/// Stencil-test state. Without two-sided stencil the back faces use the front's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilState {
+    pub enabled: bool,
+    pub front: StencilFace,
+    pub back: StencilFace,
+}
+
+impl StencilState {
+    pub fn face(&self, front: bool) -> StencilFace {
+        if front {
+            self.front
+        } else {
+            self.back
+        }
     }
 }
 

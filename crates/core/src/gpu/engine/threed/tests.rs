@@ -9,6 +9,7 @@ fn a_draw_is_confined_to_a_depth_surface_only_where_it_reaches_it() {
         test_enabled,
         write_enabled,
         func,
+        stencil_enabled: false,
     };
     let (color, depth) = (Some((1280, 720)), Some((128, 128)));
     let less = state(true, false, 0x0201);
@@ -20,6 +21,13 @@ fn a_draw_is_confined_to_a_depth_surface_only_where_it_reaches_it() {
         assert!(!untouched.reaches_surface());
         assert_eq!(draw_extent(color, depth, untouched), Some((1280, 720)));
     }
+    // A stencil test reaches the surface whatever the depth test does.
+    let stencilled = DepthState {
+        stencil_enabled: true,
+        ..state(false, false, 8)
+    };
+    assert!(stencilled.reaches_surface());
+    assert_eq!(draw_extent(color, depth, stencilled), Some((128, 128)));
     assert_eq!(draw_extent(None, depth, less), Some((128, 128)));
     assert_eq!(draw_extent(None, None, less), None);
 }
@@ -1053,9 +1061,62 @@ fn blend_and_depth_state_resolve_from_registers() {
         DepthState {
             test_enabled: true,
             write_enabled: true,
-            func: 4
+            func: 4,
+            stencil_enabled: false,
         }
     );
+}
+
+#[test]
+fn stencil_state_resolves_front_and_back_from_their_registers() {
+    let mut h = Harness::new(0x1000);
+    let mut engine = Engine3D::new();
+    let mut ctx = h.ctx();
+    let mut set = |reg: u32, value: u32| engine.write(reg, value, true, &mut ctx).unwrap();
+    set(STENCIL_ENABLE, 1);
+    for (i, value) in [0x1E01, 0x150A, 0x8507, 0x202].into_iter().enumerate() {
+        set(STENCIL_FRONT_OP + i as u32, value);
+    }
+    set(STENCIL_FRONT_REF, 0x1A5);
+    set(STENCIL_FRONT_REF + 1, 0xF0);
+    set(STENCIL_FRONT_REF + 2, 0x3C);
+    let one_sided = engine.stencil_state();
+    assert!(one_sided.enabled);
+    assert_eq!(
+        one_sided.front,
+        StencilFace {
+            func: 0x202,
+            reference: 0xA5,
+            compare_mask: 0xF0,
+            write_mask: 0x3C,
+            fail: 0x1E01,
+            zfail: 0x150A,
+            zpass: 0x8507,
+        }
+    );
+    assert_eq!(one_sided.back, one_sided.front, "no two-sided stencil");
+
+    let mut set = |reg: u32, value: u32| engine.write(reg, value, true, &mut ctx).unwrap();
+    set(STENCIL_TWO_SIDE_ENABLE, 1);
+    for (i, value) in [3, 4, 5, 6].into_iter().enumerate() {
+        set(STENCIL_BACK_OP + i as u32, value);
+    }
+    set(STENCIL_BACK_REF, 7);
+    set(STENCIL_BACK_REF + 1, 0x0F);
+    set(STENCIL_BACK_REF + 2, 0x81);
+    assert_eq!(
+        engine.stencil_state().back,
+        StencilFace {
+            func: 6,
+            reference: 7,
+            compare_mask: 0x81,
+            write_mask: 0x0F,
+            fail: 3,
+            zfail: 4,
+            zpass: 5,
+        }
+    );
+    assert_eq!(engine.stencil_state().front, one_sided.front);
 }
 
 #[test]

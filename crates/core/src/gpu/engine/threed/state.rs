@@ -2,21 +2,23 @@
 
 use super::{
     depth_format_layout, BlendTarget, CullState, DepthState, DepthTarget, Engine3D, PointSize,
-    ProgramBinding, RenderTarget, ScissorRect, ShaderStage, VertexArray, VertexAttrib,
-    ViewportTransform, WindowOrigin, BLEND_CONSTANT, BLEND_EQUATION_ALPHA, BLEND_EQUATION_RGB,
-    BLEND_FUNC_DST_ALPHA, BLEND_FUNC_DST_RGB, BLEND_FUNC_SRC_ALPHA, BLEND_FUNC_SRC_RGB,
-    COLOR_BLEND_ENABLE, COLOR_MASK, COLOR_MASK_COMMON, COLOR_TARGETS, DEPTH_TARGET_ADDR,
-    DEPTH_TARGET_FORMAT, DEPTH_TARGET_HORIZONTAL, DEPTH_TARGET_TILE_MODE, DEPTH_TARGET_VERTICAL,
-    DEPTH_TEST_ENABLE, DEPTH_TEST_FUNC, DEPTH_WRITE_ENABLE, INDEPENDENT_BLEND,
-    INDEPENDENT_BLEND_ENABLE, INDEPENDENT_BLEND_STRIDE, INDEX_ARRAY_START, LINE_ANTI_ALIAS_ENABLE,
-    LINE_WIDTH_ALIASED, LINE_WIDTH_SMOOTH, MULTISAMPLE_CONTROL, MULTISAMPLE_ENABLE,
-    MULTISAMPLE_MODE, MULTISAMPLE_SAMPLE_LOCATIONS, MULTISAMPLE_SAMPLE_MASK, OGL_SET_CULL,
-    OGL_SET_CULL_FACE, OGL_SET_FRONT_FACE, POINT_SIZE, POINT_SIZE_ATTRIBUTE, RENDER_TARGET_BASE,
-    RENDER_TARGET_CONTROL, RENDER_TARGET_STRIDE, RT_LAYER, SCISSOR_BASE, SCREEN_SCISSOR_HORIZONTAL,
-    SCREEN_SCISSOR_VERTICAL, SET_PROGRAM, SET_PROGRAM_REGION, SET_PROGRAM_STRIDE,
-    SET_TEX_HEADER_POOL, SET_TEX_SAMPLER_POOL, TEX_CB_INDEX, VERTEX_ARRAY, VERTEX_ARRAY_LIMIT,
-    VERTEX_ARRAY_PER_INSTANCE, VERTEX_ARRAY_STRIDE, VERTEX_ATTRIB_STATE, VIEWPORT_BASE,
-    VIEWPORT_SCALE_OFFSET, VIEWPORT_TRANSFORM_BASE, WINDOW_ORIGIN,
+    ProgramBinding, RenderTarget, ScissorRect, ShaderStage, StencilFace, StencilState, VertexArray,
+    VertexAttrib, ViewportTransform, WindowOrigin, BLEND_CONSTANT, BLEND_EQUATION_ALPHA,
+    BLEND_EQUATION_RGB, BLEND_FUNC_DST_ALPHA, BLEND_FUNC_DST_RGB, BLEND_FUNC_SRC_ALPHA,
+    BLEND_FUNC_SRC_RGB, COLOR_BLEND_ENABLE, COLOR_MASK, COLOR_MASK_COMMON, COLOR_TARGETS,
+    DEPTH_TARGET_ADDR, DEPTH_TARGET_FORMAT, DEPTH_TARGET_HORIZONTAL, DEPTH_TARGET_TILE_MODE,
+    DEPTH_TARGET_VERTICAL, DEPTH_TEST_ENABLE, DEPTH_TEST_FUNC, DEPTH_WRITE_ENABLE,
+    INDEPENDENT_BLEND, INDEPENDENT_BLEND_ENABLE, INDEPENDENT_BLEND_STRIDE, INDEX_ARRAY_START,
+    LINE_ANTI_ALIAS_ENABLE, LINE_WIDTH_ALIASED, LINE_WIDTH_SMOOTH, MULTISAMPLE_CONTROL,
+    MULTISAMPLE_ENABLE, MULTISAMPLE_MODE, MULTISAMPLE_SAMPLE_LOCATIONS, MULTISAMPLE_SAMPLE_MASK,
+    OGL_SET_CULL, OGL_SET_CULL_FACE, OGL_SET_FRONT_FACE, POINT_SIZE, POINT_SIZE_ATTRIBUTE,
+    RENDER_TARGET_BASE, RENDER_TARGET_CONTROL, RENDER_TARGET_STRIDE, RT_LAYER, SCISSOR_BASE,
+    SCREEN_SCISSOR_HORIZONTAL, SCREEN_SCISSOR_VERTICAL, SET_PROGRAM, SET_PROGRAM_REGION,
+    SET_PROGRAM_STRIDE, SET_TEX_HEADER_POOL, SET_TEX_SAMPLER_POOL, STENCIL_BACK_OP,
+    STENCIL_BACK_REF, STENCIL_ENABLE, STENCIL_FRONT_OP, STENCIL_FRONT_REF, STENCIL_TWO_SIDE_ENABLE,
+    TEX_CB_INDEX, VERTEX_ARRAY, VERTEX_ARRAY_LIMIT, VERTEX_ARRAY_PER_INSTANCE, VERTEX_ARRAY_STRIDE,
+    VERTEX_ATTRIB_STATE, VIEWPORT_BASE, VIEWPORT_SCALE_OFFSET, VIEWPORT_TRANSFORM_BASE,
+    WINDOW_ORIGIN,
 };
 use crate::gpu::engine::field;
 use crate::gpu::exec::ExecCtx;
@@ -139,6 +141,40 @@ impl Engine3D {
             test_enabled: self.regs.get(DEPTH_TEST_ENABLE) != 0,
             write_enabled: self.regs.get(DEPTH_WRITE_ENABLE) != 0,
             func: self.regs.get(DEPTH_TEST_FUNC),
+            stencil_enabled: self.regs.get(STENCIL_ENABLE) != 0,
+        }
+    }
+
+    pub fn stencil_state(&self) -> StencilState {
+        let face = |op: u32, reference: u32, compare_mask: u32, write_mask: u32| StencilFace {
+            func: self.regs.get(op + 3),
+            reference: self.regs.get(reference) as u8,
+            compare_mask: self.regs.get(compare_mask) as u8,
+            write_mask: self.regs.get(write_mask) as u8,
+            fail: self.regs.get(op),
+            zfail: self.regs.get(op + 1),
+            zpass: self.regs.get(op + 2),
+        };
+        let front = face(
+            STENCIL_FRONT_OP,
+            STENCIL_FRONT_REF,
+            STENCIL_FRONT_REF + 1,
+            STENCIL_FRONT_REF + 2,
+        );
+        let two_sided = self.regs.get(STENCIL_TWO_SIDE_ENABLE) != 0;
+        StencilState {
+            enabled: self.regs.get(STENCIL_ENABLE) != 0,
+            front,
+            back: if two_sided {
+                face(
+                    STENCIL_BACK_OP,
+                    STENCIL_BACK_REF,
+                    STENCIL_BACK_REF + 2,
+                    STENCIL_BACK_REF + 1,
+                )
+            } else {
+                front
+            },
         }
     }
 

@@ -299,6 +299,7 @@ pub fn draw(engine: &Engine3D, ctx: &mut ExecCtx) -> Result<()> {
         sample_mask,
         depth,
         depth_state,
+        stencil: engine.stencil_state(),
         targets,
         blend_constant,
         alpha_to_coverage,
@@ -1019,7 +1020,8 @@ impl Raster<'_> {
         let mut sample_z = [0.0f32; MAX_SAMPLES];
         for y in min_y..max_y {
             for x in min_x..max_x {
-                let covered = fragments.coverage(tri, window_z, (x, y), &mut sample_z, ctx)?;
+                let covered =
+                    fragments.coverage(tri, window_z, (x, y), piece.front, &mut sample_z, ctx)?;
                 if covered == 0 {
                     tally.uncovered += 1;
                     continue;
@@ -1054,7 +1056,7 @@ impl Raster<'_> {
                     tally.killed += 1;
                     continue;
                 };
-                fragments.write((x, y), covered, &sample_z, &colors, ctx, tally)?;
+                fragments.write((x, y), piece.front, covered, &sample_z, &colors, ctx, tally)?;
             }
         }
         Ok(())
@@ -1087,8 +1089,14 @@ impl Raster<'_> {
                     if px < min_x || px >= max_x || py < min_y || py >= max_y {
                         continue;
                     }
-                    let mask =
-                        fragments.coverage(tri, window_z, (px, py), &mut sample_z[lane], ctx)?;
+                    let mask = fragments.coverage(
+                        tri,
+                        window_z,
+                        (px, py),
+                        piece.front,
+                        &mut sample_z[lane],
+                        ctx,
+                    )?;
                     covered[lane] = mask;
                     if mask == 0 {
                         tally.uncovered += 1;
@@ -1133,6 +1141,7 @@ impl Raster<'_> {
                     };
                     fragments.write(
                         quad_pixel(x, y, lane),
+                        piece.front,
                         covered[lane],
                         &sample_z[lane],
                         lane_colors,

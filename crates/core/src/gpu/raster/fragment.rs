@@ -4,7 +4,8 @@ use super::draw::DrawTally;
 use super::setup::{alpha_coverage, TriangleSetup};
 use super::vertex::{ShadedVertex, INV_W_OFFSET, VARYING_BASE, VARYING_STRIDE};
 use crate::gpu::engine::threed::{
-    BlendTarget, DepthState, DepthTarget, Engine3D, RenderTarget, ShaderStage,
+    BlendTarget, DepthState, DepthTarget, Engine3D, RenderTarget, ShaderStage, StencilFace,
+    StencilState,
 };
 use crate::gpu::exec::ExecCtx;
 use crate::gpu::shader::sources::{MemoryConstants, MemoryGlobal, MemoryTextures};
@@ -337,13 +338,41 @@ pub(super) struct Fragments {
     pub(super) sample_mask: u32,
     pub(super) depth: Option<DepthTarget>,
     pub(super) depth_state: DepthState,
+    pub(super) stencil: StencilState,
     /// Empty for a depth-only pass.
     pub(super) targets: Vec<OutputTarget>,
     pub(super) blend_constant: [f32; 4],
     pub(super) alpha_to_coverage: bool,
 }
 
+/// The address of the depth surface's texel `(tx, ty)`.
+fn depth_address(dt: DepthTarget, tx: u32, ty: u32) -> u64 {
+    let bytes = dt.format.bytes;
+    dt.addr + dt.layout.offset(tx * bytes, ty, dt.width * bytes) as u64
+}
+
+/// Run `op` of `face` on the stencil byte of the pixel at `dva`.
+fn update_stencil(
+    dt: DepthTarget,
+    dva: u64,
+    shift: u32,
+    face: StencilFace,
+    op: u32,
+    ctx: &mut ExecCtx,
+) -> Result<()> {
+    let bytes = dt.format.bytes;
+    let pixel = ctx.read_pixel(dva, bytes)? as u64;
+    let stored = (pixel >> shift) as u8;
+    let updated = (pixel & !(0xFF << shift)) | u64::from(face.apply(op, stored)) << shift;
+    ctx.write_pixel(dva, bytes, u128::from(updated))
+}
+
 impl Fragments {
+    /// Where the stencil byte sits when the draw tests stencil against `dt`.
+    fn stencil_shift(&self, dt: DepthTarget) -> Option<u32> {
+        dt.format.stencil_shift.filter(|_| self.stencil.enabled)
+    }
+
     /// Which samples of pixel `(x, y)` this triangle covers and the depth test
     /// passes, with each one's depth in `sample_z` (others left alone).
     pub(super) fn coverage(
@@ -351,6 +380,7 @@ impl Fragments {
         tri: &TriangleSetup,
         window_z: [f32; 3],
         (x, y): (u32, u32),
+        front: bool,
         sample_z: &mut [f32; MAX_SAMPLES],
         ctx: &mut ExecCtx,
     ) -> Result<u32> {
@@ -364,13 +394,28 @@ impl Fragments {
                 continue;
             };
             let z = w[0] * window_z[0] + w[1] * window_z[1] + w[2] * window_z[2];
-            if let (true, Some(dt)) = (self.depth_state.test_enabled, self.depth) {
-                let (tx, ty) = self.grid.texel(x, y, sample);
-                let bytes = dt.format.bytes;
-                let dva = dt.addr + dt.layout.offset(tx * bytes, ty, dt.width * bytes) as u64;
-                let old = dt.format.decode_depth(ctx.read_pixel(dva, bytes)? as u64);
-                if !depth_test_passes(self.depth_state.func, z, old) {
-                    continue;
+            if let Some(dt) = self.depth {
+                let shift = self.stencil_shift(dt);
+                if shift.is_some() || self.depth_state.test_enabled {
+                    let (tx, ty) = self.grid.texel(x, y, sample);
+                    let dva = depth_address(dt, tx, ty);
+                    let pixel = ctx.read_pixel(dva, dt.format.bytes)? as u64;
+                    let face = self.stencil.face(front);
+                    if let Some(shift) = shift {
+                        if !face.passes((pixel >> shift) as u8) {
+                            update_stencil(dt, dva, shift, face, face.fail, ctx)?;
+                            continue;
+                        }
+                    }
+                    let old = dt.format.decode_depth(pixel);
+                    if self.depth_state.test_enabled
+                        && !depth_test_passes(self.depth_state.func, z, old)
+                    {
+                        if let Some(shift) = shift {
+                            update_stencil(dt, dva, shift, face, face.zfail, ctx)?;
+                        }
+                        continue;
+                    }
                 }
             }
             covered |= 1 << sample;
@@ -383,6 +428,7 @@ impl Fragments {
     pub(super) fn write(
         &self,
         (x, y): (u32, u32),
+        front: bool,
         covered: u32,
         sample_z: &[f32; MAX_SAMPLES],
         colors: &Colors,
@@ -409,10 +455,10 @@ impl Fragments {
                 continue;
             }
             let (tx, ty) = self.grid.texel(x, y, sample);
-            if self.depth_state.test_enabled && self.depth_state.write_enabled {
-                if let Some(dt) = self.depth {
+            if let Some(dt) = self.depth {
+                let dva = depth_address(dt, tx, ty);
+                if self.depth_state.test_enabled && self.depth_state.write_enabled {
                     let bytes = dt.format.bytes;
-                    let dva = dt.addr + dt.layout.offset(tx * bytes, ty, dt.width * bytes) as u64;
                     let z = sample_z[sample as usize];
                     // Merge into a packed depth-stencil pixel's stencil byte.
                     let value = if dt.format.packs_stencil() {
@@ -421,6 +467,10 @@ impl Fragments {
                         dt.format.encode_depth(z)
                     };
                     ctx.write_pixel(dva, bytes, u128::from(value))?;
+                }
+                if let Some(shift) = self.stencil_shift(dt) {
+                    let face = self.stencil.face(front);
+                    update_stencil(dt, dva, shift, face, face.zpass, ctx)?;
                 }
             }
 
