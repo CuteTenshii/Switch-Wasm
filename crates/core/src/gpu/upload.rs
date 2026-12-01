@@ -159,8 +159,9 @@ pub struct MipShape {
 pub enum Texels {
     /// Shared, so a cache hit costs a refcount.
     Read(std::sync::Arc<[u8]>),
-    /// Left in guest memory, as [`Cached::Defer`] asked; [`TextureUpload::read_texels`] reads them.
-    Unread(Texture),
+    /// Left in guest memory, as [`Cached::Defer`] asked: the base, then each level of
+    /// [`TextureUpload::mips`]. [`TextureUpload::read_texels`] reads them.
+    Unread(Vec<Texture>),
 }
 
 /// What a reader of textures already has for a key.
@@ -984,20 +985,11 @@ fn read_texture(
             }
         })
         .collect();
+    let levels: Vec<Texture> = std::iter::once(image).chain(chain).collect();
     let texels = match cached(&key) {
         Cached::Bytes(bytes) => Texels::Read(bytes),
-        Cached::Defer => Texels::Unread(image),
-        Cached::Read => {
-            let mut bytes = read_image(ctx, &image)?;
-            for level in &chain {
-                bytes.extend(read_image(ctx, level)?);
-            }
-            Texels::Read(std::sync::Arc::from(bytes))
-        }
-    };
-    let mips = match texels {
-        Texels::Read(_) => mips,
-        Texels::Unread(_) => Vec::new(),
+        Cached::Defer => Texels::Unread(levels),
+        Cached::Read => Texels::Read(read_levels(ctx, &levels)?),
     };
     Ok(TextureUpload {
         stage,
@@ -1048,6 +1040,15 @@ fn mip_chain(
         chain.push(smaller);
     }
     Ok(chain)
+}
+
+/// [`read_image`] of each level, back to back.
+fn read_levels(ctx: &ExecCtx, levels: &[Texture]) -> Result<std::sync::Arc<[u8]>> {
+    let mut bytes = Vec::new();
+    for level in levels {
+        bytes.extend(read_image(ctx, level)?);
+    }
+    Ok(std::sync::Arc::from(bytes))
 }
 
 /// Every layer of `image` as linear rows, back to back, in the units [`image_copy`] chose.
@@ -1187,7 +1188,7 @@ impl TextureUpload {
     pub fn read_texels(&self, ctx: &ExecCtx) -> Result<std::sync::Arc<[u8]>> {
         match &self.texels {
             Texels::Read(bytes) => Ok(bytes.clone()),
-            Texels::Unread(image) => Ok(std::sync::Arc::from(read_image(ctx, image)?)),
+            Texels::Unread(levels) => read_levels(ctx, levels),
         }
     }
 
@@ -1576,6 +1577,43 @@ mod tests {
     use crate::gpu::vmm::AddressSpace;
     use crate::gpu::{GpuStats, Host1x};
     use crate::mem::Memory;
+    #[test]
+    fn texels_left_in_guest_memory_are_read_with_their_mip_levels() {
+        use crate::gpu::testing::{self as harness, Harness as Engine};
+        let mut h = Engine::new();
+        h.bindless_mip_texture(2, 0, 0, 0xfff);
+        let engine = &h.engine;
+        let bank = |bank: u8| engine.bound_constbuf(ShaderStage::Fragment, u32::from(bank));
+        let pools = || TexturePools {
+            stage: ShaderStage::Fragment,
+            tex_cb_index: engine.tex_cb_index(),
+            header_pool: engine.tex_header_pool(),
+            sampler_pool: engine.tex_sampler_pool(),
+            bank: &bank,
+        };
+        let slot = TextureSlot::Bindless {
+            bank: harness::BINDLESS_HANDLE_BANK as u8,
+            offset: harness::BINDLESS_HANDLE_OFFSET as u16,
+        };
+        let ctx = ExecCtx {
+            mem: &h.mem,
+            vmm: &h.vmm,
+            as_id: h.as_id,
+            host1x: &mut h.host1x,
+            stats: &mut h.stats,
+            trace: false,
+        };
+        let read = read_textures(pools(), &ctx, &[slot], &mut |_| Cached::Read).unwrap();
+        let left = read_textures(pools(), &ctx, &[slot], &mut |_| Cached::Defer).unwrap();
+        let (read, left) = (&read[0], &left[0]);
+        assert_eq!(left.mips, read.mips);
+        assert_eq!(read.mips.len(), 1, "the sampler reads level 1");
+        // What a deferred read keeps is what the next draw finds cached under the same key.
+        assert_eq!(
+            left.read_texels(&ctx).unwrap(),
+            read.read_texels(&ctx).unwrap()
+        );
+    }
 
     struct Harness {
         mem: Memory,
