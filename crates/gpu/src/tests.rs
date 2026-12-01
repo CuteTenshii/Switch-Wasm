@@ -3327,6 +3327,7 @@ fn a_draw_sampling_its_own_target_updates_the_copy_only_past_a_barrier() {
             lod: Default::default(),
         },
         shrink: 0,
+        raw: true,
     };
     let surface = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("held target"),
@@ -3444,6 +3445,7 @@ fn a_kept_copy_of_a_held_array_takes_only_the_layer_written_since() {
             lod: Default::default(),
         },
         shrink: 0,
+        raw: true,
     };
     let extent = wgpu::Extent3d {
         width: SIDE,

@@ -6678,3 +6678,85 @@ fn stencil_cleared_and_written_on_the_device_is_tested_by_the_next_draw() {
     assert_eq!(got.0, want.0, "the colour surface differs");
     assert_eq!(got.1, want.1, "the depth surface differs");
 }
+
+/// A texture starting at a held target, wider than it and so with other rows, takes the
+/// target's texels where their addresses fall and guest memory's elsewhere, as the rasterizer
+/// reads it. Each case is the target's layout register and the texture's TIC words 2 and 3
+/// beyond its address: a block-linear target under a pitch-linear texture and the reverse.
+#[test]
+fn a_wider_texture_over_a_held_target_reads_the_targets_texels_where_they_lie() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    const WIDTH: u32 = testing::TARGET_WIDTH * 2;
+    const HEIGHT: u32 = testing::TARGET_HEIGHT / 2;
+    let cases = [(0, 2 << 21, WIDTH * 4 / 32), (1 << 12, 3 << 21, 0)];
+    for (target_layout, header, pitch) in cases {
+        let build = |gpu: Option<&mut dyn Renderer>| {
+            let mut h = Harness::with_fragment_shader(testing::bindless_fragment_shader());
+            h.bindless_texture();
+            h.engine.regs.set(0x205, target_layout);
+            // A block-linear target's width is in texels, a pitch-linear one's in bytes.
+            if target_layout == 0 {
+                h.engine.regs.set(0x202, testing::TARGET_WIDTH);
+            }
+            let (tic, target) = (h.base + 0x1400 + 32, h.base);
+            let mut ctx = h.ctx();
+            for (word, value) in [
+                (1, target as u32),
+                (2, (target >> 32) as u32 | header),
+                (3, pitch),
+                (4, (WIDTH - 1) | (1 << 23)),
+                (5, HEIGHT - 1),
+            ] {
+                ctx.write_u32(tic + word * 4, value).unwrap();
+            }
+            h.write_vertex(0, [-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]);
+            h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+            h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+            let mut software = Software;
+            let renderer: &mut dyn Renderer = match gpu {
+                Some(gpu) => gpu,
+                None => &mut software,
+            };
+            // The whole target, then a rectangle of it in another colour. No half anywhere.
+            for (colour, scissor) in [
+                ([0.0f32, 0.2, 0.6, 1.0], [0, 0]),
+                ([1.0, 0.4, 0.0, 1.0], [3 | 9 << 16, 1 | 5 << 16]),
+            ] {
+                for (i, value) in colour.into_iter().enumerate() {
+                    h.engine.regs.set(0x360 + i as u32, value.to_bits());
+                }
+                h.engine.regs.set(0x3FD, scissor[0]);
+                h.engine.regs.set(0x3FE, scissor[1]);
+                h.clear_with(renderer, [true; 4]).expect("the clear");
+            }
+            h.engine.regs.set(0x3FD, 0);
+            h.engine.regs.set(0x3FE, 0);
+            // Drawn into a pitch-linear target elsewhere, so the draw writes none of what it reads.
+            let drawn = h.base + 0x3800;
+            h.engine.regs.set(0x200, (drawn >> 32) as u32);
+            h.engine.regs.set(0x201, drawn as u32);
+            h.engine.regs.set(0x202, testing::TARGET_WIDTH * 4);
+            h.engine.regs.set(0x205, 1 << 12);
+            h.draw_with(renderer).expect("the draw");
+            h.flush_with(renderer);
+            let ctx = h.ctx();
+            (0..testing::TARGET_WIDTH * testing::TARGET_HEIGHT)
+                .map(|i| ctx.read_u32(drawn + u64::from(i) * 4).unwrap())
+                .collect::<Vec<u32>>()
+        };
+        let want = build(None);
+        assert!(
+            want.contains(&0xff00_66ff),
+            "the rectangle's colour was not sampled: {want:x?}"
+        );
+        let (fallbacks, drawn) = (gpu.fallbacks, gpu.drawn);
+        let got = build(Some(&mut gpu));
+        assert_eq!(gpu.fallbacks, fallbacks, "{:?}", gpu.last_fallback);
+        assert_eq!(gpu.drawn, drawn + 1, "the draw did not run on the device");
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert_eq!(gpu.device_error(), None, "the device rejected the pass");
+        assert_eq!(got, want, "target layout {target_layout:#x}");
+    }
+}

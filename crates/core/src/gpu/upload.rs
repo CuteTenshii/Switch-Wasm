@@ -143,6 +143,8 @@ pub struct TextureUpload {
     /// Mip levels dropped to fit [`MAX_UPLOAD`]: the bytes are the guest's level `shrink`,
     /// so the image is this many halvings smaller than the shader expects.
     pub shrink: u32,
+    /// Whether the texels are guest memory's bytes unit for unit, neither decoded nor expanded.
+    pub raw: bool,
 }
 
 /// A mip level held after the base: its extent and the layout of each of its layers' rows.
@@ -1008,6 +1010,7 @@ fn read_texture(
         swizzle: image.swizzle,
         sampler: descriptors.sampler,
         shrink,
+        raw: matches!(copy, Copy::Raw { .. }),
     })
 }
 
@@ -1256,6 +1259,7 @@ fn null_texture(
         ],
         sampler,
         shrink: 0,
+        raw: true,
     }
 }
 

@@ -87,6 +87,7 @@ impl Gpu {
             stencil_copiers: Vec::new(),
             depth_readers: std::collections::HashMap::new(),
             packed_depth: std::collections::HashMap::new(),
+            remap_held: None,
             clear_pipelines: std::collections::HashMap::new(),
             blit_pipelines: std::collections::HashMap::new(),
             screen: None,

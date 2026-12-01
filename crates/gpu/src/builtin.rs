@@ -251,6 +251,71 @@ fn fs_main(@builtin(position) position: vec4<f32>) {
 }
 ";
 
+/// The units of a held surface written where their guest addresses fall in another image
+/// starting at the same address with other rows, both the same bytes a unit: `dest` holds the
+/// image's layer as linear rows of guest memory's bytes, `held` the surface's. A layout is
+/// pitch-linear when its pitch is set, else block-linear one GOB deep, as `Layout::offset` reads it.
+pub(crate) const REMAP_HELD_WGSL: &str = "\
+struct Remap {
+  unit_words: u32,
+  dest_units: u32,
+  dest_rows: u32,
+  dest_width: u32,
+  dest_gobs: u32,
+  dest_pitch: u32,
+  dest_padded: u32,
+  held_width: u32,
+  held_gobs: u32,
+  held_pitch: u32,
+  held_padded: u32,
+  held_span: u32,
+  held_row_bytes: u32,
+  held_rows: u32,
+}
+@group(0) @binding(0) var<uniform> p: Remap;
+@group(0) @binding(1) var<storage, read> held: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dest: array<u32>;
+
+fn offset(x: u32, y: u32, width: u32, gobs: u32, pitch: u32) -> u32 {
+  if (pitch != 0u) { return y * pitch + x; }
+  let block_row = max((width + 63u) / 64u, 1u) * 512u * gobs;
+  let rows_per_block = 8u * gobs;
+  let row = (y / rows_per_block) * block_row + ((y % rows_per_block) / 8u) * 512u
+    + ((y % 8u) / 2u) * 64u + (y % 2u) * 16u;
+  let in_gob = x % 64u;
+  return row + (x / 64u) * 512u * gobs + (in_gob / 32u) * 256u + ((in_gob % 32u) / 16u) * 32u
+    + in_gob % 16u;
+}
+
+// The (x in bytes, y) that `offset` puts at `o`.
+fn position(o: u32, width: u32, gobs: u32, pitch: u32) -> vec2<u32> {
+  if (pitch != 0u) { return vec2<u32>(o % pitch, o / pitch); }
+  let block = 512u * gobs;
+  let block_row = max((width + 63u) / 64u, 1u) * block;
+  let r = o % block_row;
+  let g = r % 512u;
+  let x = (r / block) * 64u + (g / 256u) * 32u + ((g / 32u) % 2u) * 16u + g % 16u;
+  let y = (o / block_row) * 8u * gobs + ((r % block) / 512u) * 8u + ((g / 64u) % 4u) * 2u
+    + (g / 16u) % 2u;
+  return vec2<u32>(x, y);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= p.dest_units || id.y >= p.dest_rows) { return; }
+  let unit = p.unit_words * 4u;
+  let o = offset(id.x * unit, id.y, p.dest_width, p.dest_gobs, p.dest_pitch);
+  if (o >= p.held_span) { return; }
+  let at = position(o, p.held_width, p.held_gobs, p.held_pitch);
+  if (at.x >= p.held_row_bytes || at.y >= p.held_rows) { return; }
+  let source = (at.y * p.held_padded + at.x) / 4u;
+  let into = (id.y * p.dest_padded + id.x * unit) / 4u;
+  for (var i = 0u; i < p.unit_words; i++) {
+    dest[into + i] = held[source + i];
+  }
+}
+";
+
 /// A depth surface's values written as the red of a colour target.
 pub(crate) const DEPTH_TO_COLOUR_WGSL: &str = "\
 @group(0) @binding(0) var src: texture_depth_2d;

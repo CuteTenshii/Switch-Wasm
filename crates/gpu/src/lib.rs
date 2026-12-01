@@ -926,6 +926,7 @@ pub struct Gpu {
     depth_readers: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// See [`builtin::PACKED_DEPTH_WGSL`], by whether a held surface supplies the depth.
     packed_depth: std::collections::HashMap<bool, wgpu::RenderPipeline>,
+    remap_held: Option<wgpu::ComputePipeline>,
     /// Rectangle clear pipelines. See [`CLEAR_RECT_WGSL`].
     clear_pipelines: std::collections::HashMap<ClearKey, wgpu::RenderPipeline>,
     /// 2D blit pipelines, by target format and entry point.
@@ -1336,6 +1337,9 @@ enum HeldLayer {
     /// A colour surface whose bytes are another format's of the same size, copied through a
     /// buffer; an `S8D24` image's words are converted after.
     Bytes(wgpu::Texture),
+    /// A colour surface at the layer's address whose rows are laid out differently: its units
+    /// are moved over guest memory's to where their addresses fall. See [`builtin::REMAP_HELD_WGSL`].
+    Remapped(wgpu::Texture, Target),
 }
 
 impl HeldLayer {
@@ -1347,7 +1351,8 @@ impl HeldLayer {
             | HeldLayer::UnormDepth(surface)
             | HeldLayer::Shadow(surface)
             | HeldLayer::ShadowCorner(surface)
-            | HeldLayer::Bytes(surface) => surface,
+            | HeldLayer::Bytes(surface)
+            | HeldLayer::Remapped(surface, _) => surface,
         }
     }
 }

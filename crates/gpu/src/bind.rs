@@ -1,6 +1,6 @@
 //! Bind groups and the textures and samplers they bind.
 
-use crate::builtin::{DEPTH_TO_COLOUR_WGSL, PACKED_DEPTH_WGSL};
+use crate::builtin::{DEPTH_TO_COLOUR_WGSL, PACKED_DEPTH_WGSL, REMAP_HELD_WGSL};
 use crate::convert::{can_filter, float_depth, sampled_texture_format, widen, Widen};
 use crate::held::{overwritten, spans_overlap};
 use crate::readback::{HeldGlobal, Scratch};
@@ -588,9 +588,9 @@ impl Gpu {
         };
         // As `texture_over_held` decides it: held layers that are the whole image need no texels.
         let covered = held.len() == layers as usize
-            && !held
-                .iter()
-                .any(|(_, surface)| matches!(surface, HeldLayer::PackedDepth(_)));
+            && !held.iter().any(|(_, surface)| {
+                matches!(surface, HeldLayer::PackedDepth(_) | HeldLayer::Remapped(..))
+            });
         let read;
         let upload = match upload.texels {
             Texels::Unread(_) if direct.is_none() && !covered => {
@@ -834,6 +834,13 @@ impl Gpu {
                 || upload.width > size.width
                 || upload.height > size.height
             {
+                if !compare && !deep_volume && self.remaps(upload, held, view) {
+                    layers.push((
+                        layer,
+                        HeldLayer::Remapped(held.texture.clone(), held.target),
+                    ));
+                    continue;
+                }
                 return Err(format!(
                     "samples a {}x{} image out of a {}x{} surface held on the device \
                      that lays its rows out differently (layer {layer} of {} at {:#x}): \
@@ -1048,11 +1055,11 @@ impl Gpu {
         } else {
             held
         };
-        // Packed depth keeps its stencil from guest memory.
+        // Packed depth keeps its stencil from guest memory, and a remapped surface the rest.
         let covered = held.len() == upload.layers.max(1) as usize
-            && !held
-                .iter()
-                .any(|(_, surface)| matches!(surface, HeldLayer::PackedDepth(_)));
+            && !held.iter().any(|(_, surface)| {
+                matches!(surface, HeldLayer::PackedDepth(_) | HeldLayer::Remapped(..))
+            });
         let key = (upload.key, view, compare);
         let sources: Vec<(u32, wgpu::Texture, u64)> = held
             .iter()
@@ -1271,6 +1278,9 @@ impl Gpu {
                     encoder.copy_texture_to_texture(colour.as_image_copy(), into, extent);
                     self.scratch.push(Scratch::Texture(colour));
                 }
+                HeldLayer::Remapped(surface, target) => {
+                    self.remap_held(&mut encoder, texture, upload, *layer, surface, target)?;
+                }
                 HeldLayer::Bytes(_) if packed_words => {}
                 HeldLayer::Bytes(surface) => {
                     self.copy_through_buffer(&mut encoder, surface, into, extent);
@@ -1327,6 +1337,223 @@ impl Gpu {
 
     /// Copy the top-left `extent` of a colour surface into `into` byte for byte, whatever the
     /// two formats are, through a buffer; texture copies need matching formats.
+    /// Whether `held`, at a layer's address with rows laid out unlike `upload`'s, can be moved
+    /// over the layer's guest bytes unit for unit ([`HeldLayer::Remapped`]): both hold guest
+    /// memory's bytes in units of one size, in layouts the shader reads, and the surface lies
+    /// within the layer's largest level.
+    fn remaps(
+        &self,
+        upload: &switch_core::gpu::upload::TextureUpload,
+        held: &crate::readback::Held,
+        view: wgpu::TextureViewDimension,
+    ) -> bool {
+        let readable = |layout: switch_core::gpu::surface::Layout| match layout {
+            switch_core::gpu::surface::Layout::Pitch { pitch } => pitch != 0,
+            switch_core::gpu::surface::Layout::BlockLinear {
+                block_depth_gobs, ..
+            } => block_depth_gobs <= 1,
+        };
+        let Ok((format, Widen::None)) = sampled_texture_format(self.features(), upload.format)
+        else {
+            return false;
+        };
+        let unit = format.block_copy_size(None);
+        let (width, height) = (held.target.width, held.target.height);
+        let layer_end = upload.key.addr
+            + u64::from(
+                upload
+                    .key
+                    .layout
+                    .layer_stride(upload.key.row_bytes, upload.key.rows),
+            );
+        upload.raw
+            && upload.shrink == 0
+            && upload.row_bytes == upload.key.row_bytes
+            && view != wgpu::TextureViewDimension::D3
+            && (view != wgpu::TextureViewDimension::Cube || upload.layers == 6)
+            && view != wgpu::TextureViewDimension::CubeArray
+            && unit.is_some_and(|u| u % 4 == 0)
+            && held.target.depth.is_none()
+            && !self.holds_widened(&held.target)
+            && held.companion.is_none()
+            && held.other.is_none()
+            && held.texture.sample_count() == 1
+            && (held.texture.width(), held.texture.height()) == (width, height)
+            && held.texture.format().block_dimensions() == (1, 1)
+            && held.texture.format().block_copy_size(None) == unit
+            && held.target.row_bytes == width * unit.unwrap_or(0)
+            && readable(upload.key.layout)
+            && readable(held.target.layout)
+            && crate::held::surface_span(&held.target).end <= layer_end
+    }
+
+    /// Write `layer` of `upload`'s largest level into `into` from its guest bytes, with the
+    /// held surface `target`'s units moved over them where their addresses fall.
+    fn remap_held(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        into: &wgpu::Texture,
+        upload: &switch_core::gpu::upload::TextureUpload,
+        layer: u32,
+        surface: &wgpu::Texture,
+        target: &switch_core::gpu::upload::Target,
+    ) -> std::result::Result<(), String> {
+        use switch_core::gpu::surface::Layout;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unit = into
+            .format()
+            .block_copy_size(None)
+            .ok_or("a remapped image with no unit size")?;
+        let layer_len = upload.row_bytes as usize * upload.rows as usize;
+        let guest = texels(upload)?;
+        let at = layer as usize * layer_len;
+        let Some(rows) = guest.get(at..at + layer_len) else {
+            return Err("a remapped layer with too few texels".into());
+        };
+        let dest_padded = upload.row_bytes.div_ceil(align) * align;
+        let mut padded = vec![0u8; dest_padded as usize * upload.rows as usize];
+        for (line, row) in padded
+            .chunks_exact_mut(dest_padded as usize)
+            .zip(rows.chunks_exact(upload.row_bytes as usize))
+        {
+            line[..row.len()].copy_from_slice(row);
+        }
+        let dest = self.buffer(
+            "remapped layer",
+            &padded,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let held_padded = target.row_bytes.div_ceil(align) * align;
+        let held = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("remapped surface"),
+            size: u64::from(held_padded) * u64::from(target.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.scratch.push(Scratch::Buffer(held.clone()));
+        encoder.copy_texture_to_buffer(
+            surface.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &held,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(held_padded),
+                    rows_per_image: Some(target.height),
+                },
+            },
+            surface.size(),
+        );
+        let layout = |layout: Layout| match layout {
+            Layout::Pitch { pitch } => (0, pitch),
+            Layout::BlockLinear {
+                block_height_gobs, ..
+            } => (block_height_gobs.max(1), 0),
+        };
+        let (dest_gobs, dest_pitch) = layout(upload.key.layout);
+        let (held_gobs, held_pitch) = layout(target.layout);
+        let span = crate::held::surface_span(target);
+        let mut words = Vec::with_capacity(64);
+        for value in [
+            unit / 4,
+            upload.row_bytes / unit,
+            upload.rows,
+            upload.row_bytes,
+            dest_gobs,
+            dest_pitch,
+            dest_padded,
+            target.row_bytes,
+            held_gobs,
+            held_pitch,
+            held_padded,
+            (span.end - span.start) as u32,
+            target.row_bytes,
+            target.rows,
+            0,
+            0,
+        ] {
+            words.extend_from_slice(&value.to_le_bytes());
+        }
+        let parameters = self.buffer("remap", &words, wgpu::BufferUsages::UNIFORM);
+        let pipeline = self.remap_held_pipeline();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("remap"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: held.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dest.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("remap"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(
+                (upload.row_bytes / unit).div_ceil(8),
+                upload.rows.div_ceil(8),
+                1,
+            );
+        }
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &dest,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(dest_padded),
+                    rows_per_image: Some(upload.rows),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: into,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: upload.width,
+                height: upload.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// [`REMAP_HELD_WGSL`]'s pipeline, built once.
+    fn remap_held_pipeline(&mut self) -> wgpu::ComputePipeline {
+        if let Some(pipeline) = &self.remap_held {
+            return pipeline.clone();
+        }
+        let (_, module) = self.module("remap held", REMAP_HELD_WGSL);
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("remap held"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        self.remap_held = Some(pipeline.clone());
+        pipeline
+    }
+
     fn copy_through_buffer(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
