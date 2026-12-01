@@ -399,7 +399,7 @@ fn three_same(insn: u32) -> Option<Neon> {
             (true, true) => op::F32X4_GT,
             (true, false) => op::F32X4_GE,
         }),
-        (0xF, true) if size & 1 == 0 => Three::Step {
+        (0xF, true) if !unsigned && size & 1 == 0 => Three::Step {
             sqrt: size & 0b10 != 0,
         },
         _ => return None,
@@ -1285,5 +1285,18 @@ impl Emitter<'_> {
             }
         }
         self.neon_pop(true, d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::neon_writable;
+
+    #[test]
+    fn the_steps_are_written_but_the_unsigned_encodings_are_not() {
+        assert!(neon_writable(0xF200_4F52), "vrecps.f32 q2, q0, q1");
+        assert!(neon_writable(0xF220_4F52), "vrsqrts.f32 q2, q0, q1");
+        assert!(!neon_writable(0xF300_4F52), "vmaxnm.f32 q2, q0, q1");
+        assert!(!neon_writable(0xF320_4F52), "vminnm.f32 q2, q0, q1");
     }
 }

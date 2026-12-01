@@ -350,8 +350,7 @@ impl Cpu {
                     }
                 })
             }
-            (0xF, true) => {
-                // VRECPS and VRSQRTS.
+            (0xF, true) if !unsigned => {
                 let sqrt = size & 0b10 != 0;
                 self.neon_f32(a, b, quad, move |x, y| {
                     if sqrt {
@@ -359,6 +358,19 @@ impl Cpu {
                     } else {
                         2.0 - x * y
                     }
+                })
+            }
+            // VMAXNM and VMINNM: `size<1>` selects the minimum, a NaN loses to a number.
+            (0xF, true) if size & 1 == 0 => {
+                let minimum = size & 0b10 != 0;
+                self.neon_f32(a, b, quad, |x, y| {
+                    let (x, y) = (f64::from(x), f64::from(y));
+                    let r = if minimum {
+                        switch_arm::bits::fp_minnum(x, y)
+                    } else {
+                        switch_arm::bits::fp_maxnum(x, y)
+                    };
+                    r as f32
                 })
             }
             _ => return Err(self.neon_unimplemented(insn)),

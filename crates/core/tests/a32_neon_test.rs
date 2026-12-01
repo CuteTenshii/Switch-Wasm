@@ -82,6 +82,33 @@ fn the_floating_point_arithmetic_runs_lane_by_lane() {
 }
 
 #[test]
+fn the_newton_raphson_steps_and_the_number_preferring_extremes_have_distinct_encodings() {
+    let a = [1.0, 2.0, 0.5, -0.0];
+    let b = [4.0, 1.0, 3.0, 0.0];
+    assert_eq!(
+        lanes(&with_quads(a, b, &[0xF200_4F52]), 2),
+        [-2.0, 0.0, 0.5, 2.0],
+        "vrecps.f32"
+    );
+    assert_eq!(
+        lanes(&with_quads(a, b, &[0xF220_4F52]), 2),
+        [-0.5, 0.5, 0.75, 1.5],
+        "vrsqrts.f32"
+    );
+    let a = [1.0, 2.0, f32::NAN, -0.0];
+    assert_eq!(
+        lanes(&with_quads(a, b, &[0xF300_4F52]), 2),
+        [4.0, 2.0, 3.0, 0.0],
+        "vmaxnm.f32"
+    );
+    assert_eq!(
+        lanes(&with_quads(a, b, &[0xF320_4F52]), 2),
+        [1.0, 1.0, 3.0, -0.0],
+        "vminnm.f32"
+    );
+}
+
+#[test]
 fn the_integer_add_wraps_within_each_lane() {
     let mut cpu = new_cpu();
     cpu.set_vreg(
