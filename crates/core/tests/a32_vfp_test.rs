@@ -288,3 +288,47 @@ fn an_increment_after_transfer_without_writeback_leaves_its_base() {
         "d14 and d15 came back from the stack"
     );
 }
+
+/// Two NaN operands: the first signaling NaN wins, else the first quiet one, quieted. Values from `qemu-system-arm`.
+#[test]
+fn two_operand_arithmetic_picks_the_nan_as_the_architecture_does() {
+    let sum = |a: u32, b: u32, op: u32| {
+        r(
+            &with_singles(f32::from_bits(a), f32::from_bits(b), &[op, 0xEE11_3A90]),
+            3,
+        )
+    };
+    let (vadd, vsub) = (0xEE70_1A20, 0xEE70_1A60);
+    assert_eq!(
+        sum(0xFFFF_FFFF, 0x7FFF_FFFF, vadd),
+        0xFFFF_FFFF,
+        "first quiet NaN"
+    );
+    assert_eq!(
+        sum(0x7FFF_FFFF, 0xFFFF_FFFF, vsub),
+        0x7FFF_FFFF,
+        "vsub keeps the sign"
+    );
+    assert_eq!(
+        sum(0xFFFF_FFFF, 0x7F80_0001, vadd),
+        0x7FC0_0001,
+        "signaling NaN beats a quiet one"
+    );
+    assert_eq!(
+        sum(0x7FC0_0000, 0x3F80_0000, vsub),
+        0x7FC0_0000,
+        "a lone NaN"
+    );
+
+    let mut code = Vec::new();
+    for (reg, value) in [(0, 1), (1, 0x7FFF_FFFF), (2, 0xFFFF), (3, 0x7FFF_FFFF)] {
+        code.extend_from_slice(&load(reg, value));
+    }
+    code.extend([0xEC41_0B10, 0xEC43_2B11, 0xEE30_2B41, 0xEC53_2B12]); // vmov d0, d1; vsub.f64 d2, d0, d1; vmov r2, r3, d2
+    let cpu = run(&code);
+    assert_eq!(
+        (r(&cpu, 2), r(&cpu, 3)),
+        (1, 0x7FFF_FFFF),
+        "vsub.f64 keeps the first NaN"
+    );
+}

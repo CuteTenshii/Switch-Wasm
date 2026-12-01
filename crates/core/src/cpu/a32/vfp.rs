@@ -218,8 +218,18 @@ impl Cpu {
             ((vd << 1) | d_bit, (vn << 1) | n_bit, (vm << 1) | m_bit)
         };
         let negate = (insn >> 6) & 1 != 0;
+        let kind = ((insn >> 23) & 1, (insn >> 20) & 0b11);
 
-        match ((insn >> 23) & 1, (insn >> 20) & 0b11) {
+        if matches!(kind, (0, 0b10) | (0, 0b11) | (1, 0b00)) {
+            if let Some(nan) = self.vfp_nan_operand(double, rn, rm) {
+                let vnmul = kind == (0, 0b10) && negate;
+                self.vfp_store(double, rd, if vnmul { -nan } else { nan });
+                self.pc = self.pc.wrapping_add(4);
+                return Ok(());
+            }
+        }
+
+        match kind {
             (0, 0b00) | (0, 0b01) | (1, 0b01) | (1, 0b10) => {
                 self.a32_vfp_multiply_accumulate(insn, double, rd, rn, rm)
             }
@@ -257,6 +267,25 @@ impl Cpu {
             (self.vfp_f64(rn), self.vfp_f64(rm))
         } else {
             (f64::from(self.vfp_f32(rn)), f64::from(self.vfp_f32(rm)))
+        }
+    }
+
+    /// The NaN a two-operand op returns: the first signaling NaN, else the first quiet one, quieted.
+    fn vfp_nan_operand(&self, double: bool, rn: u8, rm: u8) -> Option<f64> {
+        if double {
+            let ops = [self.vfp_f64(rn), self.vfp_f64(rm)];
+            let pick = ops
+                .into_iter()
+                .find(|v| v.is_nan() && v.to_bits() & 1 << 51 == 0)
+                .or_else(|| ops.into_iter().find(|v| v.is_nan()))?;
+            Some(f64::from_bits(pick.to_bits() | 1 << 51))
+        } else {
+            let ops = [self.vfp_f32(rn), self.vfp_f32(rm)];
+            let pick = ops
+                .into_iter()
+                .find(|v| v.is_nan() && v.to_bits() & 1 << 22 == 0)
+                .or_else(|| ops.into_iter().find(|v| v.is_nan()))?;
+            Some(f64::from(f32::from_bits(pick.to_bits() | 1 << 22)))
         }
     }
 
