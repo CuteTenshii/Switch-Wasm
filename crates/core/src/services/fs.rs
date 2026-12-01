@@ -439,121 +439,21 @@ impl Cpu {
                 Ok(())
             }
             // 11 = OpenBisFileSystem(BisPartitionId): PRODINFOF, SAFE, USER and SYSTEM.
-            Some(11) => {
-                let partition = self.mem.read_u32(self.ipc_request_data(tls))?;
-                if !(BIS_PRODINFOF..=BIS_SYSTEM).contains(&partition) {
-                    self.warn_no_implementation("fsp-srv", cmd_id);
-                    return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
-                }
-                let key = self.reply_with_interface(tls, handle, "fsp-srv-fs")?;
-                self.set_mount(key, Mount::Bis(partition));
-                Ok(())
-            }
+            Some(11) => self.open_bis_file_system(tls, handle, cmd_id),
             // 200 = OpenDataStorageByCurrentProcess: the title's RomFS as a raw `IStorage`.
-            Some(200) => {
-                if self.process().romfs.is_none() {
-                    // No RomFS this session.
-                    return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
-                }
-                crate::trace!(
-                    Trace::Fs,
-                    "[fs] romfs -> {:#x} bytes",
-                    self.storage_source(None).map_or(0, |s| s.len())
-                );
-                self.reply_with_interface(tls, handle, "fsp-srv-storage")?;
-                Ok(())
-            }
+            Some(200) => self.open_romfs_storage(tls, handle),
             // 202 = OpenDataStorageByDataId: a registered data archive
             // ([`Cpu::add_data_archive`]), else a synthesized stand-in, or not found.
-            Some(202) => {
-                let data = self.ipc_request_data(tls);
-                let data_id = self.mem.read_u64(data.wrapping_add(8))?;
-                if !self.data_archives.contains_key(&data_id) {
-                    // Registered like a real archive, so a firmware one added later replaces it.
-                    if let Some((name, image)) = super::system_archive::synthesize(data_id) {
-                        self.log(
-                            Level::Info,
-                            &format!(
-                                "[fs] synthesized system data archive {name} ({data_id:016x})"
-                            ),
-                        );
-                        self.add_data_archive(
-                            data_id,
-                            Box::new(switch_formats::source::MemSource(image)),
-                        );
-                    }
-                }
-                if !self.data_archives.contains_key(&data_id) {
-                    self.log(
-                        Level::Warn,
-                        &format!(
-                            "[fs] no system data archive registered for data id {data_id:016x}"
-                        ),
-                    );
-                    return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
-                }
-                let key = self.reply_with_interface(tls, handle, "fsp-srv-storage")?;
-                self.process_mut().fs_storage_archive.insert(key, data_id);
-                if crate::trace::enabled(Trace::Fs) {
-                    let size = self.storage_source(Some(data_id)).map_or(0, |s| s.len());
-                    crate::traceln!("[fs] data archive {data_id:016x} -> {size:#x} bytes");
-                }
-                Ok(())
-            }
+            Some(202) => self.open_data_storage_by_data_id(tls, handle),
             // 203 = OpenPatchDataStorageByCurrentProcess. There is no update NCA, and
             // `QueryMountRomCacheSize` only treats `TargetNotFound` as "no patch".
             Some(203) => self.write_ipc_response(tls, TARGET_NOT_FOUND, &[], &[], &[]),
             // 21 = DeleteSaveDataFileSystem(u64 save data id), the id a scan reports.
-            Some(21) => {
-                let id = self.mem.read_u64(self.ipc_request_data(tls))?;
-                let result = match self
-                    .listed_saves()
-                    .into_iter()
-                    .find(|&(listed, _)| listed == id)
-                {
-                    Some((_, key)) => {
-                        self.delete_save_data(key);
-                        0
-                    }
-                    None => TARGET_NOT_FOUND,
-                };
-                self.write_ipc_response(tls, result, &[], &[], &[])
-            }
+            Some(21) => self.delete_save_data_by_id(tls),
             // 22/23 = Create(attribute, creation info, ...): a NAND save.
-            Some(22) | Some(23) => {
-                const CREATION_INFO: u32 = 0x40;
-                let data = self.ipc_request_data(tls);
-                let id = self.save_data_key(data);
-                crate::trace!(Trace::Fs, "[fs] save data {id}");
-                if id.cache.is_some() {
-                    let size = self
-                        .mem
-                        .read_u64(data.wrapping_add(u64::from(CREATION_INFO)))?
-                        as i64;
-                    let journal = self
-                        .mem
-                        .read_u64(data.wrapping_add(u64::from(CREATION_INFO + 8)))?
-                        as i64;
-                    self.create_cache_storage(id, size, journal);
-                } else {
-                    self.deleted_saves.remove(&id);
-                    self.save_data_mut(id);
-                }
-                self.write_ipc_response(tls, 0, &[], &[], &[])
-            }
+            Some(22) | Some(23) => self.create_save_data(tls),
             // 51/52/53 = Open(u8 space, attribute): a filesystem over the NAND save.
-            Some(51) | Some(52) | Some(53) => {
-                let id = self.save_data_key(self.ipc_request_data(tls).wrapping_add(8));
-                crate::trace!(Trace::Fs, "[fs] save data {id}");
-                if id.cache.is_some() && !self.cache_storage_exists(id) {
-                    return self.write_ipc_response(tls, TARGET_NOT_FOUND, &[], &[], &[]);
-                }
-                self.deleted_saves.remove(&id);
-                self.save_data_mut(id);
-                let key = self.reply_with_interface(tls, handle, "fsp-srv-fs")?;
-                self.set_mount(key, Mount::Save(id));
-                Ok(())
-            }
+            Some(51) | Some(52) | Some(53) => self.open_save_data_file_system(tls, handle),
             // 33 = DeleteCacheStorage(u16 index).
             Some(33) => {
                 let index = self.mem.read_u16(self.ipc_request_data(tls))?;
@@ -577,27 +477,7 @@ impl Cpu {
             }
             // 60 = all spaces, 61 = one space, 62 = the title's cache storage, 68 = filtered.
             Some(60) | Some(61) | Some(62) | Some(68) => {
-                let data = self.ipc_request_data(tls);
-                let space = self.mem.read_u8(data).unwrap_or(0);
-                let filter = match cmd_id {
-                    Some(68) => Some(self.save_data_filter(data.wrapping_add(8))),
-                    Some(62) => Some(SaveDataFilter {
-                        application_id: Some(self.program_id()),
-                        save_type: Some(SAVE_TYPE_CACHE),
-                        user: None,
-                        system_save_id: None,
-                        index: None,
-                    }),
-                    _ => None,
-                };
-                let infos = match cmd_id {
-                    Some(60) => self.save_data_infos(None, None),
-                    Some(62) => self.save_data_infos(None, filter),
-                    _ => self.save_data_infos(Some(space), filter),
-                };
-                let key = self.reply_with_interface(tls, handle, "fsp-srv-save-info-reader")?;
-                self.process_mut().fs_save_infos.insert(key, infos);
-                Ok(())
+                self.open_save_data_info_reader(tls, handle, cmd_id)
             }
             // 400 = OpenDeviceOperator.
             Some(400) => {
@@ -656,6 +536,147 @@ impl Cpu {
                 self.write_ipc_response(tls, 0, &[], &[], &[])
             }
         }
+    }
+
+    /// 11 = OpenBisFileSystem(BisPartitionId): PRODINFOF, SAFE, USER and SYSTEM.
+    fn open_bis_file_system(&mut self, tls: u64, handle: u64, cmd_id: Option<u32>) -> Result<()> {
+        let partition = self.mem.read_u32(self.ipc_request_data(tls))?;
+        if !(BIS_PRODINFOF..=BIS_SYSTEM).contains(&partition) {
+            self.warn_no_implementation("fsp-srv", cmd_id);
+            return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
+        }
+        let key = self.reply_with_interface(tls, handle, "fsp-srv-fs")?;
+        self.set_mount(key, Mount::Bis(partition));
+        Ok(())
+    }
+
+    /// 200 = OpenDataStorageByCurrentProcess: the title's RomFS as a raw `IStorage`.
+    fn open_romfs_storage(&mut self, tls: u64, handle: u64) -> Result<()> {
+        if self.process().romfs.is_none() {
+            // No RomFS this session.
+            return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
+        }
+        crate::trace!(
+            Trace::Fs,
+            "[fs] romfs -> {:#x} bytes",
+            self.storage_source(None).map_or(0, |s| s.len())
+        );
+        self.reply_with_interface(tls, handle, "fsp-srv-storage")?;
+        Ok(())
+    }
+
+    /// 202 = OpenDataStorageByDataId: a registered data archive
+    /// ([`Cpu::add_data_archive`]), else a synthesized stand-in, or not found.
+    fn open_data_storage_by_data_id(&mut self, tls: u64, handle: u64) -> Result<()> {
+        let data = self.ipc_request_data(tls);
+        let data_id = self.mem.read_u64(data.wrapping_add(8))?;
+        if !self.data_archives.contains_key(&data_id) {
+            // Registered like a real archive, so a firmware one added later replaces it.
+            if let Some((name, image)) = super::system_archive::synthesize(data_id) {
+                self.log(
+                    Level::Info,
+                    &format!("[fs] synthesized system data archive {name} ({data_id:016x})"),
+                );
+                self.add_data_archive(data_id, Box::new(switch_formats::source::MemSource(image)));
+            }
+        }
+        if !self.data_archives.contains_key(&data_id) {
+            self.log(
+                Level::Warn,
+                &format!("[fs] no system data archive registered for data id {data_id:016x}"),
+            );
+            return self.write_ipc_response(tls, PATH_NOT_FOUND, &[], &[], &[]);
+        }
+        let key = self.reply_with_interface(tls, handle, "fsp-srv-storage")?;
+        self.process_mut().fs_storage_archive.insert(key, data_id);
+        if crate::trace::enabled(Trace::Fs) {
+            let size = self.storage_source(Some(data_id)).map_or(0, |s| s.len());
+            crate::traceln!("[fs] data archive {data_id:016x} -> {size:#x} bytes");
+        }
+        Ok(())
+    }
+
+    /// 21 = DeleteSaveDataFileSystem(u64 save data id), the id a scan reports.
+    fn delete_save_data_by_id(&mut self, tls: u64) -> Result<()> {
+        let id = self.mem.read_u64(self.ipc_request_data(tls))?;
+        let result = match self
+            .listed_saves()
+            .into_iter()
+            .find(|&(listed, _)| listed == id)
+        {
+            Some((_, key)) => {
+                self.delete_save_data(key);
+                0
+            }
+            None => TARGET_NOT_FOUND,
+        };
+        self.write_ipc_response(tls, result, &[], &[], &[])
+    }
+
+    /// 22/23 = Create(attribute, creation info, ...): a NAND save.
+    fn create_save_data(&mut self, tls: u64) -> Result<()> {
+        const CREATION_INFO: u32 = 0x40;
+        let data = self.ipc_request_data(tls);
+        let id = self.save_data_key(data);
+        crate::trace!(Trace::Fs, "[fs] save data {id}");
+        if id.cache.is_some() {
+            let size =
+                self.mem
+                    .read_u64(data.wrapping_add(u64::from(CREATION_INFO)))? as i64;
+            let journal = self
+                .mem
+                .read_u64(data.wrapping_add(u64::from(CREATION_INFO + 8)))?
+                as i64;
+            self.create_cache_storage(id, size, journal);
+        } else {
+            self.deleted_saves.remove(&id);
+            self.save_data_mut(id);
+        }
+        self.write_ipc_response(tls, 0, &[], &[], &[])
+    }
+
+    /// 51/52/53 = Open(u8 space, attribute): a filesystem over the NAND save.
+    fn open_save_data_file_system(&mut self, tls: u64, handle: u64) -> Result<()> {
+        let id = self.save_data_key(self.ipc_request_data(tls).wrapping_add(8));
+        crate::trace!(Trace::Fs, "[fs] save data {id}");
+        if id.cache.is_some() && !self.cache_storage_exists(id) {
+            return self.write_ipc_response(tls, TARGET_NOT_FOUND, &[], &[], &[]);
+        }
+        self.deleted_saves.remove(&id);
+        self.save_data_mut(id);
+        let key = self.reply_with_interface(tls, handle, "fsp-srv-fs")?;
+        self.set_mount(key, Mount::Save(id));
+        Ok(())
+    }
+
+    /// 60 = all spaces, 61 = one space, 62 = the title's cache storage, 68 = filtered.
+    fn open_save_data_info_reader(
+        &mut self,
+        tls: u64,
+        handle: u64,
+        cmd_id: Option<u32>,
+    ) -> Result<()> {
+        let data = self.ipc_request_data(tls);
+        let space = self.mem.read_u8(data).unwrap_or(0);
+        let filter = match cmd_id {
+            Some(68) => Some(self.save_data_filter(data.wrapping_add(8))),
+            Some(62) => Some(SaveDataFilter {
+                application_id: Some(self.program_id()),
+                save_type: Some(SAVE_TYPE_CACHE),
+                user: None,
+                system_save_id: None,
+                index: None,
+            }),
+            _ => None,
+        };
+        let infos = match cmd_id {
+            Some(60) => self.save_data_infos(None, None),
+            Some(62) => self.save_data_infos(None, filter),
+            _ => self.save_data_infos(Some(space), filter),
+        };
+        let key = self.reply_with_interface(tls, handle, "fsp-srv-save-info-reader")?;
+        self.process_mut().fs_save_infos.insert(key, infos);
+        Ok(())
     }
 
     /// Fill the Manual filesystem for a Manual request: the root title's `HtmlDocument`, or for
