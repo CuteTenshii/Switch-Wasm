@@ -443,8 +443,12 @@ impl Gpu {
         if self.views.len() >= MAX_VIEWS {
             self.views.clear();
         }
+        let layered_as_2d = dimension == Some(wgpu::TextureViewDimension::D2)
+            && texture.depth_or_array_layers() > 1;
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension,
+            base_array_layer: 0,
+            array_layer_count: if layered_as_2d { Some(1) } else { None },
             ..Default::default()
         });
         self.views.insert(key, view.clone());

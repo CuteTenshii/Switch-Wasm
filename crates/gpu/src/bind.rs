@@ -538,13 +538,7 @@ impl Gpu {
         } else {
             upload
         };
-        // A size-only query binds as 2D, and the device refuses a 2D view of a layered texture.
-        if view_dimension == wgpu::TextureViewDimension::D2 && upload.layers > 1 {
-            return Err(format!(
-                "binds a {}-layer texture where the program declared a 2D one",
-                upload.layers
-            ));
-        }
+        // A 2D instruction samples layer 0 of an array; the view restricts itself there.
         // A cube view takes exactly six layers and a cube array a multiple of six; anything
         // else invalidates the whole command buffer.
         let layers = upload.layers.max(1);

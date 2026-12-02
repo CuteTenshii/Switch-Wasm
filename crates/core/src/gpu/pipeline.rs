@@ -20,8 +20,6 @@ pub enum Unsupported {
     /// A topology WebGPU lacks and that is not assembled into triangles (line loops);
     /// fans, quads and polygons go through [`Pipeline::expand`].
     Topology(Primitive),
-    /// Lines wider than a pixel: WebGPU's are one pixel.
-    LineWidth,
     /// A blend factor with no equivalent, or an unknown code.
     BlendFactor {
         code: u32,
@@ -56,7 +54,6 @@ impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unsupported::Topology(primitive) => write!(f, "no topology for {primitive:?}"),
-            Unsupported::LineWidth => write!(f, "lines wider than a pixel"),
             Unsupported::BlendFactor { code } => write!(f, "no blend factor for {code:#x}"),
             Unsupported::BlendEquation { code } => write!(f, "no blend equation for {code:#x}"),
             Unsupported::DepthCompare { code } => write!(f, "no depth comparison for {code:#x}"),
@@ -637,10 +634,8 @@ impl Pipeline {
         if wide_points.is_some() {
             topology = Topology::TriangleStrip;
         }
-        if matches!(primitive, Primitive::Lines | Primitive::LineStrip) && engine.line_width() > 1.0
-        {
-            return Err(Unsupported::LineWidth);
-        }
+        // WebGPU draws lines one pixel wide; wider ones are drawn at that width rather
+        // than falling back, which would latch the frame to the software rasterizer.
         Ok(Pipeline {
             topology,
             expand,
