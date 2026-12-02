@@ -1,0 +1,95 @@
+{
+  "$schema": "./compat.schema.json",
+  "statuses": ["Fails", "Boots", "Menus", "In-game", "Playable"],
+  "testHardware": "MacBook Air (M4, 24 GB of RAM)",
+  "entries": [
+    {
+      "title": "Minecraft",
+      "titleId": "0100D71004694000",
+      "version": "1.0.0",
+      "status": "Playable",
+      "notes": "Fully playable at 30-40 fps.",
+      "measured": "2026-11-15"
+    },
+    {
+      "title": "Just Dance 2017",
+      "titleId": "0100BCE000598000",
+      "version": "1.0.0",
+      "status": "Playable",
+      "notes": "Fully playable at a stable 60 fps, with Joy-Con motion, no known issues.",
+      "measured": "2026-11-28"
+    },
+    {
+      "title": "Just Dance 2022",
+      "titleId": "0100EA6014BB8000",
+      "version": "326704.600931",
+      "status": "Playable",
+      "notes": "Fully playable at a stable 60 fps, with Joy-Con motion, no known issues.",
+      "measured": "2026-11-28"
+    },
+    {
+      "title": "Just Dance 2019",
+      "titleId": "010075600AE96000",
+      "version": "284652.419607",
+      "status": "Playable",
+      "notes": "Fully playable at a stable 60 fps, with Joy-Con motion, no known issues.",
+      "measured": "2026-11-28"
+    },
+    {
+      "title": "The Legend of Zelda: Echoes of Wisdom",
+      "titleId": "01008CF01BAAC000",
+      "version": "1.0.0",
+      "status": "In-game",
+      "notes": "Falls back to the software rasterizer. The prologue's first scene by frame 125, but the right half of the screen is a 2x-zoomed copy of the left.",
+      "measured": "2026-11-14"
+    },
+    {
+      "title": "Mario Kart 8 Deluxe",
+      "titleId": "0100152000022000",
+      "version": "1.0.0",
+      "status": "In-game",
+      "notes": "Reaches gameplay but many textures fail to load or load intermittently, and the frame rate is low.",
+      "measured": "2026-12-02"
+    },
+    {
+      "title": "Home Menu (qlaunch)",
+      "titleId": "0100000000001000",
+      "version": "21.2.0",
+      "status": "Menus",
+      "notes": "Navigable: settings can be browsed and changed, and the album and profile pages open as applets.",
+      "measured": "2026-11-14"
+    },
+    {
+      "title": "A Short Hike",
+      "titleId": "01004890117B2000",
+      "version": "1.0.0",
+      "status": "Menus",
+      "notes": "Its title screen at frame 1500 (11.9B steps), with the button glyph in \"press … to start\" missing.",
+      "measured": "2026-11-14"
+    },
+    {
+      "title": "Tomodachi Life: Living the Dream",
+      "titleId": "010051F0207B2000",
+      "version": "1.0.0",
+      "status": "Boots",
+      "notes": "Its loading screen through frame 1500 (19.3B steps).",
+      "measured": "2026-11-14"
+    },
+    {
+      "title": "Persona 5 Royal",
+      "titleId": "01005CA01580E000",
+      "version": "1.0.0",
+      "status": "Menus",
+      "notes": "Its main menu at frame 3810 (pressing A past the system-data screen and the title), all on the device but about 6 s a frame from the title on.",
+      "measured": "2026-11-14"
+    },
+    {
+      "title": "Just Dance 2023",
+      "titleId": "0100BEE017FC0000",
+      "version": "1.0.0",
+      "status": null,
+      "notes": "Falls back to the software rasterizer; how far it gets is not recorded.",
+      "measured": "2026-11-14"
+    }
+  ]
+}

@@ -290,10 +290,25 @@ body.touch-controls:is([data-state="loaded"], [data-state="running"], [data-stat
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.library-format {
-  font-family: var(--mono);
+.library-compat {
   font-size: var(--text-xs);
-  color: var(--dim);
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+.compat-playable { background: #16a34a22; color: #16a34a; }
+.compat-ingame { background: #2563eb22; color: #2563eb; }
+.compat-menus { background: #ca8a0422; color: #ca8a04; }
+.compat-boots { background: #ea580c22; color: #ea580c; }
+.compat-fails { background: #dc262622; color: #dc2626; }
+.library-caption {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  padding: 4px 0 8px;
+  font-size: var(--text-xs);
+  color: var(--muted);
 }
 
 .muted { color: var(--muted); }

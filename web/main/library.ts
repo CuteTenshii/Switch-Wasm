@@ -9,6 +9,7 @@ import { $, el } from './dom';
 import { hasProdKeys, onKeysChanged, revealKeys } from './keys';
 import { log } from './log';
 import { call } from './rpc';
+import { compatStatus } from './compat';
 import { knownTitle } from './titles';
 
 const LISTED = /\.(nsp|nsz|xci|nro)$/i;
@@ -57,10 +58,6 @@ openButton.hidden = !canPickFolder;
 
 function isNro(found: Found): boolean {
   return /\.nro$/i.test(found.file.name);
-}
-
-function format(found: Found): string {
-  return (found.file.name.match(/\.(\w+)$/)?.[1] ?? '').toUpperCase();
 }
 
 function bareName(found: Found): string {
@@ -151,7 +148,12 @@ function renderRow(row: Row): HTMLElement {
   const detail = describe(row);
   if (detail) meta.appendChild(el('span', 'library-detail', detail));
   button.appendChild(meta);
-  button.appendChild(el('span', 'library-format', format(row.found)));
+  const status = compatStatus(row.found.peek?.title_id ?? '');
+  if (status) {
+    const badge = el('span', 'library-compat compat-' + status.toLowerCase().replace('-', ''));
+    badge.textContent = status;
+    button.appendChild(badge);
+  }
   button.addEventListener('click', () => void launch(row));
   item.appendChild(button);
   return item;

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["statuses", "testHardware", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "statuses": {
+      "description": "Compatibility tiers, lowest to highest.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "testHardware": {
+      "description": "The machine every entry was measured on.",
+      "type": "string"
+    },
+    "entries": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": ["title", "titleId", "version", "status", "notes", "measured"],
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "description": "Display name of the game.",
+          "type": "string"
+        },
+        "titleId": {
+          "description": "16-hex-digit Nintendo title ID.",
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{16}$"
+        },
+        "version": {
+          "description": "The version tested (NACP display version).",
+          "type": "string"
+        },
+        "status": {
+          "description": "Compatibility tier, or null when not yet determined.",
+          "type": ["string", "null"],
+          "enum": ["Fails", "Boots", "Menus", "In-game", "Playable", null]
+        },
+        "notes": {
+          "description": "What the game does and where it stops.",
+          "type": "string"
+        },
+        "measured": {
+          "description": "When the entry was last tested (YYYY-MM-DD, with an optional suffix).",
+          "type": "string"
+        }
+      }
+    }
+  }
+}
