@@ -1061,7 +1061,8 @@ impl Cpu {
                     let memory = self
                         .ipc_request_copy_handles(tls)
                         .first()
-                        .and_then(|h| self.transfer_memories.get(h));
+                        .and_then(|h| self.transfer_memories.get(h))
+                        .map(|memory| &memory.pages);
                     if let Some(memory) = memory {
                         let n = contents.len().min(memory.size());
                         memory.read_into(0, &mut contents[..n])?;

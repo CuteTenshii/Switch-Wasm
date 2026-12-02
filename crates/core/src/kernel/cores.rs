@@ -252,13 +252,13 @@ impl Cpu {
             thread.kernel_pending = false;
         }
         // SetHeapSize, SetMemoryPermission, Map/UnmapMemory, ExitProcess,
-        // Map/UnmapSharedMemory, Map/UnmapPhysicalMemory, the process memory
+        // Map/UnmapSharedMemory, CreateTransferMemory, Map/UnmapPhysicalMemory, the process memory
         // calls; and SetThreadActivity and GetThreadContext3, which must find a
         // paused thread stopped and its registers current (a garbage collector
         // stopping the world).
         if matches!(
             imm,
-            0x01 | 0x02 | 0x04 | 0x05 | 0x07 | 0x13 | 0x14 | 0x2C | 0x2D | 0x32 | 0x33 | 0x73
+            0x01 | 0x02 | 0x04 | 0x05 | 0x07 | 0x13 | 0x14 | 0x15 | 0x2C | 0x2D | 0x32 | 0x33 | 0x73
                 ..=0x78
         ) {
             self.quiesce_cores();

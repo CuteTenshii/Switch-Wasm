@@ -223,8 +223,8 @@ pub struct Machine {
     pub(crate) shared_buffer_slot: u32,
     /// The pages behind the usable slots, mapped at `SHARED_BUFFER_ADDR` in each process that asks.
     pub(crate) shared_buffer_pages: Option<std::sync::Arc<crate::mem::SharedPages>>,
-    /// Transfer memory objects by handle: the creator's pages, shared.
-    pub(crate) transfer_memories: IdMap<u64, std::sync::Arc<crate::mem::SharedPages>>,
+    /// Transfer memory objects by handle.
+    pub(crate) transfer_memories: IdMap<u64, crate::kernel::handles::TransferMemory>,
     /// See [`Cpu::set_operation_mode`].
     pub(crate) operation_mode: OperationMode,
     /// Last `SetTerminateResult`, read back by `GetLastApplicationExitReason`.

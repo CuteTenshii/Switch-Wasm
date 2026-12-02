@@ -47,6 +47,67 @@ fn ldr_ro_maps_a_module_where_nothing_else_lives() {
 }
 
 #[test]
+fn ldr_ro_takes_the_callers_buffers_until_the_module_is_unloaded() {
+    let (mut cpu, handle) = ldr_ro_session();
+    let tls = cpu.tls_base();
+    // The first request backs pages of its own.
+    ldr_ro_request(&mut cpu, handle, 4, &[]);
+    let before = cpu.mem.mapped_bytes();
+
+    ldr_ro_request(&mut cpu, handle, 0, &[NRO_SOURCE, 0x3000, NRO_BSS, 0x1000]);
+    let base = cpu.mem.read_u64(tls + 0x20).unwrap();
+    assert!(
+        cpu.mem.read_u8(NRO_SOURCE).is_err(),
+        "the NRO buffer is still readable"
+    );
+    assert!(
+        cpu.mem.write_u8(NRO_BSS, 1).is_err(),
+        "the BSS buffer is still writable"
+    );
+    assert_eq!(cpu.mem.mapped_bytes_in(NRO_SOURCE, NRO_SOURCE + 0x3000), 0);
+    assert_eq!(
+        cpu.mem.mapped_bytes(),
+        before + 0x1000,
+        "the image was copied, not moved; only the BSS is new"
+    );
+
+    cpu.mem.write_u8(base + 0x2000, 0xCC).unwrap();
+    ldr_ro_request(&mut cpu, handle, 1, &[base]);
+    assert_eq!(cpu.mem.read_u32(tls + 0x18).unwrap(), 0);
+    assert_eq!(
+        cpu.mem.read_u8(NRO_SOURCE + 0x2000).unwrap(),
+        0xCC,
+        "the module's pages did not go back to the caller"
+    );
+    assert!(cpu.mem.write_u8(NRO_BSS, 1).is_ok());
+}
+
+#[test]
+fn ldr_ro_refuses_overlapping_or_lent_buffers() {
+    const INVALID_ADDRESS: u32 = 22 | (1025 << 9);
+    let (mut cpu, handle) = ldr_ro_session();
+    let tls = cpu.tls_base();
+
+    ldr_ro_request(
+        &mut cpu,
+        handle,
+        0,
+        &[NRO_SOURCE, 0x3000, NRO_SOURCE + 0x2000, 0x1000],
+    );
+    assert_eq!(cpu.mem.read_u32(tls + 0x18).unwrap(), INVALID_ADDRESS);
+
+    ldr_ro_request(&mut cpu, handle, 0, &[NRO_SOURCE, 0x3000, NRO_BSS, 0x1000]);
+    assert_eq!(cpu.mem.read_u32(tls + 0x18).unwrap(), 0);
+    ldr_ro_request(
+        &mut cpu,
+        handle,
+        0,
+        &[NRO_SOURCE, 0x3000, NRO_BSS + 0x1000, 0x1000],
+    );
+    assert_eq!(cpu.mem.read_u32(tls + 0x18).unwrap(), INVALID_ADDRESS);
+}
+
+#[test]
 fn ldr_ro_unload_frees_the_address_space_and_the_protection() {
     // Unloading removes the pages and the `.text` read-only marking.
     let (mut cpu, handle) = ldr_ro_session();
@@ -74,9 +135,16 @@ fn ldr_ro_two_modules_do_not_overlap() {
     let (mut cpu, handle) = ldr_ro_session();
     let tls = cpu.tls_base();
 
+    const SECOND: u64 = 0x1020_0000;
+    cpu.mem.map(SECOND, &test_nro_image()).unwrap();
     ldr_ro_request(&mut cpu, handle, 0, &[NRO_SOURCE, 0x3000, NRO_BSS, 0x1000]);
     let first = cpu.mem.read_u64(tls + 0x20).unwrap();
-    ldr_ro_request(&mut cpu, handle, 0, &[NRO_SOURCE, 0x3000, NRO_BSS, 0x1000]);
+    ldr_ro_request(
+        &mut cpu,
+        handle,
+        0,
+        &[SECOND, 0x3000, SECOND + 0x3000, 0x1000],
+    );
     let second = cpu.mem.read_u64(tls + 0x20).unwrap();
     assert_eq!(
         second,

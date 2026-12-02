@@ -2,6 +2,7 @@
 
 use crate::cpu::{ArbiterWait, Cpu, HID_SHMEM_SIZE, PL_SHMEM_SIZE};
 use crate::kernel::cores::Handback;
+use crate::kernel::handles::TransferMemory;
 use crate::mem::{MemoryState, Permission, StateRun};
 use crate::{Error, Result};
 use std::fmt::Write;
@@ -9,7 +10,17 @@ use std::fmt::Write;
 mod send_sync_request;
 
 const RESULT_OK: u64 = 0;
+
+/// Whether `[a, a + size)` and `[b, b + size)` meet, or either wraps.
+fn overlap(a: u64, b: u64, size: u64) -> bool {
+    a.checked_add(size)
+        .zip(b.checked_add(size))
+        .is_none_or(|(a_end, b_end)| a < b_end && b < a_end)
+}
+
 const RESULT_INVALID_MEMORY_RANGE: u64 = 0x8000_DC01;
+/// Kernel description 106: the range is not the caller's memory to lend.
+const RESULT_INVALID_CURRENT_MEMORY: u64 = 1 | (106 << 9);
 // Kernel (module 1) description 114: invalid handle.
 const RESULT_INVALID_HANDLE: u64 = 1 | (114 << 9);
 // Kernel descriptions 57 and 116: invalid core id and ideal core outside the mask.
@@ -168,20 +179,36 @@ impl Cpu {
         Ok(())
     }
 
-    /// MapMemory(dst, src, size): really back dst, since `virtmemFindStack` looks
-    /// for unmapped ranges to place the next thread's stack mirror.
+    /// MapMemory(dst, src, size): src's pages move to dst and src faults until unmapped.
+    /// dst is really backed, since `virtmemFindStack` looks for unmapped ranges to
+    /// place the next thread's stack mirror.
     fn svc_map_memory(&mut self) -> Result<()> {
         let dst = self.read_zr(0);
         let src = self.read_zr(1);
-        let size = self.read_zr(2) as usize;
-        if dst == 0 || size == 0 {
+        let size = self.read_zr(2);
+        let page = crate::mem::PAGE_SIZE as u64 - 1;
+        if dst == 0
+            || size == 0
+            || (dst | src | size) & page != 0
+            || overlap(dst, src, size)
+            || dst + size > crate::mem::ADDRESS_SPACE_SIZE
+        {
             self.write_zr(0, RESULT_INVALID_MEMORY_RANGE);
+            return Ok(());
+        }
+        let end = src + size;
+        let lendable = self.mem.owns_range(src, end)
+            && self.mem.lendable(src, end)
+            && self.mem.lendable(dst, dst + size);
+        if !lendable {
+            self.write_zr(0, RESULT_INVALID_CURRENT_MEMORY);
             return Ok(());
         }
         if crate::trace::enabled(crate::trace::Trace::Map) {
             crate::traceln!("[map] MapMemory dst={dst:#x} src={src:#x} size={size:#x}");
         }
-        self.mem.copy_range(dst, src, size)?;
+        self.mem.move_pages(dst, src, size)?;
+        self.mem.revoke(src, end);
         self.write_zr(0, RESULT_OK);
         Ok(())
     }
@@ -251,10 +278,14 @@ impl Cpu {
             return Ok(());
         }
         let src = self.read_zr(1);
-        let size = self.read_zr(2) as usize;
-        if dst != 0 && src != 0 && size != 0 {
-            self.mem.copy_range(src, dst, size)?;
-            self.mem.unmap(dst, size as u64);
+        let size = self.read_zr(2);
+        let page = crate::mem::PAGE_SIZE as u64 - 1;
+        let movable = (dst | src | size) & page == 0
+            && !overlap(dst, src, size)
+            && self.mem.lendable(dst, dst + size);
+        if dst != 0 && src != 0 && size != 0 && movable {
+            self.mem.restore(src, src + size);
+            self.mem.move_pages(src, dst, size)?;
         }
         self.write_zr(0, RESULT_OK);
         Ok(())
@@ -643,17 +674,27 @@ impl Cpu {
         Ok(())
     }
 
-    /// CreateTransferMemory(addr, size, perm): the creator's pages become a shared
-    /// block, so a process the memory is passed to sees what the creator writes.
+    /// CreateTransferMemory(addr, size, perm): the creator's pages become a block, which
+    /// the creator keeps only as `perm` allows until the last handle closes.
     fn svc_create_transfer_memory(&mut self) -> Result<()> {
-        // Kernel description 106: the range is not the caller's memory.
-        const RESULT_INVALID_CURRENT_MEMORY: u64 = 1 | (106 << 9);
+        // Kernel description 108.
+        const RESULT_INVALID_NEW_MEMORY_PERMISSION: u64 = 1 | (108 << 9);
         let addr = self.read_zr(1);
         let size = self.read_zr(2);
+        let perm = match self.read_zr(3) as u32 {
+            0 => Permission::None,
+            1 => Permission::Read,
+            3 => Permission::ReadWrite,
+            _ => {
+                self.write_zr(0, RESULT_INVALID_NEW_MEMORY_PERMISSION);
+                return Ok(());
+            }
+        };
         // Untouched heap is the guest's too; the block backs every page of the range,
         // so it must fit under the memory cap once it replaces what is backed there.
         let owned = addr.checked_add(size).is_some_and(|end| {
             self.mem.owns_range(addr, end)
+                && self.mem.lendable(addr, end)
                 && self.mem.mapped_bytes() - self.mem.mapped_bytes_in(addr, end) + size
                     <= self.mem.max_mapped_bytes()
         });
@@ -672,8 +713,22 @@ impl Cpu {
                 self.mem.read_into(addr + offset as u64, &mut contents)?;
                 block.write(offset as u32, &contents)?;
             }
-            self.mem.map_shared(addr, &block)?;
-            self.transfer_memories.insert(handle, block);
+            let end = addr + size as u64;
+            match perm {
+                Permission::None => self.mem.revoke(addr, end),
+                Permission::Read => {
+                    self.mem.map_shared(addr, &block)?;
+                    self.mem.mark_readonly(addr, end);
+                }
+                _ => self.mem.map_shared(addr, &block)?,
+            }
+            let memory = TransferMemory {
+                pages: block,
+                owner: self.pid,
+                addr,
+                perm,
+            };
+            self.transfer_memories.insert(handle, memory);
         }
         self.write_zr(0, RESULT_OK);
         self.write_zr(1, handle);
@@ -1013,19 +1068,25 @@ mod tests {
         );
     }
 
+    /// CreateTransferMemory over `[addr, addr + size)` with `perm`: the result and the handle.
+    fn create_transfer_memory(cpu: &mut Cpu, addr: u64, size: u64, perm: u64) -> (u64, u64) {
+        cpu.write_zr(1, addr);
+        cpu.write_zr(2, size);
+        cpu.write_zr(3, perm);
+        cpu.horizon_syscall(0x15).unwrap();
+        (cpu.read_zr(0), cpu.read_zr(1))
+    }
+
     #[test]
     fn a_transfer_memory_is_the_creators_pages_and_goes_with_its_last_handle() {
         const ADDR: u32 = 0x0900_0000;
         let mut cpu = Cpu::new();
         cpu.mem.map_zero(u64::from(ADDR), 0x2000).unwrap();
         cpu.mem.write_u32(u64::from(ADDR + 4), 7).unwrap();
-        cpu.write_zr(1, u64::from(ADDR));
-        cpu.write_zr(2, 0x2000);
-        cpu.horizon_syscall(0x15).unwrap();
-        assert_eq!(cpu.read_zr(0), 0);
-        let handle = cpu.read_zr(1);
+        let (result, handle) = create_transfer_memory(&mut cpu, u64::from(ADDR), 0x2000, 3);
+        assert_eq!(result, 0);
 
-        let memory = cpu.transfer_memories[&handle].clone();
+        let memory = cpu.transfer_memories[&handle].pages.clone();
         assert_eq!(memory.read_u32(4).unwrap(), 7, "the contents were not kept");
         cpu.mem.write_u32(u64::from(ADDR + 0x1000), 9).unwrap();
         assert_eq!(
@@ -1036,6 +1097,68 @@ mod tests {
 
         cpu.close_handle(handle);
         assert!(cpu.transfer_memories.is_empty());
+        memory.write_u32(0x1000, 1).unwrap();
+        assert_eq!(
+            cpu.mem.read_u32(u64::from(ADDR + 0x1000)).unwrap(),
+            9,
+            "the creator's pages are still the object's"
+        );
+    }
+
+    #[test]
+    fn a_transfer_memory_without_access_takes_the_range_until_its_last_handle() {
+        const ADDR: u64 = 0x0900_0000;
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        cpu.mem.write_u32(ADDR + 4, 7).unwrap();
+        let (result, handle) = create_transfer_memory(&mut cpu, ADDR, 0x2000, 0);
+        assert_eq!(result, 0);
+        assert!(
+            cpu.mem.read_u32(ADDR + 4).is_err(),
+            "the creator can still read"
+        );
+        assert!(
+            cpu.mem.write_u32(ADDR + 0x1000, 1).is_err(),
+            "the creator can still write"
+        );
+        let (again, _) = create_transfer_memory(&mut cpu, ADDR, 0x1000, 0);
+        assert_eq!(again, 1 | (106 << 9), "lent memory was lent again");
+
+        cpu.transfer_memories[&handle]
+            .pages
+            .write_u32(8, 9)
+            .unwrap();
+        cpu.close_handle(handle);
+        assert_eq!(cpu.mem.read_u32(ADDR + 4).unwrap(), 7);
+        assert_eq!(
+            cpu.mem.read_u32(ADDR + 8).unwrap(),
+            9,
+            "the object's contents did not come back"
+        );
+        assert!(cpu.mem.write_u32(ADDR + 0x1000, 1).is_ok());
+    }
+
+    #[test]
+    fn a_read_only_transfer_memory_refuses_the_creators_stores_until_its_last_handle() {
+        const ADDR: u64 = 0x0900_0000;
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        cpu.mem.write_u32(ADDR, 7).unwrap();
+        let (result, handle) = create_transfer_memory(&mut cpu, ADDR, 0x1000, 1);
+        assert_eq!(result, 0);
+        assert_eq!(cpu.mem.read_u32(ADDR).unwrap(), 7);
+        assert!(cpu.mem.write_u32(ADDR, 1).is_err());
+        cpu.close_handle(handle);
+        assert!(cpu.mem.write_u32(ADDR, 1).is_ok());
+    }
+
+    #[test]
+    fn a_transfer_memory_with_execute_permission_is_refused() {
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        let (result, _) = create_transfer_memory(&mut cpu, 0x0900_0000, 0x1000, 5);
+        assert_eq!(result, 1 | (108 << 9));
+        assert!(cpu.transfer_memories.is_empty());
     }
 
     #[test]
@@ -1045,10 +1168,8 @@ mod tests {
         cpu.mem.map_zero(ADDR, 0x2000).unwrap();
         let before = cpu.mem.mapped_bytes();
         for size in [0x3000, 0x100_0000_0000, u64::MAX & !0xFFF] {
-            cpu.write_zr(1, ADDR);
-            cpu.write_zr(2, size);
-            cpu.horizon_syscall(0x15).unwrap();
-            assert_eq!(cpu.read_zr(0), 1 | (106 << 9), "size {size:#x}");
+            let (result, _) = create_transfer_memory(&mut cpu, ADDR, size, 0);
+            assert_eq!(result, 1 | (106 << 9), "size {size:#x}");
         }
         assert!(cpu.transfer_memories.is_empty());
         assert_eq!(cpu.mem.mapped_bytes(), before);
@@ -1062,11 +1183,9 @@ mod tests {
         cpu.mem.soft_map_zero(ADDR, ADDR + 0x10_0000);
         cpu.mem.map_zero(ADDR, 0x1000).unwrap();
         cpu.mem.write_u32(ADDR + 4, 7).unwrap();
-        cpu.write_zr(1, ADDR);
-        cpu.write_zr(2, 0x4000);
-        cpu.horizon_syscall(0x15).unwrap();
-        assert_eq!(cpu.read_zr(0), 0);
-        let memory = cpu.transfer_memories[&cpu.read_zr(1)].clone();
+        let (result, handle) = create_transfer_memory(&mut cpu, ADDR, 0x4000, 3);
+        assert_eq!(result, 0);
+        let memory = cpu.transfer_memories[&handle].pages.clone();
         assert_eq!(
             memory.read_u32(4).unwrap(),
             7,
@@ -1084,10 +1203,8 @@ mod tests {
         cpu.mem.map_zero(ADDR, 0x1000).unwrap();
         let before = cpu.mem.mapped_bytes();
         cpu.mem.set_max_mapped_bytes(before + 0x2000);
-        cpu.write_zr(1, ADDR);
-        cpu.write_zr(2, 0x4000);
-        cpu.horizon_syscall(0x15).unwrap();
-        assert_eq!(cpu.read_zr(0), 1 | (106 << 9));
+        let (result, _) = create_transfer_memory(&mut cpu, ADDR, 0x4000, 3);
+        assert_eq!(result, 1 | (106 << 9));
         assert!(cpu.transfer_memories.is_empty());
         assert_eq!(cpu.mem.mapped_bytes(), before);
     }

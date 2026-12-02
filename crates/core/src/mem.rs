@@ -208,6 +208,8 @@ struct Meta {
     read_watch: (u64, u64),
     /// Shared memory mapped here, as `(first page, block)`; its pages are the block's.
     shared: Vec<(usize, std::sync::Arc<SharedPages>)>,
+    /// Ranges the kernel lent out, end-exclusive: any access faults. See [`Memory::revoke`].
+    revoked: Vec<(u64, u64)>,
 }
 
 /// The last address a watchpoint saw, or none.
@@ -458,6 +460,7 @@ impl Memory {
                 watch: (1, 0),
                 read_watch: (1, 0),
                 shared: Vec::new(),
+                revoked: Vec::new(),
             }),
             zero: Box::new([0u8; PAGE_SIZE]),
             mapped_pages: AtomicUsize::new(0),
@@ -869,6 +872,12 @@ impl Memory {
     #[cold]
     #[inline(never)]
     fn allocate_page(&self, idx: usize) -> Result<*mut Page> {
+        let addr = (idx as u64) << PAGE_BITS;
+        if self.is_revoked(addr) {
+            return Err(Error::Cpu(format!(
+                "write to lent-out address {addr:#010x}"
+            )));
+        }
         if self.mapped_pages.load(Relaxed) >= self.meta().max_mapped_pages {
             return Err(Error::Cpu(format!(
                 "out of guest memory: exceeded the {} MiB cap",
@@ -983,6 +992,11 @@ impl Memory {
     #[inline(never)]
     fn page_ref_unmapped(&self, idx: usize) -> Result<&[u8; PAGE_SIZE]> {
         let addr = (idx as u64) << PAGE_BITS;
+        if self.is_revoked(addr) {
+            return Err(Error::Cpu(format!(
+                "read from lent-out address {addr:#010x}"
+            )));
+        }
         let soft = self.meta().soft;
         if addr >= soft.0 && addr < soft.1 {
             return Ok(&self.zero);
@@ -991,6 +1005,81 @@ impl Memory {
             "read from unmapped address {:#010x}",
             addr
         )))
+    }
+
+    fn is_revoked(&self, addr: u64) -> bool {
+        self.meta()
+            .revoked
+            .iter()
+            .any(|&(s, e)| addr >= s && addr < e)
+    }
+
+    /// Take `[start, end)` from the guest, as the kernel does to memory it lends: its pages
+    /// are dropped and any access faults until [`Memory::restore`]. Runs while the other
+    /// cores are paused.
+    pub fn revoke(&self, start: u64, end: u64) {
+        self.unmap(start, end.saturating_sub(start));
+        self.meta_mut().revoked.push((start, end));
+    }
+
+    /// Give back the revoked part of `[start, end)`, unbacked.
+    pub fn restore(&self, start: u64, end: u64) {
+        let revoked = std::mem::take(&mut self.meta_mut().revoked);
+        self.meta_mut().revoked = revoked
+            .into_iter()
+            .flat_map(|(s, e)| [(s, e.min(start)), (s.max(end), e)])
+            .filter(|&(s, e)| s < e)
+            .collect();
+    }
+
+    /// Whether the kernel may lend `[start, end)`: no part is revoked or shared memory.
+    pub fn lendable(&self, start: u64, end: u64) -> bool {
+        let (first, last) = (
+            Self::page_index(start),
+            end.div_ceil(PAGE_SIZE as u64) as usize,
+        );
+        !self
+            .meta()
+            .revoked
+            .iter()
+            .any(|&(s, e)| start < e && s < end)
+            && !self
+                .meta()
+                .shared
+                .iter()
+                .any(|(at, block)| first < at + block.pages.len() && *at < last)
+    }
+
+    /// Move the pages of `[src, src + size)` to `dst`, as `svcMapMemory` does: the same
+    /// storage, no longer at `src`. Unbacked source pages arrive zeroed, and what `dst`
+    /// held is dropped. Page-aligned, `src` [`Memory::lendable`]; runs while the other
+    /// cores are paused.
+    pub fn move_pages(&self, dst: u64, src: u64, size: u64) -> Result<()> {
+        let fresh = size - self.mapped_bytes_in(src, src + size);
+        let dropped = self.mapped_bytes_in(dst, dst + size);
+        if self.mapped_bytes() - dropped + fresh > self.max_mapped_bytes() {
+            return Err(Error::Cpu(format!(
+                "out of guest memory: exceeded the {} MiB cap",
+                self.max_mapped_bytes() / (1024 * 1024)
+            )));
+        }
+        self.dirty_code_range(src, size);
+        self.unmap(dst, size);
+        let (from, to) = (Self::page_index(src), Self::page_index(dst));
+        for i in 0..(size as usize / PAGE_SIZE) {
+            let block = self.block(from + i);
+            let page = block.slot(from + i).load(Relaxed);
+            if page.is_null() {
+                self.allocate_page(to + i)?;
+                continue;
+            }
+            block.slot(from + i).store(std::ptr::null_mut(), Relaxed);
+            self.count_unbacked(block, from + i);
+            let table = self.block_mut(to + i);
+            table.slot(to + i).store(page, Relaxed);
+            self.count_backed(table, to + i);
+        }
+        Ok(())
     }
 
     /// Whether a real page backs `addr`, so `svcQueryMemory` walks see free pages.
@@ -1866,23 +1955,6 @@ impl Memory {
         // The translator must hear about writes it did not see.
         self.dirty_code_range(addr, buf.len() as u64);
         Ok(())
-    }
-
-    /// Copy `size` bytes from `src` to `dst` in place of `svcMapMemory` aliasing,
-    /// which page storage here cannot share. Untouched source pages give zeros.
-    pub fn copy_range(&self, dst: u64, src: u64, size: usize) -> Result<()> {
-        let mut buf = vec![0u8; size];
-        let mut pos = 0usize;
-        while pos < size {
-            let addr = src.wrapping_add(pos as u64);
-            let off = Self::in_page_offset(addr);
-            let n = (PAGE_SIZE - off).min(size - pos);
-            if let Ok(page) = self.page_ref(Self::page_index(addr)) {
-                buf[pos..pos + n].copy_from_slice(&page[off..off + n]);
-            }
-            pos += n;
-        }
-        self.map(dst, &buf)
     }
 
     /// Page indices whose storage belongs to a shared memory block.

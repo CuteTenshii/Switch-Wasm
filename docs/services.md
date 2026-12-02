@@ -255,7 +255,7 @@ Section headings are paths under `crates/core/src/services/`; a heading that sta
 
 ## `ldr.rs`
 
-- `ldr:ro` maps a copy of the caller's NRO (page storage is not shareable, the same constraint as `svcMapMemory` via `Memory::copy_range`); writes to the source buffer do not reach the module, which no guest relies on.
+- `ldr:ro` moves the caller's NRO and BSS pages into the module region (`Memory::move_pages`, as `svcMapMemory` does) and zeroes the BSS; both buffers fault until `UnloadModule` moves the pages, relocated as the module left them, back.
 - NRR registrations are recorded but only the magic is checked (no console key to verify the signature chain), matching a console with the check patched out.
 - `RegisterProcessHandle` is `nn::ro::Initialize`'s first call.
 - `UnloadModule` accepts either the mapped address or the source buffer address, because both are a `u64 nro_address` and unmapping the wrong module is worse.

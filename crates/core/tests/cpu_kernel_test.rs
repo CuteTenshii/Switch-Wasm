@@ -252,16 +252,16 @@ fn horizon_map_physical_memory() {
 }
 
 #[test]
-fn map_memory_backs_the_destination_and_unmap_frees_it() {
-    // MapMemory(dst, src, size) mirrors src at dst; UnmapMemory frees it.
+fn map_memory_moves_the_source_to_the_destination_until_unmapped() {
+    // MapMemory(dst, src, size) moves src's pages to dst and takes src; UnmapMemory undoes it.
     const SRC: u32 = 0x3000_0000;
     const DST: u32 = 0x1800_0000;
     let mut cpu = cpu_at(0x1000);
-    cpu.mem
-        .map(u64::from(SRC), &0xDEAD_BEEFu32.to_le_bytes())
-        .unwrap();
+    cpu.mem.map_zero(u64::from(SRC), 0x2000).unwrap();
+    cpu.mem.write_u32(u64::from(SRC), 0xDEAD_BEEF).unwrap();
     cpu.mem.map(0x1000, &svc(0x04).to_le_bytes()).unwrap();
     cpu.mem.map(0x1004, &svc(0x05).to_le_bytes()).unwrap();
+    let before = cpu.mem.mapped_bytes();
 
     cpu.set_reg(0, DST as u64);
     cpu.set_reg(1, SRC as u64);
@@ -271,6 +271,16 @@ fn map_memory_backs_the_destination_and_unmap_frees_it() {
     assert!(cpu.mem.page_mapped(u64::from(DST)));
     assert!(cpu.mem.page_mapped(u64::from(DST + 0x1000)));
     assert_eq!(cpu.mem.read_u32(u64::from(DST)).unwrap(), 0xDEAD_BEEF);
+    assert_eq!(
+        cpu.mem.mapped_bytes(),
+        before,
+        "the pages were copied, not moved"
+    );
+    assert!(
+        cpu.mem.read_u32(u64::from(SRC)).is_err(),
+        "the source can still be read"
+    );
+    assert!(cpu.mem.write_u32(u64::from(SRC + 0x1000), 1).is_err());
 
     cpu.mem.write_u32(u64::from(DST), 0x1234_5678).unwrap();
     cpu.set_reg(0, DST as u64);

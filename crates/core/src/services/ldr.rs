@@ -11,10 +11,13 @@ const RO_RESULT_MODULE: u32 = 22;
 pub(crate) struct RoModule {
     /// The caller's NRO buffer, so an unload naming the source still finds the module.
     source: u64,
+    /// The caller's BSS buffer, whose pages follow the NRO's at `base`.
+    bss_source: u64,
     /// The image at `base` followed by its zero-filled BSS, `size` bytes in total; below
     /// 4 GiB, in the module region, as all code is.
     base: u32,
     size: u32,
+    nro_size: u32,
     text: (u32, u32),
 }
 
@@ -70,8 +73,8 @@ impl Cpu {
         }
     }
 
-    /// Map a copy of the caller's NRO and return its address. Unlike a real
-    /// kernel this is a copy, not an alias; guests never write the source after.
+    /// Move the caller's NRO and BSS pages into the module region and return the address;
+    /// both buffers fault until the module is unloaded.
     fn ldr_ro_load_module(
         &mut self,
         tls: u64,
@@ -97,6 +100,19 @@ impl Cpu {
             || bss_size > too_big
         {
             return self.write_ipc_response(tls, INVALID_SIZE, &[], &[], &[]);
+        }
+        let (nro_end, bss_end) = (
+            nro_address.saturating_add(nro_size),
+            bss_address.saturating_add(bss_size),
+        );
+        let lendable = |cpu: &Self, start: u64, end: u64| {
+            start == end || (cpu.mem.owns_range(start, end) && cpu.mem.lendable(start, end))
+        };
+        if (nro_address < bss_end && bss_address < nro_end)
+            || !lendable(self, nro_address, nro_end)
+            || !lendable(self, bss_address, bss_end)
+        {
+            return self.write_ipc_response(tls, INVALID_ADDRESS, &[], &[], &[]);
         }
 
         let image = self.read_bytes(nro_address, nro_size as u32);
@@ -135,17 +151,20 @@ impl Cpu {
             return self.write_ipc_response(tls, OUT_OF_ADDRESS_SPACE, &[], &[], &[]);
         };
 
-        // One write so the BSS is zero, not leftovers from an unloaded module.
-        let mut mapped = image;
-        mapped.resize(size as usize, 0);
-        self.mem.map(u64::from(base), &mapped)?;
+        self.quiesce_cores();
+        let bss_at = u64::from(base) + nro_size;
+        self.mem
+            .move_pages(u64::from(base), nro_address, nro_size)?;
+        self.mem.move_pages(bss_at, bss_address, bss_size)?;
+        self.mem.map_zero(bss_at, bss_size)?;
+        self.mem.revoke(nro_address, nro_end);
+        self.mem.revoke(bss_address, bss_end);
         let text = (
             base.wrapping_add(header.text_offset),
             base.wrapping_add(header.text_offset)
                 .wrapping_add(header.text_size),
         );
         // `.text` is read-execute; `UnloadModule` must undo this.
-        self.quiesce_cores();
         self.mem.mark_readonly(u64::from(text.0), u64::from(text.1));
         // Run-time modules carry the `Alias*` memory states; see `Memory::mark_module`.
         let data_at = u64::from(base.wrapping_add(header.data_offset));
@@ -163,8 +182,10 @@ impl Cpu {
             base,
             RoModule {
                 source: nro_address,
+                bss_source: bss_address,
                 base,
                 size,
+                nro_size: nro_size as u32,
                 text,
             },
         );
@@ -215,7 +236,14 @@ impl Cpu {
         self.mem
             .unmark_readonly(u64::from(module.text.0), u64::from(module.text.1));
         self.mem.unmark_module(start, end);
-        self.mem.unmap(start, u64::from(module.size));
+        let nro_size = u64::from(module.nro_size);
+        let bss_size = u64::from(module.size) - nro_size;
+        self.mem.restore(module.source, module.source + nro_size);
+        self.mem
+            .restore(module.bss_source, module.bss_source + bss_size);
+        self.mem.move_pages(module.source, start, nro_size)?;
+        self.mem
+            .move_pages(module.bss_source, start + nro_size, bss_size)?;
         self.forget_module_name(module.base);
         self.log(
             Level::Debug,

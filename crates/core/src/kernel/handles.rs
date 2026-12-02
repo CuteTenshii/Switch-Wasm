@@ -5,6 +5,18 @@
 use std::collections::BTreeSet;
 
 use crate::cpu::*;
+use crate::mem::{Permission, SharedPages};
+use crate::trace::Level;
+
+/// A transfer memory object: a copy of the creator's range, which the creator sees as
+/// `perm` allows until the last handle closes.
+#[derive(Debug)]
+pub(crate) struct TransferMemory {
+    pub(crate) pages: std::sync::Arc<SharedPages>,
+    pub(crate) owner: u64,
+    pub(crate) addr: u64,
+    pub(crate) perm: Permission,
+}
 
 impl Cpu {
     /// Record that the running process received `handle`.
@@ -23,11 +35,45 @@ impl Cpu {
             return;
         }
         handles.remove(&handle);
-        if self.transfer_memories.contains_key(&handle) && !self.held_handles().contains(&handle) {
-            self.transfer_memories.remove(&handle);
+        if !self.held_handles().contains(&handle) {
+            if let Some(memory) = self.transfer_memories.remove(&handle) {
+                self.give_back(memory);
+            }
         }
         if self.service_handles.contains_key(&handle) && !self.held_handles().contains(&handle) {
             self.close_session(handle);
+        }
+    }
+
+    /// Return a transfer memory's range to its creator, if alive, as private pages.
+    fn give_back(&mut self, memory: TransferMemory) {
+        if !self.processes.contains_key(&memory.owner) {
+            return;
+        }
+        let end = memory.addr + memory.pages.size() as u64;
+        let mut contents = vec![0u8; memory.pages.size()];
+        memory
+            .pages
+            .read_into(0, &mut contents)
+            .expect("the buffer is the block's size");
+        self.quiesce_cores();
+        let mapped = self.in_process(memory.owner, |cpu| {
+            match memory.perm {
+                Permission::None => cpu.mem.restore(memory.addr, end),
+                Permission::Read => cpu.mem.unmark_readonly(memory.addr, end),
+                _ => {}
+            }
+            cpu.mem.unmap(memory.addr, end - memory.addr);
+            cpu.mem.map(memory.addr, &contents)
+        });
+        if let Err(e) = mapped {
+            self.log(
+                Level::Error,
+                &format!(
+                    "[kernel] transfer memory at {:#x} not given back: {e}",
+                    memory.addr
+                ),
+            );
         }
     }
 
@@ -48,9 +94,16 @@ impl Cpu {
                 self.close_session(handle);
             }
         }
-        self.machine
+        let released: Vec<u64> = self
             .transfer_memories
-            .retain(|handle, _| held.contains(handle));
+            .keys()
+            .filter(|handle| !held.contains(handle))
+            .copied()
+            .collect();
+        for handle in released {
+            let memory = self.transfer_memories.remove(&handle);
+            self.give_back(memory.expect("listed above"));
+        }
         let processes = &self.machine.processes;
         self.machine.events.retain(|handle, event| {
             event
