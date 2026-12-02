@@ -7,20 +7,20 @@ use crate::Result;
 
 impl Cpu {
     /// HasBattery, HasLeftRightBattery, GetNpadInterfaceType, GetNpadLeftRightInterfaceType:
-    /// the handheld pad is on the rails, the Pro Controller in slot 0 is wired (USB).
+    /// the handheld pad is on the rails, player 1 on Bluetooth.
     fn npad_power_or_interface(&mut self, tls: u64, data: u64, cmd_id: Option<u32>) -> Result<()> {
-        /// `HidNpadInterfaceType_Rail` and `_USB`.
+        /// `HidNpadInterfaceType_Bluetooth` and `_Rail`.
+        const BLUETOOTH: u8 = 1;
         const RAIL: u8 = 2;
-        const USB: u8 = 3;
         let handheld = self.mem.read_u32(data)? == crate::cpu::NPAD_ID_HANDHELD;
         let reply: &[u8] = match cmd_id {
             Some(403) => &[1],
             Some(404) if handheld => &[1, 1],
             Some(404) => &[0, 0],
             Some(406) if handheld => &[RAIL, RAIL],
-            Some(406) => &[USB, USB],
+            Some(406) => &[BLUETOOTH, BLUETOOTH],
             _ if handheld => &[RAIL],
-            _ => &[USB],
+            _ => &[BLUETOOTH],
         };
         self.write_ipc_response(tls, 0, &[], reply, &[])
     }
@@ -226,7 +226,7 @@ impl Cpu {
                     self.write_ipc_response(tls, 0, &[], &[], &[])
                 }
                 // HasBattery, HasLeftRightBattery, GetNpadInterfaceType, GetNpadLeftRightInterfaceType:
-                // the handheld pad is on the rails, the Pro Controller in slot 0 is wired (USB).
+                // the handheld pad is on the rails, player 1 on Bluetooth.
                 Some(403..=406) => self.npad_power_or_interface(tls, data, cmd_id),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
@@ -332,8 +332,12 @@ impl Cpu {
                 Some(1153) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x10], &[]),
                 // GetLastActiveNpad: always npad 0.
                 Some(306) => self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[]),
-                // GetNpadFullKeyGripColor: black.
-                Some(309) => self.write_ipc_response(tls, 0, &[], &[0u8; 8], &[]),
+                // GetNpadFullKeyGripColor(npad id) -> left and right grip colours.
+                Some(309) => {
+                    let (left, right) = self.npad_full_key_grip_color(self.mem.read_u32(data)?);
+                    let reply = [left.to_le_bytes(), right.to_le_bytes()].concat();
+                    self.write_ipc_response(tls, 0, &[], &reply, &[])
+                }
                 // GetUniquePadIds: none.
                 Some(703) => self.write_ipc_response(tls, 0, &[], &0i64.to_le_bytes(), &[]),
                 // GetRegisteredDevices (543 before 13.0.0, 548 after) and, from 20.0.0, its
@@ -954,6 +958,92 @@ mod tests {
     }
 
     #[test]
+    fn player_1_is_wireless_with_the_battery_and_colours_its_controller_reports() {
+        use crate::cpu::hid_shmem as h;
+        use crate::cpu::OperationMode::Docked;
+        use crate::cpu::{HostController, HostPad, PadColors};
+        const SHMEM: u64 = 0x3000_0000;
+        const BODY: u32 = 0xff32_3232;
+        const BUTTONS: u32 = 0xff0a_0a0a;
+
+        let mut cpu = request(false, 100, &h::STYLE_JOY_LEFT.to_le_bytes());
+        map_hid(&mut cpu, SHMEM);
+        cpu.register_service_handle(9, "hid");
+        cpu.hid_request(TLS, 9, Some(100)).unwrap();
+        let word = |cpu: &Cpu, at: u32| cpu.mem.read_u32(SHMEM + u64::from(at)).unwrap();
+        let player_1 = h::NPAD;
+
+        cpu.set_operation_mode(Docked);
+        cpu.set_gamepad_state(0, 0, 0, 0, 0);
+        let attributes = word(
+            &cpu,
+            player_1 + h::JOY_LEFT_LIFO + h::LIFO_STORAGE + h::STATE_ATTRIBUTES,
+        );
+        assert_eq!(attributes, h::ATTR_CONNECTED | h::ATTR_LEFT_CONNECTED);
+        let properties = word(&cpu, player_1 + h::SYSTEM_PROPERTIES);
+        assert_eq!(
+            properties & (h::SYSTEM_PROP_POWER_CONNECTED | h::SYSTEM_PROP_CHARGING),
+            0
+        );
+        assert_eq!(word(&cpu, player_1 + h::BATTERY_LEVEL), h::BATTERY_FULL);
+
+        cpu.set_host_pad(HostPad::JoyLeft);
+        cpu.set_host_controller(Some(HostController {
+            pad: HostPad::JoyLeft,
+            colors: Some(PadColors {
+                body: BODY,
+                buttons: BUTTONS,
+                grips: (0, 0),
+            }),
+            battery: 2,
+            charging: true,
+            powered: false,
+        }));
+        cpu.set_gamepad_state(0, 0, 0, 0, 0);
+        let properties = word(&cpu, player_1 + h::SYSTEM_PROPERTIES);
+        assert_eq!(
+            properties & h::SYSTEM_PROP_CHARGING,
+            h::SYSTEM_PROP_CHARGING
+        );
+        assert_eq!(properties & h::SYSTEM_PROP_POWER_CONNECTED, 0);
+        assert_eq!(word(&cpu, player_1 + h::BATTERY_LEVEL), 2);
+        let joy_color: Vec<u32> = (0..5)
+            .map(|i| word(&cpu, player_1 + h::JOY_COLOR + i * 4))
+            .collect();
+        assert_eq!(
+            joy_color,
+            [0, BODY, BUTTONS, 0, 0],
+            "only the left half has colours"
+        );
+
+        // On the rails, the pad is the console's, not the host controller.
+        let mut cpu = request(false, 100, &h::STYLE_HANDHELD.to_le_bytes());
+        map_hid(&mut cpu, SHMEM);
+        cpu.register_service_handle(9, "hid");
+        cpu.hid_request(TLS, 9, Some(100)).unwrap();
+        cpu.set_host_controller(Some(HostController {
+            pad: HostPad::Full,
+            colors: Some(PadColors {
+                body: BODY,
+                buttons: BUTTONS,
+                grips: (0, 0),
+            }),
+            battery: 1,
+            charging: false,
+            powered: false,
+        }));
+        cpu.set_gamepad_state(0, 0, 0, 0, 0);
+        let handheld = h::NPAD + h::HANDHELD_SLOT * h::ENTRY_SIZE;
+        let properties = word(&cpu, handheld + h::SYSTEM_PROPERTIES);
+        assert_eq!(
+            properties & h::SYSTEM_PROP_POWER_CONNECTED,
+            h::SYSTEM_PROP_POWER_CONNECTED
+        );
+        assert_eq!(word(&cpu, handheld + h::BATTERY_LEVEL), h::BATTERY_FULL);
+        assert_eq!(word(&cpu, handheld + h::FULL_KEY_COLOR + 4), 0);
+    }
+
+    #[test]
     fn a_change_of_host_pad_signals_the_style_update_event() {
         let mut cpu = request(false, 106, &[0; 16]);
         cpu.register_service_handle(9, "hid");
@@ -1056,6 +1146,43 @@ mod tests {
     }
 
     #[test]
+    fn the_grip_colours_are_the_host_pro_controllers() {
+        use crate::cpu::hid_shmem as h;
+        use crate::cpu::{HostController, HostPad, PadColors};
+        const LEFT: u32 = 0xff11_2233;
+        const RIGHT: u32 = 0xff44_5566;
+        for (styles, pad, id, grips) in [
+            (h::STYLE_FULL_KEY, HostPad::Full, 0u32, (LEFT, RIGHT)),
+            (h::STYLE_FULL_KEY, HostPad::Full, 0x20, (0, 0)),
+            (h::STYLE_JOY_DUAL, HostPad::Full, 0, (0, 0)),
+            (h::STYLE_FULL_KEY, HostPad::JoyLeft, 0, (0, 0)),
+        ] {
+            let mut cpu = request(false, 309, &id.to_le_bytes());
+            cpu.npad_style_set = styles;
+            cpu.set_host_controller(Some(HostController {
+                pad,
+                colors: Some(PadColors {
+                    body: 0,
+                    buttons: 0,
+                    grips: (LEFT, RIGHT),
+                }),
+                battery: 4,
+                charging: false,
+                powered: false,
+            }));
+            cpu.register_service_handle(9, "hid:sys");
+            cpu.hid_request(TLS, 9, Some(309)).unwrap();
+            let case = format!("styles {styles:#x}, {pad:?}, id {id:#x}");
+            assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "{case}");
+            let reply = (
+                cpu.mem.read_u32(TLS + 0x20).unwrap(),
+                cpu.mem.read_u32(TLS + 0x24).unwrap(),
+            );
+            assert_eq!(reply, grips, "{case}");
+        }
+    }
+
+    #[test]
     fn the_npad_condition_is_published_so_the_hold_type_can_be_read_at_all() {
         // `GetNpadJoyHoldType` reads `NpadCondition` from shared memory and aborts unless it is valid.
         use crate::cpu::hid_shmem as h;
@@ -1144,17 +1271,17 @@ mod tests {
     }
 
     #[test]
-    fn the_handheld_pad_is_on_its_rails_and_the_pro_controller_on_its_cable() {
+    fn the_handheld_pad_is_on_its_rails_and_player_1_on_bluetooth() {
         // The two published pads are attached differently.
         const HANDHELD: u32 = 0x20;
         const PLAYER_1: u32 = 0;
+        const BLUETOOTH: u8 = 1;
         const RAIL: u8 = 2;
-        const USB: u8 = 3;
 
         assert_eq!(hid_npad_query(405, HANDHELD, 1), [RAIL]);
         assert_eq!(hid_npad_query(406, HANDHELD, 2), [RAIL, RAIL]);
-        assert_eq!(hid_npad_query(405, PLAYER_1, 1), [USB]);
-        assert_eq!(hid_npad_query(406, PLAYER_1, 2), [USB, USB]);
+        assert_eq!(hid_npad_query(405, PLAYER_1, 1), [BLUETOOTH]);
+        assert_eq!(hid_npad_query(406, PLAYER_1, 2), [BLUETOOTH, BLUETOOTH]);
     }
 
     #[test]

@@ -286,8 +286,18 @@ fn gamepad_input_writes_input_reg_and_hid_shmem() {
     const HANDHELD: u32 = NPAD + 8 * 0x5000;
     use switch_core::cpu::OperationMode;
 
-    for (mode, base, idle, lifo_off, style, device) in [
-        (OperationMode::Docked, NPAD, HANDHELD, 0x28, 1 << 0, 1 << 0), // player 1, Pro Controller
+    // Player 1 is a wireless Pro Controller on its own battery; the handheld pad is powered
+    // through its rails.
+    for (mode, base, idle, lifo_off, style, device, power_connected) in [
+        (
+            OperationMode::Docked,
+            NPAD,
+            HANDHELD,
+            0x28,
+            1 << 0,
+            1 << 0,
+            0,
+        ),
         (
             OperationMode::Handheld,
             HANDHELD,
@@ -295,6 +305,7 @@ fn gamepad_input_writes_input_reg_and_hid_shmem() {
             0x378,
             1 << 1,
             (1 << 2) | (1 << 3),
+            0x38,
         ),
     ] {
         let mut cpu = cpu_at(0x1000);
@@ -363,9 +374,8 @@ fn gamepad_input_writes_input_reg_and_hid_shmem() {
                 .unwrap();
             assert_eq!(level, 4, "battery_level[{info}]");
         }
-        // PowerConnected bits set, Charging bits clear.
         let properties = cpu.mem.read_u32(u64::from(base + 0x4190)).unwrap();
-        assert_eq!(properties & 0x38, 0x38, "PowerConnected");
+        assert_eq!(properties & 0x38, power_connected, "PowerConnected");
         assert_eq!(properties & 0x7, 0, "Charging");
 
         // One pad: the other slot is nothing connected.

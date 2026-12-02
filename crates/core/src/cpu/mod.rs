@@ -340,6 +340,8 @@ pub struct Machine {
     pub(crate) motion: crate::services::input::Motion,
     /// See [`Cpu::set_host_pad`].
     pub(crate) host_pad: crate::services::input::HostPad,
+    /// See [`Cpu::set_host_controller`].
+    pub(crate) host_controller: Option<crate::services::input::HostController>,
     pub(crate) touch_published: usize,
     /// Contacts down at the last publish; see [`Cpu::set_touch_state`].
     pub(crate) touch_down: Vec<TouchPoint>,
@@ -626,6 +628,7 @@ impl Cpu {
                 audio_streams: BTreeMap::new(),
                 motion: Default::default(),
                 host_pad: Default::default(),
+                host_controller: None,
                 audio_produced: 0,
                 audio_taken: 0,
                 audio_dropped: 0,

@@ -1,9 +1,9 @@
-//! Motion from a Joy-Con or Pro Controller, read over WebHID beside the core.
+//! Motion, battery and colours from a Joy-Con or Pro Controller, read over WebHID beside the core.
 
 // Only the wasm build reads the device; host builds compile the parsing for its tests.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use switch_core::cpu::Cpu;
+use switch_core::cpu::{color4u8, Cpu, HostController, HostPad, PadColors};
 
 /// Nintendo's vendor id, and the product ids of the controllers with an IMU.
 pub(crate) const VENDOR: u16 = 0x057e;
@@ -22,6 +22,14 @@ impl Kind {
             0x2007 => Some(Self::Right),
             0x2009 => Some(Self::Pro),
             _ => None,
+        }
+    }
+
+    fn host_pad(self) -> HostPad {
+        match self {
+            Self::Left => HostPad::JoyLeft,
+            Self::Right => HostPad::JoyRight,
+            Self::Pro => HostPad::Full,
         }
     }
 
@@ -84,6 +92,34 @@ const IMU: usize = 12;
 const IMU_SAMPLES: usize = 3;
 const SAMPLE_BYTES: usize = 12;
 
+/// The byte of a `0x30` report (the report id excluded) holding the battery level, 0 to 8 in
+/// steps of 2, in its high nibble with charging in that nibble's low bit, and in its low bit
+/// whether the controller is on USB power.
+const BATTERY: usize = 1;
+
+/// The twelve bytes at SPI `0x6050`: body, buttons, left grip and right grip, each RGB.
+fn colors(raw: &[u8]) -> Option<PadColors> {
+    let rgb = |at: usize| Some(color4u8(raw.get(at..at + 3)?.try_into().ok()?));
+    Some(PadColors {
+        body: rgb(0)?,
+        buttons: rgb(3)?,
+        grips: (rgb(6)?, rgb(9)?),
+    })
+}
+
+/// The controller as a report describes it.
+fn controller(report: &[u8], kind: Kind, colors: Option<PadColors>) -> Option<HostController> {
+    let byte = *report.get(BATTERY)?;
+    let level = byte >> 4;
+    Some(HostController {
+        pad: kind.host_pad(),
+        colors,
+        battery: u32::from(level >> 1).min(4),
+        charging: level & 1 != 0,
+        powered: byte & 1 != 0,
+    })
+}
+
 /// One IMU sample: acceleration in G, angular velocity in revolutions per second.
 type Reading = ([f32; 3], [f32; 3]);
 
@@ -115,7 +151,7 @@ fn samples(report: &[u8], kind: Kind, cal: &Calibration) -> Option<[Reading; IMU
     }))
 }
 
-/// Hand the core a report's samples, or the loss of the sensor.
+/// Hand the core a report's samples, or the loss of the controller.
 pub(crate) fn publish(cpu: &mut Cpu, readings: Option<&[Reading]>) {
     match readings {
         Some(readings) => {
@@ -123,7 +159,10 @@ pub(crate) fn publish(cpu: &mut Cpu, readings: Option<&[Reading]>) {
                 cpu.push_motion_sample(accel, gyro);
             }
         }
-        None => cpu.disconnect_motion(),
+        None => {
+            cpu.disconnect_motion();
+            cpu.set_host_controller(None);
+        }
     }
 }
 
@@ -212,6 +251,32 @@ mod tests {
         );
         assert_eq!(cal.accel[1], Calibration::default().accel[1]);
         assert_eq!(cal.gyro, Calibration::default().gyro);
+    }
+
+    #[test]
+    fn the_battery_byte_gives_level_charging_and_power() {
+        let read = |byte: u8| {
+            let c = controller(&[0, byte], Kind::Pro, None).unwrap();
+            (c.battery, c.charging, c.powered)
+        };
+        assert_eq!(read(0x8e), (4, false, false));
+        assert_eq!(read(0x41), (2, false, true));
+        assert_eq!(read(0x39), (1, true, true));
+        assert_eq!(read(0x00), (0, false, false));
+    }
+
+    #[test]
+    fn colours_are_body_buttons_then_grips_as_opaque_rgba() {
+        let raw = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(
+            colors(&raw),
+            Some(PadColors {
+                body: 0xff03_0201,
+                buttons: 0xff06_0504,
+                grips: (0xff09_0807, 0xff0c_0b0a),
+            })
+        );
+        assert_eq!(colors(&raw[..11]), None);
     }
 
     #[test]

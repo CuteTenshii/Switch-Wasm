@@ -7,7 +7,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::WorkerGlobalScope;
 
-use super::{publish, samples, Calibration, Kind, VENDOR};
+use super::{colors, controller, publish, samples, Calibration, Kind, PadColors, VENDOR};
 use crate::post::post;
 use crate::session_if_live;
 
@@ -62,6 +62,7 @@ const SUB_REPORT_MODE: u8 = 0x03;
 const SUB_SPI_READ: u8 = 0x10;
 const SUB_ENABLE_IMU: u8 = 0x40;
 const SPI_FACTORY_IMU: u32 = 0x6020;
+const SPI_COLORS: u32 = 0x6050;
 const SPI_USER_IMU_MAGIC: u32 = 0x8026;
 const SPI_USER_IMU: u32 = 0x8028;
 const NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
@@ -75,6 +76,7 @@ struct Active {
     device: HidDevice,
     kind: Kind,
     calibration: Calibration,
+    colors: Option<PadColors>,
     _on_report: Closure<dyn FnMut(HidInputReportEvent)>,
     _on_disconnect: Closure<dyn FnMut(HidConnectionEvent)>,
 }
@@ -119,12 +121,18 @@ fn on_report(event: HidInputReportEvent) {
             }
         }
         REPORT_FULL => {
-            let readings = ACTIVE.with_borrow(|active| {
+            let read = ACTIVE.with_borrow(|active| {
                 let active = active.as_ref()?;
-                samples(&data, active.kind, &active.calibration)
+                Some((
+                    samples(&data, active.kind, &active.calibration),
+                    controller(&data, active.kind, active.colors),
+                ))
             });
-            if let (Some(readings), Some(s)) = (readings, session_if_live()) {
-                publish(&mut s.cpu, Some(&readings));
+            if let (Some((readings, controller)), Some(s)) = (read, session_if_live()) {
+                s.cpu.set_host_controller(controller);
+                if let Some(readings) = readings {
+                    publish(&mut s.cpu, Some(&readings));
+                }
             }
         }
         _ => {}
@@ -233,18 +241,23 @@ pub async fn switch_motion_attach() -> Result<String, String> {
     hid.set_ondisconnect(Some(on_disconnect.as_ref().unchecked_ref()));
     let setup = async {
         let calibration = read_calibration(&device).await.unwrap_or_default();
+        let colors = read_spi(&device, SPI_COLORS, 12)
+            .await
+            .ok()
+            .and_then(|raw| colors(&raw));
         subcommand(&device, SUB_ENABLE_IMU, &[1]).await?;
         subcommand(&device, SUB_REPORT_MODE, &[REPORT_FULL]).await?;
-        Ok::<_, String>(calibration)
+        Ok::<_, String>((calibration, colors))
     };
     match setup.await {
-        Ok(calibration) => {
+        Ok((calibration, colors)) => {
             let name = device.product_name();
             state(Some(&device));
             ACTIVE.set(Some(Active {
                 device,
                 kind,
                 calibration,
+                colors,
                 _on_report: on_report,
                 _on_disconnect: on_disconnect,
             }));

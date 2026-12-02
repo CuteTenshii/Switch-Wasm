@@ -28,6 +28,34 @@ pub enum HostPad {
     JoyRight,
 }
 
+/// `nn::util::Color4u8` packed little-endian, as hid shared memory holds it.
+pub fn color4u8(rgb: [u8; 3]) -> u32 {
+    u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0xff])
+}
+
+/// A controller's colours, each as [`color4u8`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadColors {
+    pub body: u32,
+    pub buttons: u32,
+    /// Left then right; only a Pro Controller has grips.
+    pub grips: (u32, u32),
+}
+
+/// What the host's controller reports about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostController {
+    /// Which controller it is; `Full` is a Pro Controller.
+    pub pad: HostPad,
+    /// `None` when they could not be read.
+    pub colors: Option<PadColors>,
+    /// `HidPowerInfo::battery_level`, 0 to 4.
+    pub battery: u32,
+    pub charging: bool,
+    /// On USB or external power.
+    pub powered: bool,
+}
+
 /// Offsets into libnx's `HidSharedMemory` (`switch/services/hid.h`).
 pub(crate) mod hid_shmem {
     /// `offsetof(HidSharedMemory, npad)`.
@@ -39,6 +67,11 @@ pub(crate) mod hid_shmem {
 
     pub const STYLE_SET: u32 = 0x00;
     pub const JOY_ASSIGNMENT_MODE: u32 = 0x04;
+    /// `HidNpadFullKeyColorState`: attribute, main, sub.
+    pub const FULL_KEY_COLOR: u32 = 0x08;
+    /// `HidNpadJoyColorState`: attribute, left main and sub, right main and sub.
+    pub const JOY_COLOR: u32 = 0x14;
+    pub const JOY_COLOR_END: u32 = 0x28;
     pub const FULL_KEY_LIFO: u32 = 0x28;
     pub const HANDHELD_LIFO: u32 = 0x378;
     /// The remaining per-style LIFOs at a 0x350 stride: Joy-Con pair, left, right, system.
@@ -89,13 +122,13 @@ pub(crate) mod hid_shmem {
     /// `HidPowerInfo::battery_level`, 0 to 4.
     pub const BATTERY_FULL: u32 = 4;
 
-    /// `PowerInfo{0,1,2}PowerConnected` bits of `system_properties`; `Charging` stays clear.
+    /// `PowerInfo{0,1,2}Charging` and `PowerInfo{0,1,2}PowerConnected` bits of `system_properties`.
+    pub const SYSTEM_PROP_CHARGING: u32 = (1 << 0) | (1 << 1) | (1 << 2);
     pub const SYSTEM_PROP_POWER_CONNECTED: u32 = (1 << 3) | (1 << 4) | (1 << 5);
     /// Button capabilities: ABXY, plus/minus, d-pad.
     pub const SYSTEM_PROP_FULL_BUTTONS: u32 = (1 << 11) | (1 << 13) | (1 << 14) | (1 << 15);
 
     pub const ATTR_CONNECTED: u32 = 1 << 0;
-    pub const ATTR_WIRED: u32 = 1 << 1;
     pub const ATTR_LEFT_CONNECTED: u32 = 1 << 2;
     pub const ATTR_LEFT_WIRED: u32 = 1 << 3;
     pub const ATTR_RIGHT_CONNECTED: u32 = 1 << 4;
@@ -313,14 +346,14 @@ impl Motion {
     }
 }
 
-/// Styles the pad can be published as, best first. A style the title does not
+/// Player 1's styles, best first, all over Bluetooth. A style the title does not
 /// support is no pad at all to `nn::hid`. `SystemExt` is published alongside, not here.
 pub(crate) const NPAD_PRESENTATIONS: [NpadPresentation; 4] = [
     NpadPresentation {
         style: hid_shmem::STYLE_FULL_KEY,
         device_type: hid_shmem::DEVICE_FULL_KEY,
         lifo: hid_shmem::FULL_KEY_LIFO,
-        attributes: hid_shmem::ATTR_CONNECTED | hid_shmem::ATTR_WIRED,
+        attributes: hid_shmem::ATTR_CONNECTED,
         joy_assignment: hid_shmem::JOY_ASSIGNMENT_DUAL,
     },
     NpadPresentation {
@@ -328,31 +361,22 @@ pub(crate) const NPAD_PRESENTATIONS: [NpadPresentation; 4] = [
         device_type: hid_shmem::DEVICE_JOY_LEFT | hid_shmem::DEVICE_JOY_RIGHT,
         lifo: hid_shmem::JOY_DUAL_LIFO,
         attributes: hid_shmem::ATTR_CONNECTED
-            | hid_shmem::ATTR_WIRED
             | hid_shmem::ATTR_LEFT_CONNECTED
-            | hid_shmem::ATTR_LEFT_WIRED
-            | hid_shmem::ATTR_RIGHT_CONNECTED
-            | hid_shmem::ATTR_RIGHT_WIRED,
+            | hid_shmem::ATTR_RIGHT_CONNECTED,
         joy_assignment: hid_shmem::JOY_ASSIGNMENT_DUAL,
     },
     NpadPresentation {
         style: hid_shmem::STYLE_JOY_LEFT,
         device_type: hid_shmem::DEVICE_JOY_LEFT,
         lifo: hid_shmem::JOY_LEFT_LIFO,
-        attributes: hid_shmem::ATTR_CONNECTED
-            | hid_shmem::ATTR_WIRED
-            | hid_shmem::ATTR_LEFT_CONNECTED
-            | hid_shmem::ATTR_LEFT_WIRED,
+        attributes: hid_shmem::ATTR_CONNECTED | hid_shmem::ATTR_LEFT_CONNECTED,
         joy_assignment: hid_shmem::JOY_ASSIGNMENT_SINGLE,
     },
     NpadPresentation {
         style: hid_shmem::STYLE_JOY_RIGHT,
         device_type: hid_shmem::DEVICE_JOY_RIGHT,
         lifo: hid_shmem::JOY_RIGHT_LIFO,
-        attributes: hid_shmem::ATTR_CONNECTED
-            | hid_shmem::ATTR_WIRED
-            | hid_shmem::ATTR_RIGHT_CONNECTED
-            | hid_shmem::ATTR_RIGHT_WIRED,
+        attributes: hid_shmem::ATTR_CONNECTED | hid_shmem::ATTR_RIGHT_CONNECTED,
         joy_assignment: hid_shmem::JOY_ASSIGNMENT_SINGLE,
     },
 ];
@@ -498,6 +522,11 @@ impl Cpu {
                 }
             });
         }
+    }
+
+    /// Say what the host's controller reports about itself; `None` when nothing does.
+    pub fn set_host_controller(&mut self, controller: Option<HostController>) {
+        self.host_controller = controller;
     }
 
     /// Queue a sample from the host's motion sensor: accelerometer in G, gyroscope in
@@ -712,15 +741,27 @@ impl Cpu {
         }
     }
 
+    /// `GetNpadFullKeyGripColor`'s left and right grip colours: the host controller's when the
+    /// pad behind `id` is a Pro Controller, else zero.
+    pub(crate) fn npad_full_key_grip_color(&self, id: u32) -> (u32, u32) {
+        const PRO_CONTROLLER: u8 = 12;
+        match self.host_controller {
+            Some(HostController {
+                pad: HostPad::Full,
+                colors: Some(colors),
+                ..
+            }) if self.npad_footer_type(id) == PRO_CONTROLLER => colors.grips,
+            _ => (0, 0),
+        }
+    }
+
     fn write_npad_disconnected(&mut self, slot: u32, sample: u64) {
         use hid_shmem as h;
         let base = h::NPAD.wrapping_add(slot.wrapping_mul(h::ENTRY_SIZE));
-        for field in [
-            h::STYLE_SET,
-            h::JOY_ASSIGNMENT_MODE,
-            h::DEVICE_TYPE,
-            h::SYSTEM_PROPERTIES,
-        ] {
+        for field in [h::DEVICE_TYPE, h::SYSTEM_PROPERTIES]
+            .into_iter()
+            .chain((h::STYLE_SET..h::JOY_COLOR_END).step_by(4))
+        {
             let _ = self.hid_shmem.write_u32(base + field, 0);
         }
         for lifo in [
@@ -772,16 +813,29 @@ impl Cpu {
             .hid_shmem
             .write_u32(base + h::DEVICE_TYPE, presentation.device_type);
 
-        // Report external power and a full battery for the pad and each half; zero reads as flat.
-        let _ = self.hid_shmem.write_u32(
-            base + h::SYSTEM_PROPERTIES,
-            h::SYSTEM_PROP_POWER_CONNECTED | h::SYSTEM_PROP_FULL_BUTTONS,
-        );
+        // The handheld pad is powered through its rails; player 1 runs on its own battery.
+        // A battery level of zero reads as flat.
+        let controller = self.host_controller.filter(|_| slot != h::HANDHELD_SLOT);
+        let (battery, charging, powered) = match controller {
+            Some(c) => (c.battery, c.charging, c.powered),
+            None => (h::BATTERY_FULL, false, slot == h::HANDHELD_SLOT),
+        };
+        let mut properties = h::SYSTEM_PROP_FULL_BUTTONS;
+        if charging {
+            properties |= h::SYSTEM_PROP_CHARGING;
+        }
+        if powered {
+            properties |= h::SYSTEM_PROP_POWER_CONNECTED;
+        }
+        let _ = self
+            .hid_shmem
+            .write_u32(base + h::SYSTEM_PROPERTIES, properties);
         for info in 0..h::POWER_INFO_COUNT {
             let _ = self
                 .hid_shmem
-                .write_u32(base + h::BATTERY_LEVEL + info * 4, h::BATTERY_FULL);
+                .write_u32(base + h::BATTERY_LEVEL + info * 4, battery);
         }
+        self.write_npad_colors(base, controller);
 
         self.write_npad_lifo(
             base.wrapping_add(presentation.lifo),
@@ -798,6 +852,29 @@ impl Cpu {
             sticks,
             presentation.attributes,
         );
+    }
+
+    /// Publish the controller's colours on the side or sides it is, attribute `Ok`; all zero
+    /// when they are unknown.
+    fn write_npad_colors(&mut self, base: u32, controller: Option<HostController>) {
+        use hid_shmem as h;
+        let known = controller.and_then(|c| Some((c.pad, c.colors?)));
+        let side = |half| match known {
+            Some((pad, colors)) if pad == HostPad::Full || pad == half => {
+                (colors.body, colors.buttons)
+            }
+            _ => (0, 0),
+        };
+        let (main, sub) = known.map_or((0, 0), |(_, c)| (c.body, c.buttons));
+        let (left_main, left_sub) = side(HostPad::JoyLeft);
+        let (right_main, right_sub) = side(HostPad::JoyRight);
+        let full_key = [0, main, sub];
+        let joy = [0, left_main, left_sub, right_main, right_sub];
+        for (state, words) in [(h::FULL_KEY_COLOR, &full_key[..]), (h::JOY_COLOR, &joy)] {
+            for (at, &word) in (state..).step_by(4).zip(words) {
+                let _ = self.hid_shmem.write_u32(base + at, word);
+            }
+        }
     }
 
     /// Publish one state into a `HidNpadCommonLifo`. The sampling number is doubled
