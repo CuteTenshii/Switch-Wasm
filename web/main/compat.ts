@@ -15,7 +15,17 @@ for (const entry of data.entries) {
   byTitleId.set(e.titleId.toLowerCase(), e);
 }
 
-export function compatStatus(titleId: string): Status | null {
+const tooltips: Record<Status, string> = {
+  'Playable': 'Runs well enough to play',
+  'In-game': 'Reaches gameplay but has issues',
+  'Menus': 'Shows menus but can’t play yet',
+  'Boots': 'Starts but doesn’t reach menus',
+  'Fails': 'Doesn’t start',
+};
+
+export function compatStatus(titleId: string): { status: Status; tooltip: string } | null {
   if (!titleId) return null;
-  return byTitleId.get(titleId.toLowerCase())?.status ?? null;
+  const status = byTitleId.get(titleId.toLowerCase())?.status;
+  if (!status) return null;
+  return { status, tooltip: tooltips[status] };
 }

@@ -148,10 +148,11 @@ function renderRow(row: Row): HTMLElement {
   const detail = describe(row);
   if (detail) meta.appendChild(el('span', 'library-detail', detail));
   button.appendChild(meta);
-  const status = compatStatus(row.found.peek?.title_id ?? '');
-  if (status) {
-    const badge = el('span', 'library-compat compat-' + status.toLowerCase().replace('-', ''));
-    badge.textContent = status;
+  const compat = compatStatus(row.found.peek?.title_id ?? '');
+  if (compat) {
+    const badge = el('span', 'library-compat compat-' + compat.status.toLowerCase().replace('-', ''));
+    badge.textContent = compat.status;
+    badge.title = compat.tooltip;
     button.appendChild(badge);
   }
   button.addEventListener('click', () => void launch(row));
