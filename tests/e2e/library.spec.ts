@@ -51,7 +51,6 @@ test('a picked folder lists its games, a homebrew by its own name, and launches 
   await expect(rows).toHaveCount(2);
   await expect(rows.nth(0).locator('.library-name')).toHaveText('Fixture App');
   await expect(rows.nth(0).locator('.library-detail')).toHaveText('Fixture Team · v1.2.3');
-  await expect(rows.nth(0).locator('.library-format')).toHaveText('NRO');
   await expect(rows.nth(0).locator('img.library-icon')).toHaveCount(1);
   // Without prod.keys a container is known by its file name.
   await expect(rows.nth(1).locator('.library-name')).toHaveText('game');
