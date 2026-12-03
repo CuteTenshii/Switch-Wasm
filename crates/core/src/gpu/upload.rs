@@ -1553,8 +1553,8 @@ fn read_range(ctx: &ExecCtx, gpu_va: u64, len: u64, what: &str) -> Result<Vec<u8
     Ok(out)
 }
 
-/// A constant bank's bytes, with unmapped pages read as zero. A bank is bound at its full size
-/// while only what its shaders read need be mapped, so the tail can run past the mapping.
+/// A constant bank's bytes, with unmapped and lent-out pages read as zero. A bank is bound at
+/// its full size while only what its shaders read need be mapped, so the tail can run past it.
 fn read_constant_bank(ctx: &ExecCtx, gpu_va: u64, len: u64) -> Result<Vec<u8>> {
     const PAGE: u64 = 0x1000;
     if len > MAX_UPLOAD {
@@ -1566,15 +1566,14 @@ fn read_constant_bank(ctx: &ExecCtx, gpu_va: u64, len: u64) -> Result<Vec<u8>> {
     let mut at = 0;
     while at < len {
         let va = gpu_va + at;
-        match ctx.vmm.translate(va) {
-            Some((_, left)) => {
-                let end = len.min(at.saturating_add(left));
+        let end = len.min((va | (PAGE - 1)) + 1 - gpu_va);
+        if let Some((cpu, _)) = ctx.vmm.translate(va) {
+            if !ctx.mem.lent_out(cpu, cpu + (end - at)) {
                 ctx.vmm
                     .read_into(ctx.mem, va, &mut out[at as usize..end as usize])?;
-                at = end;
             }
-            None => at = (va | (PAGE - 1)) + 1 - gpu_va,
         }
+        at = end;
     }
     Ok(out)
 }
@@ -1780,6 +1779,18 @@ mod tests {
         let read = read_constant_bank(&h.ctx(), base + 0xff0, 0x20).unwrap();
         assert_eq!(read[..16], bytes[..], "the mapped part");
         assert_eq!(read[16..], [0; 16], "past the mapping");
+    }
+
+    #[test]
+    fn a_constant_bank_over_a_lent_out_page_reads_zero_there() {
+        let mut h = Harness::new(0x2000);
+        let bytes: Vec<u8> = (1..=16u8).collect();
+        h.write(0xff0, &bytes);
+        h.mem.revoke(0x3000_1000, 0x3000_2000);
+        let base = h.base;
+        let read = read_constant_bank(&h.ctx(), base + 0xff0, 0x20).unwrap();
+        assert_eq!(read[..16], bytes[..], "the guest's part");
+        assert_eq!(read[16..], [0; 16], "the lent-out page");
     }
 
     /// Past the cap, the largest level under it stands in; without one the image is refused.

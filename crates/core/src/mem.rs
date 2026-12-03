@@ -1008,10 +1008,15 @@ impl Memory {
     }
 
     fn is_revoked(&self, addr: u64) -> bool {
+        self.lent_out(addr, addr + 1)
+    }
+
+    /// Whether any of `[start, end)` is revoked, so the guest's accesses there fault.
+    pub fn lent_out(&self, start: u64, end: u64) -> bool {
         self.meta()
             .revoked
             .iter()
-            .any(|&(s, e)| addr >= s && addr < e)
+            .any(|&(s, e)| start < e && s < end)
     }
 
     /// Take `[start, end)` from the guest, as the kernel does to memory it lends: its pages
@@ -1038,11 +1043,7 @@ impl Memory {
             Self::page_index(start),
             end.div_ceil(PAGE_SIZE as u64) as usize,
         );
-        !self
-            .meta()
-            .revoked
-            .iter()
-            .any(|&(s, e)| start < e && s < end)
+        !self.lent_out(start, end)
             && !self
                 .meta()
                 .shared
