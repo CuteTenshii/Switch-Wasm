@@ -22,7 +22,7 @@ import './elements/info-tip';
 import './network';
 import './readonly';
 import './relay-settings';
-import './settings';
+import { loadConsoleSettings } from './settings';
 import './files';
 import './hid';
 import './input';
@@ -57,6 +57,7 @@ async function init(): Promise<void> {
       hasKeys() ? stageKeys() : undefined,
     ]);
     updateKeysState();
+    await loadConsoleSettings();
     // The NAND needs the keys. Only its index is awaited; archives register later.
     loadPhase('Reading the NAND');
     await initNand();

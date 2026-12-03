@@ -1,9 +1,10 @@
-//! System settings: operation mode, clock and battery.
+//! System settings: operation mode, clock, battery, and the console's name, language and region.
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use switch_core::cpu::OperationMode;
+use switch_core::cpu::{ConsoleSettings, OperationMode};
 use switch_core::gpu::renderer::{DeviceTiming, PostFilter};
+use switch_core::json;
 
 use crate::log::{push, PageLevel};
 use crate::session;
@@ -59,4 +60,33 @@ pub fn switch_set_post_filter(name: &str) {
 #[wasm_bindgen]
 pub fn switch_set_battery(percent: u32, charging: bool) {
     session().cpu.set_battery(percent.min(100) as u8, charging);
+}
+
+/// The console's `{nickname, language, region}` as JSON. Read only after the saves are restored:
+/// the first read caches the settings.
+#[wasm_bindgen]
+pub fn switch_console_settings_json() -> String {
+    let settings = session().cpu.console_settings();
+    json::object(|o| {
+        o.field("nickname", settings.nickname)
+            .field("language", settings.language)
+            .field("region", settings.region);
+    })
+}
+
+/// Store the console's name, language and region in the settings save; the page flushes it.
+#[wasm_bindgen]
+pub fn switch_set_console_settings(
+    nickname: String,
+    language: String,
+    region: u32,
+) -> Result<(), String> {
+    session()
+        .cpu
+        .set_console_settings(&ConsoleSettings {
+            nickname,
+            language,
+            region,
+        })
+        .map_err(str::to_owned)
 }

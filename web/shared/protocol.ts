@@ -403,6 +403,13 @@ export interface NetStatus {
 
 export type HostPad = 'full' | 'joyLeft' | 'joyRight';
 
+// `region` is a `SetRegion`, 0 (Japan) to 5 (China).
+export interface ConsoleSettings {
+  nickname: string;
+  language: string;
+  region: number;
+}
+
 export interface Commands {
   // End the running title and its applets; the console stays.
   endTitle(): void;
@@ -432,6 +439,10 @@ export interface Commands {
   netStatus(): NetStatus;
   // Ask the connected relay to change its settings; the answers come as `net_settings`.
   setRelaySettings(port: number, allowPrivate: boolean, allowInbound: boolean, origins: string[]): void;
+  // The console's name, language and region from its settings save; read only once storage is restored.
+  consoleSettings(): ConsoleSettings;
+  // Throws why a language or region was refused; the save is flushed before this returns.
+  setConsoleSettings(settings: ConsoleSettings): void;
 
   // An ELF or an NRO, told apart by its magic; the worker reads the file itself.
   loadProgram(file: File): number;

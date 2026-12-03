@@ -681,3 +681,105 @@ fn a_value_set_through_a_command_the_store_does_not_know_is_reported_as_dropped(
         "{log:?}"
     );
 }
+
+#[test]
+fn console_settings_the_page_sets_reach_the_services_and_the_next_session() {
+    const GET_LANGUAGE_CODE: u32 = 0;
+    const GET_REGION_CODE: u32 = 4;
+
+    let mut cpu = request(false, GET_LANGUAGE_CODE, &[]);
+    let wanted = super::ConsoleSettings {
+        nickname: "é".repeat(64),
+        language: "fr-CA".to_owned(),
+        region: 2,
+    };
+    cpu.set_console_settings(&wanted).unwrap();
+
+    cpu.register_service_handle(9, "set");
+    cpu.set_request(TLS, 9, Some(GET_LANGUAGE_CODE)).unwrap();
+    assert_eq!(
+        cpu.mem.read_u64(TLS + 0x20).unwrap(),
+        super::language_code(13)
+    );
+    write_request(&mut cpu, GET_REGION_CODE, &[]);
+    cpu.set_request(TLS, 9, Some(GET_REGION_CODE)).unwrap();
+    assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 2, "SetRegion_Europe");
+
+    let stored = cpu
+        .save_data(super::SYSTEM_SETTINGS_SAVE)
+        .and_then(|save| save.file(super::SYSTEM_SETTINGS_FILE))
+        .expect("stored in the settings save")
+        .to_vec();
+    let mut next = request(false, GET_LANGUAGE_CODE, &[]);
+    next.save_data_mut(super::SYSTEM_SETTINGS_SAVE)
+        .write_file(super::SYSTEM_SETTINGS_FILE, stored);
+    let read = next.console_settings();
+    assert_eq!(
+        read.nickname,
+        "é".repeat(63),
+        "cut on a char boundary before the NUL"
+    );
+    assert_eq!(read.language, "fr-CA");
+    assert_eq!(read.region, 2);
+}
+
+#[test]
+fn console_settings_outside_what_the_console_offers_are_refused_and_change_nothing() {
+    let mut cpu = request(false, 0, &[]);
+    let before = cpu.console_settings();
+    for wanted in [
+        super::ConsoleSettings {
+            language: "xx".to_owned(),
+            ..before.clone()
+        },
+        super::ConsoleSettings {
+            region: 6,
+            ..before.clone()
+        },
+    ] {
+        assert!(cpu.set_console_settings(&wanted).is_err());
+    }
+    assert_eq!(cpu.console_settings(), before);
+    assert_eq!(before.nickname, "switch-wasm");
+    assert_eq!(before.language, "en-US");
+}
+
+#[test]
+fn settings_restored_as_a_host_file_are_read() {
+    #[derive(Debug)]
+    struct Stored(Vec<u8>);
+
+    impl switch_formats::source::ByteSource for Stored {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, String> {
+            let rest = self.0.get(offset as usize..).unwrap_or_default();
+            let n = out.len().min(rest.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        }
+    }
+
+    impl switch_formats::vfs::HostFile for Stored {
+        fn write_at(&self, _: u64, _: &[u8]) -> Result<(), String> {
+            Err("read only".to_owned())
+        }
+
+        fn set_len(&self, _: u64) -> Result<(), String> {
+            Err("read only".to_owned())
+        }
+    }
+
+    let settings = super::SystemSettings {
+        region: 3,
+        ..Default::default()
+    };
+    let mut cpu = request(false, 0, &[]);
+    cpu.save_data_mut(super::SYSTEM_SETTINGS_SAVE).attach_host(
+        super::SYSTEM_SETTINGS_FILE,
+        std::rc::Rc::new(Stored(settings.serialize())),
+    );
+    assert_eq!(cpu.console_settings().region, 3);
+}

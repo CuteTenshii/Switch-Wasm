@@ -16,6 +16,7 @@ import { endLoad } from './loading';
 import { log } from './log';
 import { noteRam } from './memory';
 import { call, onWorker } from './rpc';
+import { loadConsoleSettings } from './settings';
 import { pullProfileEdits, reloadProfiles } from './users';
 import { loaded, setState } from './shell';
 import { holdWakeLock, releaseWakeLock } from './wakelock';
@@ -155,7 +156,7 @@ async function finishRun(steps: number, stepped?: boolean): Promise<void> {
     log('Stopped unexpectedly.', 'error');
     showGuestCrash('The guest stopped unexpectedly.');
   }
-  await Promise.all([call('flushStorage'), pullProfileEdits(), updateReadouts()]);
+  await Promise.all([call('flushStorage'), pullProfileEdits(), loadConsoleSettings(), updateReadouts()]);
 }
 
 export async function updateReadouts(): Promise<void> {

@@ -1,14 +1,14 @@
 // Command handlers: each returns a plain value for `index.ts` to reply with, or throws why it can't.
 
 import type {
-  AudioReport, CommandHandlers, ControlData, ControlInfo, GpuReport, JitStats, MemoryReport, NandIdentity, NcaInfo,
+  AudioReport, CommandHandlers, ConsoleSettings, ControlData, ControlInfo, GpuReport, JitStats, MemoryReport, NandIdentity, NcaInfo,
   NetConnection, NetStatus, OpenedContainer, PeekedTitle, ThreadReading,
 } from '../shared/protocol';
 import { noteRegistered, reportActivity } from './activity';
 import { tryGpu } from './gpu';
 import { flushLog } from './log';
 import {
-  switch_audio_json, switch_clear_screen,
+  switch_audio_json, switch_clear_screen, switch_console_settings_json, switch_set_console_settings,
   switch_control_icon, switch_control_json, switch_end_title, switch_flush_storage, switch_force_software, switch_get_reg,
   switch_get_steps, switch_gpu_report_json, switch_guest_fatal, switch_guest_ram, switch_halted,
   switch_jit_stats_json, switch_keyboard_answer, switch_last_error, switch_load_control,
@@ -61,6 +61,13 @@ export const CMD = {
     return JSON.parse(switch_net_status_json()) as NetStatus;
   },
   setRelaySettings: switch_net_set_settings,
+  consoleSettings() {
+    return JSON.parse(switch_console_settings_json()) as ConsoleSettings;
+  },
+  async setConsoleSettings({ nickname, language, region }) {
+    switch_set_console_settings(nickname, language, region);
+    await switch_flush_storage();
+  },
 
   // The core reads the file itself, so the page never holds a copy.
   loadProgram: switch_load_program,

@@ -283,3 +283,15 @@ body.resizing {
   font-size: var(--text-xs);
   line-height: 1.45;
 }
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 18rem);
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+.settings-grid .addr,
+.settings-grid .select { width: 100%; }
+.settings-grid .addr { padding: 6px 10px; }

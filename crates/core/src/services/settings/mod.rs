@@ -27,12 +27,31 @@ const DEFAULT_LANGUAGE: usize = 1;
 /// `SetRegion_USA`.
 const DEFAULT_REGION: u32 = 1;
 
+/// `SetRegion_China`, the last of Japan, USA, Europe, Australia, HongKongTaiwanKorea and China.
+const MAX_REGION: u32 = 5;
+
+/// The console's name, language and region, as System Settings shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleSettings {
+    /// Cut to the 0x7F bytes of UTF-8 the field holds before its NUL.
+    pub nickname: String,
+    /// An `nn::settings::LanguageCode` such as `en-US`.
+    pub language: String,
+    /// A `SetRegion`, 0 (Japan) to 5 (China).
+    pub region: u32,
+}
+
 /// Packed like `nn::settings::LanguageCode`.
 fn language_code(index: usize) -> u64 {
     let mut packed = [0u8; 8];
     let name = LANGUAGE_CODES[index.min(LANGUAGE_CODES.len() - 1)].as_bytes();
     packed[..name.len()].copy_from_slice(name);
     u64::from_le_bytes(packed)
+}
+
+fn nul_terminated(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
 /// The firmware version `set:sys` reports; libnx's `hosversionGet` branches on it.
@@ -746,10 +765,16 @@ impl Cpu {
     /// Loaded lazily, since the host restores saves after the session is built.
     pub(crate) fn system_settings(&mut self) -> &mut SystemSettings {
         if self.system_settings.is_none() {
+            // `read`, not `file`: the browser restores saves as host files.
             let parsed = self
                 .save_data(SYSTEM_SETTINGS_SAVE)
-                .and_then(|save| save.file(SYSTEM_SETTINGS_FILE))
-                .map(SystemSettings::parse);
+                .and_then(|save| {
+                    let mut stored = vec![0; save.size(SYSTEM_SETTINGS_FILE)? as usize];
+                    let filled = save.read(SYSTEM_SETTINGS_FILE, 0, &mut stored)?;
+                    stored.truncate(filled);
+                    Some(stored)
+                })
+                .map(|stored| SystemSettings::parse(&stored));
             let settings = match parsed {
                 None => SystemSettings::default(),
                 Some(Ok(parsed)) => {
@@ -779,6 +804,41 @@ impl Cpu {
         let blob = self.system_settings().serialize();
         self.save_data_mut(SYSTEM_SETTINGS_SAVE)
             .guest_write_file(SYSTEM_SETTINGS_FILE, blob);
+    }
+
+    pub fn console_settings(&mut self) -> ConsoleSettings {
+        let settings = self.system_settings();
+        ConsoleSettings {
+            nickname: nul_terminated(&settings.device_nick_name),
+            language: nul_terminated(&settings.language_code.to_le_bytes()),
+            region: settings.region,
+        }
+    }
+
+    /// Store the console's name, language and region together, as one write to their save.
+    pub fn set_console_settings(
+        &mut self,
+        wanted: &ConsoleSettings,
+    ) -> std::result::Result<(), &'static str> {
+        let language = LANGUAGE_CODES
+            .iter()
+            .position(|&code| code == wanted.language)
+            .ok_or("not a language the console offers")?;
+        if wanted.region > MAX_REGION {
+            return Err("not a region the console has");
+        }
+        let mut nick_name = [0u8; DEVICE_NICK_NAME_SIZE];
+        let mut end = wanted.nickname.len().min(DEVICE_NICK_NAME_SIZE - 1);
+        while !wanted.nickname.is_char_boundary(end) {
+            end -= 1;
+        }
+        nick_name[..end].copy_from_slice(&wanted.nickname.as_bytes()[..end]);
+        self.store_system_settings(|settings| {
+            settings.device_nick_name = nick_name;
+            settings.language_code = language_code(language);
+            settings.region = wanted.region;
+        });
+        Ok(())
     }
 }
 

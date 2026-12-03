@@ -49,6 +49,7 @@ pub use jit::{JitStats, HOT};
 pub(crate) use crate::services::acc::{default_uid, DEFAULT_NICKNAME};
 pub use crate::services::acc::{random_uid, UserAccount, UsersRefused, MAX_USERS, NICKNAME_LEN};
 pub use crate::services::am::{ErrorDialog, KeyboardRequest};
+pub use crate::services::settings::ConsoleSettings;
 use regs::VRegs;
 use switch_arm::bits::*;
 use switch_arm::regs::REG_FILE;
