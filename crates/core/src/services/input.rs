@@ -273,6 +273,10 @@ fn normalized(v: [f32; 3]) -> [f32; 3] {
     v.map(|c| c / len)
 }
 
+fn reads_only_gravity(accel: [f32; 3]) -> bool {
+    (dot(accel, accel).sqrt() - 1.0).abs() < GRAVITY_TOLERANCE
+}
+
 /// The pose of a still sensor whose accelerometer reads `accel`, its yaw taken from its x axis.
 fn tilted_to(accel: [f32; 3]) -> [[f32; 3]; 3] {
     // The world's up, then its x and y, each written in the sensor's axes.
@@ -297,8 +301,8 @@ impl Motion {
             };
             return;
         }
-        let only_gravity = (dot(self.accel, self.accel).sqrt() - 1.0).abs() < GRAVITY_TOLERANCE;
-        self.track_bias(only_gravity);
+        let only_gravity = reads_only_gravity(self.accel);
+        self.track_bias();
         self.gyro = [0, 1, 2].map(|i| self.raw_gyro[i] - self.bias[i]);
         if !self.aligned && only_gravity {
             self.orientation = tilted_to(self.accel);
@@ -329,10 +333,16 @@ impl Motion {
         self.orientation = [x, cross(z, x), z];
     }
 
+    /// No sensor, or one reading gravity alone and no turn beyond its bias.
+    pub(crate) fn at_rest(&self) -> bool {
+        !self.connected
+            || (reads_only_gravity(self.accel)
+                && (0..3).all(|i| (self.raw_gyro[i] - self.bias[i]).abs() < REST_RATE))
+    }
+
     /// After a second at rest, ease the bias toward what the gyro reads.
-    fn track_bias(&mut self, only_gravity: bool) {
-        let still = (0..3).all(|i| (self.raw_gyro[i] - self.bias[i]).abs() < REST_RATE);
-        if !(still && only_gravity) {
+    fn track_bias(&mut self) {
+        if !self.at_rest() {
             self.rest_ticks = 0;
             return;
         }
@@ -1131,6 +1141,23 @@ mod tests {
             "the x axis drifted to {:?}",
             motion.orientation[0]
         );
+    }
+
+    #[test]
+    fn only_a_still_sensor_or_none_is_at_rest() {
+        assert!(Motion::default().at_rest(), "no sensor");
+        let mut motion = connected();
+        hold(&mut motion, [0.0, 0.0, -1.0], [0.0; 3], MOTION_PERIOD_S);
+        assert!(motion.at_rest(), "lying still");
+        hold(
+            &mut motion,
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.25],
+            MOTION_PERIOD_S,
+        );
+        assert!(!motion.at_rest(), "turning");
+        hold(&mut motion, [2.0, 0.0, -1.0], [0.0; 3], MOTION_PERIOD_S);
+        assert!(!motion.at_rest(), "shaken");
     }
 
     #[test]

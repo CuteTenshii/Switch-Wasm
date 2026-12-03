@@ -81,8 +81,13 @@ impl Cpu {
                     self.gyroscope_zero_drift_mode = GYROSCOPE_ZERO_DRIFT_STANDARD;
                     self.write_ipc_response(tls, 0, &[], &[], &[])
                 }
+                // IsSixAxisSensorAtRest(handle, aruid): the one host sensor, whatever the handle.
+                Some(82) => {
+                    let at_rest = u8::from(self.motion.at_rest());
+                    self.write_ipc_response(tls, 0, &[], &[at_rest], &[])
+                }
                 // Enable/IsSixAxisSensorUnalteredPassthroughEnabled(flag, handle, aruid):
-                // stored and read back; no six-axis samples are published to alter.
+                // stored and read back; published samples are the same either way.
                 Some(84) => {
                     self.six_axis_passthrough = self.mem.read_u8(data)? != 0;
                     self.write_ipc_response(tls, 0, &[], &[], &[])
