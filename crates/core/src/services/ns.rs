@@ -14,7 +14,7 @@ const ICON_SIZE_MAX: usize = 0x20000;
 /// `RequestCheckLatestUpdate`'s `IAsyncValue`.
 const ASYNC_LATEST_UPDATE: &str = "ns:async-latest-update";
 
-/// The async object of `ns:app-manager` 4042, whose interface is not known.
+/// The async object of `ns:app-manager` 4042 and `ns:ecommerce` 8 and 10, whose interface is not known.
 const ASYNC_UNNAMED: &str = "ns:async-unnamed";
 
 /// The bytes a finished async object holds.
@@ -146,6 +146,11 @@ impl Cpu {
                 }
                 // CountApplicationContentMeta(u64 application_id) -> 0.
                 Some(600) => self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[]),
+                _ => self.unimplemented_command(tls, &iface, cmd_id),
+            },
+            // `IECommerceInterface`: the unnamed 20.0.0+ 8 and 10, each a Uid and a u64 in.
+            "ns:ecommerce" => match cmd_id {
+                Some(8) | Some(10) => self.ns_reply_with_async(tls, handle, ASYNC_UNNAMED),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             // `IDownloadTaskInterface`: nothing to download.
@@ -845,6 +850,18 @@ mod tests {
         write_request(&mut cpu, 0, &[]);
         cpu.ns_request(TLS, session, Some(0)).unwrap();
         assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_unnamed_ecommerce_commands_reply_with_a_finished_async_object() {
+        for cmd in [8, 10] {
+            let mut cpu = request(false, cmd, &[0u8; 0x18]);
+            cpu.register_service_handle(9, "ns:ecommerce");
+            cpu.ns_request(TLS, 9, Some(cmd)).unwrap();
+            let (event, session) = async_reply(&cpu);
+            assert!(cpu.events[&event].signaled, "cmd {cmd}");
+            assert_eq!(cpu.service_name(session), Some("ns:async-unnamed"));
+        }
     }
 
     #[test]
