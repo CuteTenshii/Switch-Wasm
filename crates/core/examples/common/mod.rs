@@ -61,6 +61,9 @@ pub struct Boot {
     /// Add-on content containers to mount.
     #[arg(long, value_delimiter = ',', value_name = "NSP")]
     dlc: Vec<String>,
+    /// Containers listed as installed titles, as the page lists its game folder's games.
+    #[arg(long, value_delimiter = ',', value_name = "NSP")]
+    installed: Vec<String>,
 }
 
 /// The flags of a tool that [`drive`]s a machine to frames and reports what the run produced.
@@ -1733,6 +1736,7 @@ impl Title {
         load_font(cpu, font);
         // After the font (firmware fonts override it), before the modules.
         let archives = register_firmware(cpu, &self.keys);
+        install_titles(cpu, &self.keys);
         Booted {
             modules: self.boot_modules(cpu),
             archives,
@@ -1786,6 +1790,21 @@ impl Update {
         }
         Some(Update { nca, path, program })
     }
+}
+
+/// List the games `--installed <a.nsp>,<b.nsp>` names as installed, with their control data.
+fn install_titles(cpu: &mut Cpu, keys: &KeySet) {
+    let mut ids = Vec::new();
+    for path in &flags().boot.installed {
+        match open_control(path, &mut keys.clone()) {
+            Ok(control) => {
+                cpu.add_application_control(control.title_id, &control.nacp_raw, &control.icon);
+                ids.push(control.title_id);
+            }
+            Err(e) => eprintln!("{path} is not listed as installed: {e}"),
+        }
+    }
+    cpu.set_application_records(&ids);
 }
 
 /// Give the running title the add-on content `--dlc <a.nsp>,<b.nsp>` names,

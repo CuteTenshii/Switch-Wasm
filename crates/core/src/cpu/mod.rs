@@ -216,6 +216,10 @@ pub struct Machine {
     pub(crate) ns_manager_events: BTreeMap<u32, u64>,
     /// `NsApplicationControlData` (NACP, then icon) by application id.
     pub(crate) application_controls: BTreeMap<u64, Vec<u8>>,
+    /// The titles `ns` lists as installed, most recent first.
+    pub(crate) application_records: Vec<u64>,
+    /// `GenerateApplicationRecordCount`: bumped whenever `application_records` changes.
+    pub(crate) application_record_generation: u64,
     /// `acc` save data thumbnails by user and application id.
     pub(crate) save_thumbnails: BTreeMap<([u8; 16], u64), Vec<u8>>,
     /// `IHOSBinderDriver::GetNativeHandle`'s event, always signalled.
@@ -562,6 +566,8 @@ impl Cpu {
                 application_record_event: None,
                 ns_manager_events: BTreeMap::new(),
                 application_controls: BTreeMap::new(),
+                application_records: Vec::new(),
+                application_record_generation: 0,
                 save_thumbnails: BTreeMap::new(),
                 binder_event: None,
                 shared_buffer: None,

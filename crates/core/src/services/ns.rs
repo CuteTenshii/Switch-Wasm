@@ -11,6 +11,24 @@ const NACP_SIZE: usize = 0x4000;
 
 const ICON_SIZE_MAX: usize = 0x20000;
 
+/// `nn::ns::ApplicationRecord`: id, last event, attributes, reserved, last updated.
+const APPLICATION_RECORD_SIZE: usize = 0x18;
+
+/// `ApplicationEvent::LocalInstalled`.
+const APPLICATION_EVENT_LOCAL_INSTALLED: u8 = 1;
+
+/// `ApplicationView` before 20.0.0; 20.0.0 added a u32 after the flags.
+const APPLICATION_VIEW_SIZE: usize = 0x50;
+const APPLICATION_VIEW_SIZE_20: usize = 0x58;
+
+/// `PromotionInfo`, which follows the view in `ApplicationViewWithPromotionInfo`.
+const PROMOTION_INFO_SIZE: usize = 0x20;
+
+/// The view of an installed, launchable title, as Eden reports it: the flag bits are
+/// undocumented, and the Home Menu greys out a title without them.
+const APPLICATION_VIEW_VERSION: u32 = 0x70000;
+const APPLICATION_VIEW_FLAGS: u32 = 0x0040_1F17;
+
 /// `RequestCheckLatestUpdate`'s `IAsyncValue`.
 const ASYNC_LATEST_UPDATE: &str = "ns:async-latest-update";
 
@@ -25,6 +43,47 @@ fn ns_async_value(name: &str) -> &'static [u8] {
         ASYNC_LATEST_UPDATE => &[UP_TO_DATE],
         _ => &[],
     }
+}
+
+/// The NACP language slots (`ApplicationLanguage`) to show a title in for a console set to
+/// `code`, best first. The firmware's own fallback table is unknown: these are the slot for the
+/// language, then its regional sibling.
+fn application_languages(code: &str) -> &'static [u8] {
+    match code {
+        "en-US" => &[0, 1],
+        "en-GB" => &[1, 0],
+        "ja" => &[2],
+        "fr" => &[3, 9],
+        "fr-CA" => &[9, 3],
+        "de" => &[4],
+        "es-419" => &[5, 6],
+        "es" => &[6, 5],
+        "it" => &[7],
+        "nl" => &[8],
+        "pt" => &[10, 15],
+        "pt-BR" => &[15, 10],
+        "ru" => &[11],
+        "ko" => &[12],
+        "zh-TW" | "zh-Hant" => &[13, 14],
+        "zh-CN" | "zh-Hans" => &[14, 13],
+        _ => &[],
+    }
+}
+
+/// The `ApplicationLanguage` to show a title in, from the console's `nn::settings::LanguageCode`
+/// and the title's `SupportedLanguageFlag`: a fitting language, else American English, else
+/// the first the title has.
+fn desired_application_language(language_code: u64, supported: u32) -> u8 {
+    let packed = language_code.to_le_bytes();
+    let end = packed.iter().position(|&b| b == 0).unwrap_or(packed.len());
+    let code = std::str::from_utf8(&packed[..end]).unwrap_or("");
+    let has = |slot: u8| supported & (1 << slot) != 0;
+    application_languages(code)
+        .iter()
+        .copied()
+        .chain([0])
+        .find(|&slot| has(slot))
+        .unwrap_or(supported.trailing_zeros().min(15) as u8)
 }
 
 impl Cpu {
@@ -49,8 +108,104 @@ impl Cpu {
         self.application_controls.insert(application_id, data);
     }
 
+    /// Set the titles `ns` reports as installed, most recent first. Their names and icons come
+    /// from [`Cpu::add_application_control`]. A change signals the record update event.
+    pub fn set_application_records(&mut self, application_ids: &[u64]) {
+        if self.application_records == application_ids {
+            return;
+        }
+        self.application_records = application_ids.to_vec();
+        self.application_record_generation += 1;
+        if let Some(event) = self.application_record_event {
+            self.signal_event(event);
+        }
+    }
+
+    /// `ListApplicationRecord(s32 entry_offset) -> s32 count`, the records in out buffer 0.
+    fn ns_list_application_records(&mut self, tls: u64) -> Result<()> {
+        let offset = self.mem.read_u32(self.ipc_request_data(tls))? as i32;
+        let (addr, size) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
+        let room = if addr == 0 {
+            0
+        } else {
+            size as usize / APPLICATION_RECORD_SIZE
+        };
+        let listed: Vec<u64> = self
+            .application_records
+            .iter()
+            .skip(offset.max(0) as usize)
+            .take(room)
+            .copied()
+            .collect();
+        let total = self.application_records.len() as u64;
+        for (i, &id) in listed.iter().enumerate() {
+            let mut record = [0u8; APPLICATION_RECORD_SIZE];
+            record[..8].copy_from_slice(&id.to_le_bytes());
+            record[8] = APPLICATION_EVENT_LOCAL_INSTALLED;
+            // The Home Menu orders by this, newest first; the list's own order is kept.
+            let position = offset.max(0) as u64 + i as u64;
+            record[0x10..].copy_from_slice(&(total - position).to_le_bytes());
+            self.mem
+                .write_bytes(addr + (i * APPLICATION_RECORD_SIZE) as u64, &record)?;
+        }
+        self.write_ipc_response(tls, 0, &[], &(listed.len() as i32).to_le_bytes(), &[])
+    }
+
+    /// The application ids in a request's input buffer 0.
+    fn ns_requested_ids(&self, tls: u64) -> Vec<u64> {
+        let Some((addr, size)) = self.ipc_input_buffer(tls, 0).filter(|&(addr, _)| addr != 0)
+        else {
+            return Vec::new();
+        };
+        self.read_bytes(addr, size)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|id| u64::from_le_bytes(*id))
+            .collect()
+    }
+
+    /// The `ApplicationView` of each requested id into output buffer 0, `stride` bytes apart.
+    /// Past the id, version and flags everything is zero: nothing downloading, no promotion.
+    /// Returns how many were written.
+    fn ns_write_application_views(&mut self, tls: u64, stride: usize) -> Result<u32> {
+        let ids = self.ns_requested_ids(tls);
+        let (addr, size) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
+        let room = if addr == 0 { 0 } else { size as usize / stride };
+        let written = ids.len().min(room);
+        for (i, &id) in ids[..written].iter().enumerate() {
+            let mut entry = vec![0u8; stride];
+            entry[..8].copy_from_slice(&id.to_le_bytes());
+            entry[8..0xC].copy_from_slice(&APPLICATION_VIEW_VERSION.to_le_bytes());
+            entry[0xC..0x10].copy_from_slice(&APPLICATION_VIEW_FLAGS.to_le_bytes());
+            self.mem.write_bytes(addr + (i * stride) as u64, &entry)?;
+        }
+        Ok(written as u32)
+    }
+
+    /// `GetApplicationViewWithPromotionInfo(buffer ids) -> u32 count`, views in out buffer 0.
+    /// The caller sizes the buffer for its own firmware's entry, which says which layout it reads.
+    fn ns_application_views_with_promotion(&mut self, tls: u64) -> Result<()> {
+        let ids = self.ns_requested_ids(tls).len().max(1);
+        let (_, size) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
+        let view_size = if size as usize / ids >= APPLICATION_VIEW_SIZE_20 + PROMOTION_INFO_SIZE {
+            APPLICATION_VIEW_SIZE_20
+        } else {
+            APPLICATION_VIEW_SIZE
+        };
+        let count = self.ns_write_application_views(tls, view_size + PROMOTION_INFO_SIZE)?;
+        self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
+    }
+
+    /// `HasApplicationRecord(u64 application_id) -> bool`.
+    fn ns_has_application_record(&mut self, tls: u64) -> Result<()> {
+        let id = self.mem.read_u64(self.ipc_request_data(tls))?;
+        let has = self.application_records.contains(&id);
+        self.write_ipc_response(tls, 0, &[], &[u8::from(has)], &[])
+    }
+
     /// `ns:am2` (`IServiceGetterInterface`) and the interfaces it hands out.
-    /// Nothing is installed, so record lists are empty. Before 3.0.0 `ns:am`
+    /// Before 3.0.0 `ns:am`
     /// was the application manager itself; both routes land here.
     pub(crate) fn ns_request(&mut self, tls: u64, handle: u64, cmd_id: Option<u32>) -> Result<()> {
         const CONVERT_TO_DOMAIN: u32 = 0;
@@ -179,16 +334,17 @@ impl Cpu {
             // `IReadOnlyApplicationControlDataInterface`.
             "ns:read-only-control" => match cmd_id {
                 Some(0) => self.ns_application_control_data(tls),
+                Some(1) => self.ns_desired_application_language(tls),
+                Some(19) => self.ns_application_control_data_with_flags(tls),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             // `IReadOnlyApplicationRecordInterface`.
             "ns:read-only-record" => match cmd_id {
-                // HasApplicationRecord(u64 application_id) -> false.
-                Some(0) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
+                Some(0) => self.ns_has_application_record(tls),
                 // IsDataCorruptedResult(Result) -> false: no result here means corrupted data.
                 Some(2) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
-                // ListApplicationRecord(s32 entry_offset): none, count written.
-                Some(3) => self.write_ipc_response(tls, 0, &[], &0i32.to_le_bytes(), &[]),
+                // ListApplicationRecord(s32 entry_offset).
+                Some(3) => self.ns_list_application_records(tls),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             _ => self.unimplemented_command(tls, &iface, cmd_id),
@@ -393,11 +549,12 @@ impl Cpu {
         cmd_id: Option<u32>,
     ) -> Result<()> {
         match cmd_id {
-            // ListApplicationRecord(s32 entry_offset) -> (s32 count, records).
-            // The zero count must be written.
-            Some(0) => self.write_ipc_response(tls, 0, &[], &0i32.to_le_bytes(), &[]),
+            Some(0) => self.ns_list_application_records(tls),
             // GenerateApplicationRecordCount -> u64.
-            Some(1) => self.write_ipc_response(tls, 0, &[], &0u64.to_le_bytes(), &[]),
+            Some(1) => {
+                let generation = self.application_record_generation;
+                self.write_ipc_response(tls, 0, &[], &generation.to_le_bytes(), &[])
+            }
             // GetApplicationRecordUpdateSystemEvent: signalled, one per process.
             // The Home Menu waits on it before reading the title list.
             Some(2) => {
@@ -476,8 +633,18 @@ impl Cpu {
             // UnregisterNetworkServiceAccountWithUserSaveDataDeletion(Uid): no network account
             // is registered, so there is nothing to unregister or delete.
             Some(221) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            Some(55) => self.ns_desired_application_language(tls),
             // GetApplicationControlData(u8 source, u64 application_id) -> u32 size.
             Some(400) => self.ns_application_control_data(tls),
+            // RequestDownloadApplicationControlDataInBackground(u64 source, u64 application_id):
+            // every listed title's control data is already here.
+            Some(419) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            Some(1704) => self.ns_application_views_with_promotion(tls),
+            // 20.0.0+ GetApplicationView(buffer ids) -> views of the 20.0.0 layout, no count.
+            Some(1706) => {
+                self.ns_write_application_views(tls, APPLICATION_VIEW_SIZE_20)?;
+                self.write_ipc_response(tls, 0, &[], &[], &[])
+            }
             // IsQualificationTransitionSupportedByProcessId(u64 process_id) -> bool.
             Some(2520) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
             // 20.0.0+, unnamed: one u64 out, 0 (as in Eden).
@@ -491,26 +658,62 @@ impl Cpu {
         }
     }
 
-    /// `GetApplicationControlData(u8 source, u64 application_id) -> u32 size`.
-    fn ns_application_control_data(&mut self, tls: u64) -> Result<()> {
+    /// `GetApplicationDesiredLanguage(u32 supported_languages) -> u8 ApplicationLanguage`.
+    fn ns_desired_application_language(&mut self, tls: u64) -> Result<()> {
+        let supported = self.mem.read_u32(self.ipc_request_data(tls))?;
+        let language =
+            desired_application_language(self.system_settings().language_code, supported);
+        self.write_ipc_response(tls, 0, &[], &[language], &[])
+    }
+
+    /// Fail a control data request for a title nothing has described.
+    fn ns_missing_control_data(&mut self, tls: u64, application_id: u64) -> Result<()> {
         /// ncm `ContentMetaNotFound` (2005-0007).
         const CONTENT_META_NOT_FOUND: u32 = 5 | (7 << 9);
+        self.log(
+            crate::trace::Level::Warn,
+            &format!(
+                "[ns] no control data for {application_id:016x}; open that title once to record it"
+            ),
+        );
+        self.write_ipc_response(tls, CONTENT_META_NOT_FOUND, &[], &[], &[])
+    }
+
+    /// `GetApplicationControlData(u8 source, u64 application_id) -> u32 size`.
+    fn ns_application_control_data(&mut self, tls: u64) -> Result<()> {
         let application_id = self
             .mem
             .read_u64(self.ipc_request_data(tls).wrapping_add(8))?;
         let Some(data) = self.application_controls.get(&application_id).cloned() else {
-            self.log(
-                crate::trace::Level::Warn,
-                &format!(
-                    "[ns] no control data for {application_id:016x}; open that title once to record it"
-                ),
-            );
-            return self.write_ipc_response(tls, CONTENT_META_NOT_FOUND, &[], &[], &[]);
+            return self.ns_missing_control_data(tls, application_id);
         };
         let (addr, len) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
         let n = data.len().min(len as usize);
         self.mem.write_bytes(addr, &data[..n])?;
         self.write_ipc_response(tls, 0, &[], &(n as u32).to_le_bytes(), &[])
+    }
+
+    /// 21.0.0+ `GetApplicationControlData(u8 source, u8 small_icon, u8, u64 application_id)
+    /// -> (u32 contents, u32 resized, u32 size)`. `contents` sets bit 0 for the icon and bit 16 for
+    /// the NACP. The icon is never shrunk to the grid size `small_icon` asks for, so `resized`
+    /// stays 0 and the caller has the full icon.
+    fn ns_application_control_data_with_flags(&mut self, tls: u64) -> Result<()> {
+        const ICON: u32 = 1;
+        const NACP: u32 = 1 << 16;
+        let application_id = self
+            .mem
+            .read_u64(self.ipc_request_data(tls).wrapping_add(8))?;
+        let Some(data) = self.application_controls.get(&application_id).cloned() else {
+            return self.ns_missing_control_data(tls, application_id);
+        };
+        let (addr, len) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
+        let n = data.len().min(len as usize);
+        self.mem.write_bytes(addr, &data[..n])?;
+        let contents = NACP | if data.len() > NACP_SIZE { ICON } else { 0 };
+        let mut out = [0u8; 12];
+        out[..4].copy_from_slice(&contents.to_le_bytes());
+        out[8..].copy_from_slice(&(n as u32).to_le_bytes());
+        self.write_ipc_response(tls, 0, &[], &out, &[])
     }
 
     /// `prepo:u` and its privileged aliases (`IPrepoService`): play reports
@@ -572,6 +775,7 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
+    use super::desired_application_language;
     use crate::cpu::Cpu;
     use crate::kernel::ipc::testing::*;
 
@@ -685,48 +889,278 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ns_reports_a_console_with_nothing_installed() {
-        // The count is written even when zero.
+    /// An `ns:app-manager` session from the getter, as the Home Menu opens one.
+    fn application_manager() -> (Cpu, u64) {
         let mut cpu = request(false, 7996, &[]);
+        cpu.mem.map_zero(0x10000, 0x1000).unwrap();
         cpu.register_service_handle(9, "ns:am2");
         cpu.ns_request(TLS, 9, Some(7996)).unwrap();
         let manager = cpu.mem.read_u32(TLS + 0x0C).unwrap() as u64;
+        (cpu, manager)
+    }
 
-        write_request(&mut cpu, 0, &0i32.to_le_bytes()); // ListApplicationRecord
-        cpu.ns_request(TLS, manager, Some(0)).unwrap();
+    /// `ListApplicationRecord` from `offset` into a buffer of `size` bytes: the count and ids.
+    fn list_records(cpu: &mut Cpu, session: u64, cmd: u32, offset: i32, size: u32) -> Vec<u64> {
+        cpu.mem.write_bytes(0x10000, &[0xAA; 0x100]).unwrap();
+        write_map_buffer_request(cpu, cmd, &offset.to_le_bytes(), 0x10000, size, false);
+        cpu.ns_request(TLS, session, Some(cmd)).unwrap();
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
-        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 0, "record count");
+        let count = cpu.mem.read_u32(TLS + 0x20).unwrap() as u64;
+        (0..count)
+            .map(|i| cpu.mem.read_u64(0x10000 + i * 0x18).unwrap())
+            .collect()
+    }
+
+    fn has_record(cpu: &mut Cpu, session: u64, id: u64) -> u8 {
+        write_request(cpu, 0, &id.to_le_bytes());
+        cpu.ns_request(TLS, session, Some(0)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        cpu.mem.read_u8(TLS + 0x20).unwrap()
+    }
+
+    #[test]
+    fn ns_reports_a_console_with_nothing_installed() {
+        let (mut cpu, manager) = application_manager();
+        // The count is written even when zero.
+        assert_eq!(
+            list_records(&mut cpu, manager, 0, 0, 0x100),
+            Vec::<u64>::new()
+        );
 
         // Not even the running title has a record.
         let mut cpu = request(false, 7991, &[]);
         cpu.register_service_handle(9, "ns:am2");
         cpu.ns_request(TLS, 9, Some(7991)).unwrap();
         let records = cpu.mem.read_u32(TLS + 0x0C).unwrap() as u64;
+        let running = crate::kernel::ipc::DEFAULT_PROGRAM_ID;
+        assert_eq!(has_record(&mut cpu, records, running), 0, "has record");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
+            4 + 1 + 4,
+            "one data word"
+        );
+    }
 
-        write_request(
-            &mut cpu,
+    #[test]
+    fn ns_lists_the_installed_titles_in_order_from_the_offset() {
+        const GAMES: [u64; 3] = [
+            0x0100_4890_117B_2000,
+            0x0100_1520_0002_2000,
+            0x0100_D710_0469_4000,
+        ];
+        let (mut cpu, manager) = application_manager();
+        cpu.set_application_records(&GAMES);
+
+        assert_eq!(list_records(&mut cpu, manager, 0, 0, 0x100), GAMES);
+        assert_eq!(list_records(&mut cpu, manager, 0, 1, 0x100), GAMES[1..]);
+        assert_eq!(
+            list_records(&mut cpu, manager, 0, 3, 0x100),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            list_records(&mut cpu, manager, 0, 0, 0x30),
+            GAMES[..2],
+            "only whole records that fit"
+        );
+        assert_eq!(
+            cpu.mem.read_u8(0x10030).unwrap(),
+            0xAA,
+            "nothing past the buffer"
+        );
+
+        list_records(&mut cpu, manager, 0, 0, 0x100);
+        let record = |i: u64| cpu.read_bytes(0x10000 + i * 0x18, 0x18);
+        let (first, second) = (record(0), record(1));
+        assert_eq!(first[8], 1, "last event LocalInstalled");
+        assert_eq!(first[9..0x10], [0u8; 7], "attributes and reserved");
+        let updated = |r: &[u8]| u64::from_le_bytes(r[0x10..].try_into().unwrap());
+        assert!(
+            updated(&first) > updated(&second),
+            "the first is the newest"
+        );
+
+        // The read-only record interface lists the same set.
+        let mut cpu = request(false, 7991, &[]);
+        cpu.mem.map_zero(0x10000, 0x1000).unwrap();
+        cpu.register_service_handle(9, "ns:am2");
+        cpu.ns_request(TLS, 9, Some(7991)).unwrap();
+        let records = cpu.mem.read_u32(TLS + 0x0C).unwrap() as u64;
+        cpu.set_application_records(&GAMES);
+        assert_eq!(list_records(&mut cpu, records, 3, 0, 0x100), GAMES);
+        assert_eq!(has_record(&mut cpu, records, GAMES[2]), 1);
+        assert_eq!(has_record(&mut cpu, records, GAMES[2] + 0x1000), 0);
+    }
+
+    #[test]
+    fn changing_the_installed_titles_counts_a_generation_and_signals_the_update_event() {
+        let (mut cpu, manager) = application_manager();
+        let generation = |cpu: &mut Cpu| {
+            write_request(cpu, 1, &[]);
+            cpu.ns_request(TLS, manager, Some(1)).unwrap();
+            cpu.mem.read_u64(TLS + 0x20).unwrap()
+        };
+        write_request(&mut cpu, 2, &[]);
+        cpu.ns_request(TLS, manager, Some(2)).unwrap();
+        let event = u64::from(cpu.mem.read_u32(TLS + 0x0C).unwrap());
+        cpu.clear_event(event);
+        let before = generation(&mut cpu);
+
+        cpu.set_application_records(&[0x0100_4890_117B_2000]);
+        assert_eq!(cpu.event_signaled(event), Some(true));
+        let after = generation(&mut cpu);
+        assert_ne!(after, before);
+
+        cpu.clear_event(event);
+        cpu.set_application_records(&[0x0100_4890_117B_2000]);
+        assert_eq!(
+            cpu.event_signaled(event),
+            Some(false),
+            "the same set is no change"
+        );
+        assert_eq!(generation(&mut cpu), after);
+    }
+
+    /// Views of `ids` into `size` bytes at 0x10800: the ids and flags of each `stride`-byte entry.
+    fn views(
+        cpu: &mut Cpu,
+        manager: u64,
+        cmd: u32,
+        ids: &[u64],
+        size: u32,
+        stride: u64,
+    ) -> Vec<(u64, u32)> {
+        let request: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        cpu.mem.write_bytes(0x10000, &request).unwrap();
+        cpu.mem.write_bytes(0x10800, &[0xAA; 0x400]).unwrap();
+        write_buffer_request(
+            cpu,
+            cmd,
+            &[],
+            &[(0x10000, request.len() as u32)],
+            &[(0x10800, size)],
+        );
+        cpu.ns_request(TLS, manager, Some(cmd)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        (0..u64::from(size) / stride)
+            .map(|i| {
+                let at = 0x10800 + i * stride;
+                (
+                    cpu.mem.read_u64(at).unwrap(),
+                    cpu.mem.read_u32(at + 0xC).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ns_describes_each_requested_title_as_installed_in_the_callers_view_layout() {
+        const A: u64 = 0x0100_4890_117B_2000;
+        const B: u64 = 0x0100_1520_0002_2000;
+        let (mut cpu, manager) = application_manager();
+        for (size, stride) in [(2 * 0x78, 0x78), (2 * 0x70, 0x70)] {
+            let listed = views(&mut cpu, manager, 1704, &[A, B], size, stride);
+            assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 2, "count");
+            assert_eq!(listed.iter().map(|v| v.0).collect::<Vec<_>>(), [A, B]);
+            assert!(listed.iter().all(|v| v.1 != 0), "flagged as installed");
+            assert_eq!(
+                cpu.read_bytes(0x10800 + stride - 0x20, 0x20),
+                vec![0u8; 0x20],
+                "no promotion"
+            );
+        }
+        let listed = views(&mut cpu, manager, 1704, &[A, B], 0x78, 0x78);
+        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 1, "only what fits");
+        assert_eq!(listed[0].0, A);
+        assert_eq!(
+            cpu.mem.read_u8(0x10800 + 0x78).unwrap(),
+            0xAA,
+            "nothing past the buffer"
+        );
+
+        let listed = views(&mut cpu, manager, 1706, &[A, B], 2 * 0x58, 0x58);
+        assert_eq!(listed.iter().map(|v| v.0).collect::<Vec<_>>(), [A, B]);
+    }
+
+    #[test]
+    fn the_flagged_control_data_request_reports_what_it_wrote() {
+        const RECORDED: u64 = 0x0100_7EF0_0011_E000;
+        let mut cpu = request(false, 19, &[]);
+        cpu.mem.map_zero(0x10000, 0x30000).unwrap();
+        cpu.register_service_handle(9, "ns:read-only-control");
+        cpu.add_application_control(RECORDED, b"Name", &[0xFF, 0xD8, 0xFF, 0xE0]);
+        let mut payload = [0u8; 0x10];
+        payload[1] = 1; // the small icon
+        payload[8..].copy_from_slice(&RECORDED.to_le_bytes());
+
+        write_map_buffer_request(&mut cpu, 19, &payload, 0x10000, 0x24000, false);
+        cpu.ns_request(TLS, 9, Some(19)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 0x20).unwrap(),
+            0x10001,
+            "NACP and icon"
+        );
+        assert_eq!(cpu.mem.read_u32(TLS + 0x24).unwrap(), 0, "icon not resized");
+        assert_eq!(cpu.mem.read_u32(TLS + 0x28).unwrap(), 0x4004, "size");
+        assert_eq!(
+            cpu.mem.read_u32(0x10000).unwrap(),
+            u32::from_le_bytes(*b"Name")
+        );
+        assert_eq!(cpu.mem.read_u32(0x14000).unwrap(), 0xE0FF_D8FF);
+
+        cpu.add_application_control(RECORDED, b"Name", &[]);
+        write_map_buffer_request(&mut cpu, 19, &payload, 0x10000, 0x24000, false);
+        cpu.ns_request(TLS, 9, Some(19)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 0x10000, "NACP only");
+
+        payload[8..].copy_from_slice(&(RECORDED + 0x1000).to_le_bytes());
+        write_map_buffer_request(&mut cpu, 19, &payload, 0x10000, 0x24000, false);
+        cpu.ns_request(TLS, 9, Some(19)).unwrap();
+        assert_ne!(
+            cpu.mem.read_u32(TLS + 0x18).unwrap(),
             0,
-            &crate::kernel::ipc::DEFAULT_PROGRAM_ID.to_le_bytes(),
+            "an undescribed title fails"
         );
-        cpu.ns_request(TLS, records, Some(0)).unwrap();
-        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
-        assert_eq!(
-            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
-            4 + 1 + 4,
-            "one data word"
-        );
-        assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), 0, "has record");
+    }
 
-        write_request(&mut cpu, 3, &0i32.to_le_bytes());
-        cpu.ns_request(TLS, records, Some(3)).unwrap();
-        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+    #[test]
+    fn a_title_is_shown_in_the_consoles_language_or_the_nearest_it_has() {
+        let code = |name: &str| {
+            let mut packed = [0u8; 8];
+            packed[..name.len()].copy_from_slice(name.as_bytes());
+            u64::from_le_bytes(packed)
+        };
+        let slots = |list: &[u8]| list.iter().fold(0u32, |flags, &slot| flags | 1 << slot);
+        // Slots: 0 American English, 1 British English, 2 Japanese, 3 French, 9 Canadian French.
         assert_eq!(
-            cpu.mem.read_u32(TLS + 4).unwrap() & 0x1FF,
-            4 + 1 + 4,
-            "one data word"
+            desired_application_language(code("fr"), slots(&[0, 3, 9])),
+            3
         );
-        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 0, "record count");
+        assert_eq!(desired_application_language(code("fr"), slots(&[0, 9])), 9);
+        assert_eq!(
+            desired_application_language(code("en-GB"), slots(&[0, 2])),
+            0
+        );
+        assert_eq!(
+            desired_application_language(code("ja"), slots(&[1, 3])),
+            1,
+            "the first it has"
+        );
+        assert_eq!(
+            desired_application_language(code("ko"), slots(&[0, 2])),
+            0,
+            "else English"
+        );
+
+        let mut cpu = request(false, 1, &slots(&[0, 2]).to_le_bytes());
+        cpu.register_service_handle(9, "ns:read-only-control");
+        cpu.ns_request(TLS, 9, Some(1)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        let console = cpu.system_settings().language_code;
+        assert_eq!(
+            cpu.mem.read_u8(TLS + 0x20).unwrap(),
+            desired_application_language(console, slots(&[0, 2]))
+        );
     }
 
     #[test]
