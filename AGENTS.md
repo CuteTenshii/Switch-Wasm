@@ -94,7 +94,7 @@ actual browser run, not just host tests.
 
 ### Builds
 
-- `make` with no target is `make assets`.
+- `make` with no target prints the targets.
 - `make debug` builds `switch-wasm`, with its WebGPU backend, in cargo's dev
   profile and runs `wasm-bindgen`. The installed CLI version must match
   `Cargo.lock`. `make release` is the same in the release profile, the
