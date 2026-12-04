@@ -22,10 +22,12 @@
 }
 .keyboard-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 12px;
 }
+.keyboard-dismiss { margin-inline-end: auto; }
 
 @media (pointer: coarse) {
   .keyboard-actions .btn { min-height: 44px; }

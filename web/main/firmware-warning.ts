@@ -8,7 +8,7 @@ const textEl = $('needs-firmware-text');
 
 export type FirmwareChoice = 'play' | 'install' | 'cancel';
 
-/** Ask whether to play `title` without firmware; Escape cancels. */
+/** Ask whether to play `title` without firmware; Cancel or Escape cancels. */
 export function askToPlayWithoutFirmware(title: string): Promise<FirmwareChoice> {
   textEl.textContent = title + ' may need the Switch firmware to run. You can install it in the NAND tab.';
   dialogEl.returnValue = '';
