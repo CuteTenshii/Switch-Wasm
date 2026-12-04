@@ -213,6 +213,18 @@ pub fn switch_peek_title(file: &web_sys::Blob) -> Result<String, String> {
     peeked
 }
 
+/// List these games, each a hex title id, as the console's installed software, the first the
+/// most recent; their names and icons are what [`switch_peek_title`] read. Ids that do not
+/// parse are skipped.
+#[wasm_bindgen]
+pub fn switch_set_installed(title_ids: Vec<String>) {
+    let ids: Vec<u64> = title_ids
+        .iter()
+        .filter_map(|id| u64::from_str_radix(id, 16).ok())
+        .collect();
+    session().cpu.set_application_records(&ids);
+}
+
 /// The icon of the file [`switch_peek_title`] last read, or empty; taken, so asked once.
 #[wasm_bindgen]
 pub fn switch_peek_icon() -> Vec<u8> {
@@ -257,7 +269,12 @@ pub(crate) fn peek<S: ByteSource>(s: &mut Session, src: &S) -> Result<String, St
         }
         let title_id = format!("{:016x}", program.program_id);
         return Ok(match read_control(&files, &ncas, src, &keys) {
-            Some(control) => peeked_title(s, "game", &title_id, &control),
+            Some(control) => {
+                // So `ns` can show it once `switch_set_installed` lists it.
+                s.cpu
+                    .add_application_control(program.program_id, &control.nacp_raw, &control.icon);
+                peeked_title(s, "game", &title_id, &control)
+            }
             None => json::object(|o| {
                 o.field("kind", "game").field("title_id", title_id);
             }),

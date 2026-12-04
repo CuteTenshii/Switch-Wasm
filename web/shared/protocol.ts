@@ -458,6 +458,8 @@ export interface Commands {
   // What `file` holds; the open container, update and add-on content are left as they are.
   // Throws the reason when it is neither a container nor an NRO, or holds no title.
   peekTitle(file: File): Peek;
+  // The games the Home Menu lists, by hex title id, most recent first; each must have been peeked.
+  setInstalled(titleIds: string[]): void;
   openNca(file: File): number;
   restoreNand(): number;
   nandIdentify(content: Blob): NandIdentity;

@@ -50,6 +50,8 @@ const openButton = $<HTMLButtonElement>('overlay-open-folder');
 const dirInput = $<HTMLInputElement>('library-dir');
 
 let folder: Folder | null = null;
+// The title ids last sent as the console's installed games, joined.
+let installed = '';
 // The folder whose files are being peeked, so a second pass does not start beside it.
 let peeking: Folder | null = null;
 
@@ -160,6 +162,19 @@ function renderRow(row: Row): HTMLElement {
   return item;
 }
 
+// The Home Menu lists the folder's games, newest-listed first in the order the rows show.
+function syncInstalled(rows: Row[]): void {
+  // A game with no name had no control data to read, and the Home Menu fails on one without it.
+  const ids = rows.flatMap(({ found: { peek } }) =>
+    peek?.kind === 'game' && peek.name !== undefined ? [peek.title_id] : []);
+  const key = ids.join(',');
+  if (key === installed) return;
+  installed = key;
+  void call('setInstalled', ids).catch((err: unknown) => {
+    log('The Home Menu will not list these games: ' + (err as Error).message, 'debug');
+  });
+}
+
 function statusLine(text: string, action?: { label: string; run: () => void }): void {
   statusEl.replaceChildren(el('span', null, text));
   if (action) {
@@ -176,6 +191,7 @@ function render(): void {
   statusEl.replaceChildren();
   overlayEl.classList.toggle('has-library', folder !== null);
   libraryEl.hidden = folder === null;
+  if (!folder || folder.state !== 'listed' || !folder.files.length) syncInstalled([]);
   if (!folder) return;
   titleEl.textContent = folder.name;
 
@@ -198,6 +214,7 @@ function render(): void {
   }
 
   const { rows, strays } = arrange(folder.files);
+  syncInstalled(rows);
   for (const row of rows) listEl.appendChild(renderRow(row));
 
   const unread = folder.files.filter((f) => !f.read).length;
