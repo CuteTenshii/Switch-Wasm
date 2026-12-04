@@ -64,8 +64,8 @@ export const CMD = {
   consoleSettings() {
     return JSON.parse(switch_console_settings_json()) as ConsoleSettings;
   },
-  async setConsoleSettings({ nickname, language, region }) {
-    switch_set_console_settings(nickname, language, region);
+  async setConsoleSettings({ nickname, language, region, timeZone }) {
+    switch_set_console_settings(nickname, language, region, timeZone);
     await switch_flush_storage();
   },
 

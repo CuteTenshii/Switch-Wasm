@@ -62,7 +62,7 @@ pub fn switch_set_battery(percent: u32, charging: bool) {
     session().cpu.set_battery(percent.min(100) as u8, charging);
 }
 
-/// The console's `{nickname, language, region}` as JSON. Read only after the saves are restored:
+/// The console's `{nickname, language, region, timeZone}` as JSON. Read only after the saves are restored:
 /// the first read caches the settings.
 #[wasm_bindgen]
 pub fn switch_console_settings_json() -> String {
@@ -70,23 +70,27 @@ pub fn switch_console_settings_json() -> String {
     json::object(|o| {
         o.field("nickname", settings.nickname)
             .field("language", settings.language)
-            .field("region", settings.region);
+            .field("region", settings.region)
+            .field("timeZone", settings.time_zone);
     })
 }
 
-/// Store the console's name, language and region in the settings save; the page flushes it.
+/// Change the console's name, language, region or time zone in the settings save, keeping each
+/// one left out; the page flushes it.
 #[wasm_bindgen]
 pub fn switch_set_console_settings(
-    nickname: String,
-    language: String,
-    region: u32,
+    nickname: Option<String>,
+    language: Option<String>,
+    region: Option<u32>,
+    time_zone: Option<String>,
 ) -> Result<(), String> {
-    session()
-        .cpu
-        .set_console_settings(&ConsoleSettings {
-            nickname,
-            language,
-            region,
-        })
-        .map_err(str::to_owned)
+    let cpu = &mut session().cpu;
+    let current = cpu.console_settings();
+    cpu.set_console_settings(&ConsoleSettings {
+        nickname: nickname.unwrap_or(current.nickname),
+        language: language.unwrap_or(current.language),
+        region: region.unwrap_or(current.region),
+        time_zone: time_zone.unwrap_or(current.time_zone),
+    })
+    .map_err(str::to_owned)
 }

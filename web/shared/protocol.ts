@@ -403,11 +403,12 @@ export interface NetStatus {
 
 export type HostPad = 'full' | 'joyLeft' | 'joyRight';
 
-// `region` is a `SetRegion`, 0 (Japan) to 5 (China).
+// `region` is a `SetRegion`, 0 (Japan) to 5 (China); `timeZone` an IANA name such as `Europe/Paris`.
 export interface ConsoleSettings {
   nickname: string;
   language: string;
   region: number;
+  timeZone: string;
 }
 
 export interface Commands {
@@ -439,10 +440,11 @@ export interface Commands {
   netStatus(): NetStatus;
   // Ask the connected relay to change its settings; the answers come as `net_settings`.
   setRelaySettings(port: number, allowPrivate: boolean, allowInbound: boolean, origins: string[]): void;
-  // The console's name, language and region from its settings save; read only once storage is restored.
+  // The console's name, language, region and time zone from its settings save; read only once storage is restored.
   consoleSettings(): ConsoleSettings;
-  // Throws why a language or region was refused; the save is flushed before this returns.
-  setConsoleSettings(settings: ConsoleSettings): void;
+  // Changes the fields given and keeps the rest. Throws why a language, region or time zone
+  // was refused; the save is flushed before this returns.
+  setConsoleSettings(changes: Partial<ConsoleSettings>): void;
 
   // An ELF or an NRO, told apart by its magic; the worker reads the file itself.
   loadProgram(file: File): number;

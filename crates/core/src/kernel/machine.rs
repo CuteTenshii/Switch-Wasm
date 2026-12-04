@@ -11,9 +11,24 @@ impl Cpu {
         self.publish_time();
     }
 
-    /// Set the local time's offset from UTC, in seconds east, for calendar conversions.
+    /// Let `time:timezone` ask the host for a zone's offset at any time, by name.
+    pub fn set_zone_offsets(&mut self, offsets: crate::services::time::ZoneOffsets) {
+        self.zone_offsets = crate::services::time::HostZones(Some(offsets));
+    }
+
+    /// Set the host's own offset from UTC, in seconds east, for conversions in a zone the
+    /// host cannot convert.
     pub fn set_utc_offset(&mut self, seconds: i32) {
         self.utc_offset = seconds;
+    }
+
+    /// Set the zones `time:timezone` lists for System Settings to pick from; names that do
+    /// not fit a `LocationName` are left out.
+    pub fn set_time_zone_names(&mut self, names: &[String]) {
+        self.time_zone_names = names
+            .iter()
+            .filter_map(|name| crate::services::settings::location_name(name))
+            .collect();
     }
 
     pub fn unix_time(&self) -> i64 {

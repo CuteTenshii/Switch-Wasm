@@ -78,8 +78,11 @@ declare module '@core/switch_wasm.js' {
     port: number, allowPrivate: boolean, allowInbound: boolean, origins: string[],
   ): void;
   export function switch_console_settings_json(): string;
-  // Throws when the language or region is not one the console has.
-  export function switch_set_console_settings(nickname: string, language: string, region: number): void;
+  // Changes the fields given and keeps the rest. Throws when the language, region or time zone
+  // is not one the console has.
+  export function switch_set_console_settings(
+    nickname?: string, language?: string, region?: number, timeZone?: string,
+  ): void;
   export function switch_run(maxSteps: number): number;
   export function switch_pace(elapsed: number): number;
   export function switch_halted(): boolean;

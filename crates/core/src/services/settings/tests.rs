@@ -692,6 +692,7 @@ fn console_settings_the_page_sets_reach_the_services_and_the_next_session() {
         nickname: "é".repeat(64),
         language: "fr-CA".to_owned(),
         region: 2,
+        time_zone: "America/Argentina/ComodRivadavia".to_owned(),
     };
     cpu.set_console_settings(&wanted).unwrap();
 
@@ -704,6 +705,15 @@ fn console_settings_the_page_sets_reach_the_services_and_the_next_session() {
     write_request(&mut cpu, GET_REGION_CODE, &[]);
     cpu.set_request(TLS, 9, Some(GET_REGION_CODE)).unwrap();
     assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 2, "SetRegion_Europe");
+    write_request(&mut cpu, 0, &[]);
+    cpu.time_timezone_request(TLS, Some(0)).unwrap();
+    assert_eq!(
+        cpu.read_bytes(TLS + 0x20, 0x24),
+        super::location_name("America/Argentina/ComodRivadavia")
+            .unwrap()
+            .to_vec(),
+        "GetDeviceLocationName"
+    );
 
     let stored = cpu
         .save_data(super::SYSTEM_SETTINGS_SAVE)
@@ -721,6 +731,8 @@ fn console_settings_the_page_sets_reach_the_services_and_the_next_session() {
     );
     assert_eq!(read.language, "fr-CA");
     assert_eq!(read.region, 2);
+    assert_eq!(read.time_zone, "America/Argentina/ComodRivadavia");
+    assert_eq!(next.time_zone(), read.time_zone);
 }
 
 #[test]
@@ -736,12 +748,25 @@ fn console_settings_outside_what_the_console_offers_are_refused_and_change_nothi
             region: 6,
             ..before.clone()
         },
+        super::ConsoleSettings {
+            time_zone: String::new(),
+            ..before.clone()
+        },
+        super::ConsoleSettings {
+            time_zone: "America/North_Dakota/New_Salem/Too_Long".to_owned(),
+            ..before.clone()
+        },
+        super::ConsoleSettings {
+            time_zone: "Europe/Zürich".to_owned(),
+            ..before.clone()
+        },
     ] {
         assert!(cpu.set_console_settings(&wanted).is_err());
     }
     assert_eq!(cpu.console_settings(), before);
     assert_eq!(before.nickname, "switch-wasm");
     assert_eq!(before.language, "en-US");
+    assert_eq!(before.time_zone, "UTC");
 }
 
 #[test]

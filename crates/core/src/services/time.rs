@@ -1,7 +1,9 @@
 //! `time`: the console's clocks and calendar arithmetic, derived from the
 //! host-set Unix time (`Cpu::set_unix_time`) and `cycles`.
 
+use super::settings::LOCATION_NAME_SIZE;
 use crate::cpu::Cpu;
+use crate::trace::Level;
 use crate::uuid::{self, Uuid};
 use crate::Result;
 
@@ -14,6 +16,29 @@ const LOCAL_CONTEXT_AT: u32 = 0x38;
 const NETWORK_CONTEXT_AT: u32 = 0x80;
 const AUTOMATIC_CORRECTION_AT: u32 = 0xC8;
 const CONTINUOUS_ADJUSTMENT_AT: u32 = 0xD0;
+
+/// The start of a `TimeZoneRule` this service wrote, followed by the zone's `LocationName`.
+/// The rest of the 0x4000-byte rule is never read.
+const RULE_MAGIC: [u8; 4] = *b"SWTZ";
+const RULE_SIZE: usize = RULE_MAGIC.len() + LOCATION_NAME_SIZE;
+
+/// Seconds east of UTC in a zone (by IANA name) at a POSIX time, or `None` for a zone the
+/// host does not know.
+pub type ZoneOffsets = Box<dyn FnMut(&str, i64) -> Option<i32>>;
+
+/// The host's [`ZoneOffsets`], once it gives one.
+#[derive(Default)]
+pub(crate) struct HostZones(pub(crate) Option<ZoneOffsets>);
+
+impl std::fmt::Debug for HostZones {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "HostZones"
+        } else {
+            "HostZones(none)"
+        })
+    }
+}
 
 /// The steady clock's source id; a context naming another one is from a past boot.
 const CLOCK_SOURCE: Uuid = uuid::parse("2c14f919-ede2-4ab3-94d3-dec441af3396");
@@ -268,11 +293,12 @@ impl Cpu {
         }
     }
 
-    /// `ITimeZoneService`: every conversion uses the host's current offset from UTC (no
-    /// DST history), and the zone name is the one `set:sys` stores.
+    /// `ITimeZoneService`: the host works out each zone's offset at the time converted, and
+    /// lists the zones; a rule carries only its zone's name.
     pub(crate) fn time_timezone_request(&mut self, tls: u64, cmd_id: Option<u32>) -> Result<()> {
-        const LOCATION_NAME: &[u8] = super::settings::DEVICE_TIME_ZONE;
         const GET_DEVICE_LOCATION_NAME: u32 = 0;
+        const SET_DEVICE_LOCATION_NAME: u32 = 1;
+        const SET_DEVICE_LOCATION_NAME_WITH_TIME_ZONE_RULE: u32 = 7;
         const GET_TOTAL_LOCATION_NAME_COUNT: u32 = 2;
         const LOAD_LOCATION_NAME_LIST: u32 = 3;
         const LOAD_TIME_ZONE_RULE: u32 = 4;
@@ -285,39 +311,69 @@ impl Cpu {
                 let raw = self.system_settings().device_time_zone_location_name;
                 self.write_ipc_response(tls, 0, &[], &raw, &[])
             }
-            Some(GET_TOTAL_LOCATION_NAME_COUNT) => {
-                self.write_ipc_response(tls, 0, &[], &1u32.to_le_bytes(), &[])
+            // Set(LocationName), or with the zone's TZif too, which conversions have no use for.
+            Some(SET_DEVICE_LOCATION_NAME) | Some(SET_DEVICE_LOCATION_NAME_WITH_TIME_ZONE_RULE) => {
+                let raw = self.read_bytes(self.ipc_request_data(tls), LOCATION_NAME_SIZE as u32);
+                let mut name = [0u8; LOCATION_NAME_SIZE];
+                // The last byte stays the NUL, however long the name sent.
+                name[..LOCATION_NAME_SIZE - 1].copy_from_slice(&raw[..LOCATION_NAME_SIZE - 1]);
+                self.store_system_settings(|settings| {
+                    settings.device_time_zone_location_name = name;
+                });
+                self.write_ipc_response(tls, 0, &[], &[], &[])
             }
+            Some(GET_TOTAL_LOCATION_NAME_COUNT) => {
+                let count = self.time_zone_names.len() as u32;
+                self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
+            }
+            // LoadLocationNameList(u32 index) -> (u32 count, buffer<LocationName>).
             Some(LOAD_LOCATION_NAME_LIST) => {
-                if let Some(&(addr, size)) = self.ipc_buffers(tls).1.first() {
-                    if size >= LOCATION_NAME.len() as u32 {
-                        for (i, &b) in LOCATION_NAME.iter().enumerate() {
-                            self.mem
-                                .write_u8(addr.wrapping_add(u64::from(i as u32)), b)?;
-                        }
+                let first = self.ipc_arg_u32(tls, 0) as usize;
+                let (addr, size) = self.ipc_buffers(tls).1.first().copied().unwrap_or((0, 0));
+                let names = self.time_zone_names.get(first..).unwrap_or_default();
+                let room = size as usize / LOCATION_NAME_SIZE;
+                let count = names.len().min(room);
+                if count > 0 {
+                    self.mem.write_bytes(addr, &names[..count].concat())?;
+                }
+                self.write_ipc_response(tls, 0, &[], &(count as u32).to_le_bytes(), &[])
+            }
+            // LoadTimeZoneRule(LocationName) -> buffer<TimeZoneRule>: the rule only names its zone.
+            Some(LOAD_TIME_ZONE_RULE) => {
+                let name = self.read_bytes(self.ipc_request_data(tls), LOCATION_NAME_SIZE as u32);
+                if let Some((addr, size)) = self.ipc_output_buffer(tls, 0) {
+                    if size as usize >= RULE_SIZE {
+                        self.mem.write_bytes(addr, &RULE_MAGIC)?;
+                        self.mem
+                            .write_bytes(addr + RULE_MAGIC.len() as u64, &name)?;
                     }
                 }
-                self.write_ipc_response(tls, 0, &[], &1u32.to_le_bytes(), &[])
+                self.write_ipc_response(tls, 0, &[], &[], &[])
             }
-            // The rule is never used, since conversions are always UTC.
-            Some(LOAD_TIME_ZONE_RULE) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             Some(TO_CALENDAR_TIME) | Some(TO_CALENDAR_TIME_WITH_MY_RULE) => {
                 let posix = self.mem.read_u64(self.ipc_request_data(tls)).unwrap_or(0) as i64;
-                let calendar = Self::to_calendar_time(posix, self.utc_offset);
+                let zone = self.conversion_zone(tls, cmd_id == Some(TO_CALENDAR_TIME));
+                let offset = self.zone_offset(&zone, posix);
+                let calendar = Self::to_calendar_time(posix, offset);
                 self.write_ipc_response(tls, 0, &[], &calendar, &[])
             }
-            // Always exactly one match: there is no DST.
+            // Always exactly one match: a time skipped or repeated by a DST change is not told apart.
             Some(TO_POSIX_TIME) | Some(TO_POSIX_TIME_WITH_MY_RULE) => {
                 let data = self.ipc_request_data(tls);
-                let posix = Self::from_calendar_time(
+                let local = Self::from_calendar_time(
                     self.mem.read_u16(data).unwrap_or(1970),
                     self.mem.read_u8(data.wrapping_add(2)).unwrap_or(1),
                     self.mem.read_u8(data.wrapping_add(3)).unwrap_or(1),
                     self.mem.read_u8(data.wrapping_add(4)).unwrap_or(0),
                     self.mem.read_u8(data.wrapping_add(5)).unwrap_or(0),
                     self.mem.read_u8(data.wrapping_add(6)).unwrap_or(0),
-                ) - i64::from(self.utc_offset);
-                if let Some(&(addr, size)) = self.ipc_buffers(tls).1.first() {
+                );
+                let zone = self.conversion_zone(tls, cmd_id == Some(TO_POSIX_TIME));
+                // The offset at the local time read as UTC is off by at most a DST change, so
+                // asking again at the time it gives settles it.
+                let guess = local - i64::from(self.zone_offset(&zone, local));
+                let posix = local - i64::from(self.zone_offset(&zone, guess));
+                if let Some((addr, size)) = self.ipc_output_buffer(tls, 0) {
                     if size >= 8 {
                         self.mem.write_u64(addr, posix as u64)?;
                     }
@@ -326,6 +382,42 @@ impl Cpu {
             }
             _ => self.write_ipc_response(tls, 0, &[], &[], &[]),
         }
+    }
+
+    /// The zone a conversion uses: the one a rule from `LoadTimeZoneRule` names when the
+    /// request carries a rule, else the device's.
+    fn conversion_zone(&mut self, tls: u64, with_rule: bool) -> String {
+        if with_rule {
+            if let Some((addr, size)) = self.ipc_input_buffer(tls, 0) {
+                if size as usize >= RULE_SIZE {
+                    let rule = self.read_bytes(addr, RULE_SIZE as u32);
+                    if let Some(name) = rule.strip_prefix(&RULE_MAGIC) {
+                        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                        return String::from_utf8_lossy(&name[..end]).into_owned();
+                    }
+                }
+            }
+        }
+        self.time_zone()
+    }
+
+    /// Seconds east of UTC in `zone` at `posix`, from the host; the device's current offset
+    /// when the host cannot tell.
+    fn zone_offset(&mut self, zone: &str, posix: i64) -> i32 {
+        let Some(offsets) = self.zone_offsets.0.as_mut() else {
+            return self.utc_offset;
+        };
+        if let Some(offset) = offsets(zone, posix) {
+            return offset;
+        }
+        if self.unknown_zone.as_deref() != Some(zone) {
+            self.unknown_zone = Some(zone.to_owned());
+            self.log(
+                Level::Warn,
+                &format!("Time zone {zone}: the host does not know it, so it converts with the device's offset"),
+            );
+        }
+        self.utc_offset
     }
 
     /// `CalendarTime` (8 bytes) then `CalendarAdditionalInfo` (0x18 bytes) for
@@ -513,6 +605,227 @@ mod tests {
         write_request(&mut cpu, 5, &[]);
         cpu.ntc_request(TLS, ensure, Some(5)).unwrap();
         assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap() as i64, 1_700_000_000);
+    }
+
+    /// A CMIF request carrying map-alias send then receive buffers.
+    fn marshal_with_buffers(
+        cpu: &mut Cpu,
+        command_id: u32,
+        payload: &[u8],
+        send: &[(u64, u32)],
+        recv: &[(u64, u32)],
+    ) {
+        for at in (0..0x200u64).step_by(4) {
+            cpu.mem.write_u32(TLS + at, 0).unwrap();
+        }
+        let counts = (send.len() as u32) << 20 | (recv.len() as u32) << 24;
+        cpu.mem.write_u32(TLS, 4 | counts).unwrap();
+        cpu.mem.write_u32(TLS + 4, 16).unwrap();
+        for (i, &(address, size)) in send.iter().chain(recv).enumerate() {
+            for (word, value) in map_descriptor(address, size).into_iter().enumerate() {
+                let at = TLS + 8 + 12 * i as u64 + 4 * word as u64;
+                cpu.mem.write_u32(at, value).unwrap();
+            }
+        }
+        let data = TLS + u64::from(cpu.ipc_reply_start(TLS));
+        cpu.mem.write_u32(data, SFCI).unwrap();
+        cpu.mem.write_u32(data + 8, command_id).unwrap();
+        for (i, &byte) in payload.iter().enumerate() {
+            cpu.mem.write_u8(data + 0x10 + i as u64, byte).unwrap();
+        }
+    }
+
+    /// A host that knows Tokyo (UTC+9) and Paris (UTC+2, then UTC+1 from 2001-10-28 01:00
+    /// UTC), and notes each time it is asked about.
+    fn fake_host(cpu: &mut Cpu) -> std::rc::Rc<std::cell::RefCell<Vec<(String, i64)>>> {
+        let autumn = Cpu::from_calendar_time(2001, 10, 28, 1, 0, 0);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        cpu.set_zone_offsets(Box::new(move |zone, posix| {
+            seen.borrow_mut().push((zone.to_owned(), posix));
+            match zone {
+                "Asia/Tokyo" => Some(9 * 3600),
+                "Europe/Paris" if posix >= autumn => Some(3600),
+                "Europe/Paris" => Some(2 * 3600),
+                _ => None,
+            }
+        }));
+        asked
+    }
+
+    fn in_paris(cpu: &mut Cpu) {
+        let settings = cpu.console_settings();
+        cpu.set_console_settings(&crate::cpu::ConsoleSettings {
+            time_zone: "Europe/Paris".to_owned(),
+            ..settings
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_loaded_rule_converts_in_its_zone_and_my_rule_in_the_devices() {
+        const LOAD_TIME_ZONE_RULE: u32 = 4;
+        const TO_CALENDAR_TIME: u32 = 100;
+        const TO_CALENDAR_TIME_WITH_MY_RULE: u32 = 101;
+        const TO_POSIX_TIME: u32 = 201;
+        const RULE: u64 = 0x4000;
+        const OUT: u64 = 0x8000;
+        // 2001-09-09 01:46:40 UTC.
+        const BILLION: i64 = 1_000_000_000;
+
+        let mut cpu = request(false, 0, &[]);
+        let asked = fake_host(&mut cpu);
+        in_paris(&mut cpu);
+        cpu.mem.map_zero(RULE, 0x4000).unwrap();
+        cpu.mem.map_zero(OUT, 0x1000).unwrap();
+
+        let tokyo = crate::services::settings::location_name("Asia/Tokyo").unwrap();
+        marshal_with_buffers(
+            &mut cpu,
+            LOAD_TIME_ZONE_RULE,
+            &tokyo,
+            &[],
+            &[(RULE, 0x4000)],
+        );
+        cpu.time_timezone_request(TLS, Some(LOAD_TIME_ZONE_RULE))
+            .unwrap();
+
+        let posix = BILLION.to_le_bytes();
+        marshal_with_buffers(&mut cpu, TO_CALENDAR_TIME, &posix, &[(RULE, 0x4000)], &[]);
+        cpu.time_timezone_request(TLS, Some(TO_CALENDAR_TIME))
+            .unwrap();
+        assert_eq!(cpu.mem.read_u8(TLS + 0x24).unwrap(), 10, "Tokyo's hour");
+        assert_eq!(cpu.mem.read_u32(TLS + 0x3c).unwrap() as i32, 9 * 3600);
+        assert_eq!(
+            asked.borrow().last(),
+            Some(&("Asia/Tokyo".to_owned(), BILLION))
+        );
+
+        marshal_with_buffers(&mut cpu, TO_CALENDAR_TIME_WITH_MY_RULE, &posix, &[], &[]);
+        cpu.time_timezone_request(TLS, Some(TO_CALENDAR_TIME_WITH_MY_RULE))
+            .unwrap();
+        assert_eq!(
+            cpu.mem.read_u8(TLS + 0x24).unwrap(),
+            3,
+            "Paris's summer hour"
+        );
+
+        // 2001-09-09 10:46:40 in Tokyo.
+        let calendar = [&2001u16.to_le_bytes()[..], &[9, 9, 10, 46, 40, 0]].concat();
+        marshal_with_buffers(
+            &mut cpu,
+            TO_POSIX_TIME,
+            &calendar,
+            &[(RULE, 0x4000)],
+            &[(OUT, 8)],
+        );
+        cpu.time_timezone_request(TLS, Some(TO_POSIX_TIME)).unwrap();
+        assert_eq!(cpu.mem.read_u64(OUT).unwrap() as i64, BILLION);
+    }
+
+    #[test]
+    fn a_zone_system_settings_sets_through_time_is_stored_in_the_settings_save() {
+        for command in [1, 7] {
+            let tokyo = crate::services::settings::location_name("Asia/Tokyo").unwrap();
+            let mut cpu = request(false, command, &tokyo);
+            cpu.time_timezone_request(TLS, Some(command)).unwrap();
+            assert_eq!(cpu.time_zone(), "Asia/Tokyo", "command {command}");
+
+            write_request(&mut cpu, 0, &[]);
+            cpu.time_timezone_request(TLS, Some(0)).unwrap();
+            assert_eq!(
+                cpu.read_bytes(TLS + 0x20, 0x24),
+                tokyo,
+                "GetDeviceLocationName"
+            );
+
+            use crate::services::settings::{SYSTEM_SETTINGS_FILE, SYSTEM_SETTINGS_SAVE};
+            let stored = cpu
+                .save_data(SYSTEM_SETTINGS_SAVE)
+                .and_then(|save| save.file(SYSTEM_SETTINGS_FILE))
+                .expect("stored in the settings save")
+                .to_vec();
+            let mut next = request(false, 0, &[]);
+            next.save_data_mut(SYSTEM_SETTINGS_SAVE)
+                .write_file(SYSTEM_SETTINGS_FILE, stored);
+            assert_eq!(next.time_zone(), "Asia/Tokyo", "the next session's");
+        }
+    }
+
+    #[test]
+    fn local_time_across_a_dst_change_reads_back_at_the_offset_it_had() {
+        const TO_POSIX_TIME_WITH_MY_RULE: u32 = 202;
+        const OUT: u64 = 0x8000;
+        let mut cpu = request(false, 0, &[]);
+        fake_host(&mut cpu);
+        in_paris(&mut cpu);
+        cpu.mem.map_zero(OUT, 0x1000).unwrap();
+
+        // 2001-10-28 01:30 in Paris is still summer time, though read as UTC it is past the change.
+        let calendar = [&2001u16.to_le_bytes()[..], &[10, 28, 1, 30, 0, 0]].concat();
+        marshal_with_buffers(
+            &mut cpu,
+            TO_POSIX_TIME_WITH_MY_RULE,
+            &calendar,
+            &[],
+            &[(OUT, 8)],
+        );
+        cpu.time_timezone_request(TLS, Some(TO_POSIX_TIME_WITH_MY_RULE))
+            .unwrap();
+        assert_eq!(
+            cpu.mem.read_u64(OUT).unwrap() as i64,
+            Cpu::from_calendar_time(2001, 10, 27, 23, 30, 0)
+        );
+    }
+
+    #[test]
+    fn a_zone_the_host_does_not_know_converts_with_the_devices_offset() {
+        let mut cpu = request(false, 101, &1_000_000_000i64.to_le_bytes());
+        fake_host(&mut cpu);
+        cpu.set_utc_offset(-5 * 3600);
+        // The device is in UTC, which this host does not know.
+        cpu.time_timezone_request(TLS, Some(101)).unwrap();
+        assert_eq!(
+            cpu.mem.read_u8(TLS + 0x24).unwrap(),
+            20,
+            "the hour five hours west"
+        );
+    }
+
+    #[test]
+    fn the_zone_list_is_the_hosts_paged_by_index_and_cut_to_the_buffer() {
+        const LOAD_LOCATION_NAME_LIST: u32 = 3;
+        const NAMES: u64 = 0x3000;
+        let mut cpu = request(false, 2, &[]);
+        let names = [
+            "Asia/Tokyo",
+            "Europe/Paris",
+            "UTC",
+            "Way/Too/Long/To/Fit/In/A/LocationName",
+        ]
+        .map(str::to_owned);
+        cpu.set_time_zone_names(&names);
+        cpu.time_timezone_request(TLS, Some(2)).unwrap();
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 0x20).unwrap(),
+            3,
+            "GetTotalLocationNameCount"
+        );
+
+        // From index 1, into room for one name and a half.
+        cpu.mem.map_zero(NAMES, 0x100).unwrap();
+        marshal_with_buffers(
+            &mut cpu,
+            LOAD_LOCATION_NAME_LIST,
+            &1u32.to_le_bytes(),
+            &[],
+            &[(NAMES, 0x24 + 0x12)],
+        );
+        cpu.time_timezone_request(TLS, Some(LOAD_LOCATION_NAME_LIST))
+            .unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 1, "names written");
+        assert_eq!(cpu.read_bytes(NAMES, 13), b"Europe/Paris\0");
+        assert_eq!(cpu.mem.read_u8(NAMES + 0x24).unwrap(), 0, "no half name");
     }
 
     #[test]

@@ -56,6 +56,8 @@ mod run;
 mod stats;
 mod storage;
 mod system;
+#[cfg(any(target_arch = "wasm32", test))]
+mod timezone;
 mod users;
 
 #[cfg(target_arch = "wasm32")]
@@ -221,6 +223,8 @@ pub fn switch_init() {
         audio::announce_ring();
         input::announce_mailbox();
         storage::start_claim();
+        session().cpu.set_time_zone_names(&timezone::names());
+        session().cpu.set_zone_offsets(timezone::offsets());
     }
 }
 

@@ -30,7 +30,7 @@ const DEFAULT_REGION: u32 = 1;
 /// `SetRegion_China`, the last of Japan, USA, Europe, Australia, HongKongTaiwanKorea and China.
 const MAX_REGION: u32 = 5;
 
-/// The console's name, language and region, as System Settings shows them.
+/// The console's name, language, region and time zone, as System Settings shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleSettings {
     /// Cut to the 0x7F bytes of UTF-8 the field holds before its NUL.
@@ -39,6 +39,8 @@ pub struct ConsoleSettings {
     pub language: String,
     /// A `SetRegion`, 0 (Japan) to 5 (China).
     pub region: u32,
+    /// An IANA location name such as `Europe/Paris`, at most 0x23 bytes of ASCII.
+    pub time_zone: String,
 }
 
 /// Packed like `nn::settings::LanguageCode`.
@@ -47,6 +49,16 @@ fn language_code(index: usize) -> u64 {
     let name = LANGUAGE_CODES[index.min(LANGUAGE_CODES.len() - 1)].as_bytes();
     packed[..name.len()].copy_from_slice(name);
     u64::from_le_bytes(packed)
+}
+
+/// `name` as a `LocationName`: non-empty ASCII with room for its NUL.
+pub(crate) fn location_name(name: &str) -> Option<[u8; LOCATION_NAME_SIZE]> {
+    if name.is_empty() || !name.is_ascii() || name.len() >= LOCATION_NAME_SIZE {
+        return None;
+    }
+    let mut raw = [0u8; LOCATION_NAME_SIZE];
+    raw[..name.len()].copy_from_slice(name.as_bytes());
+    Some(raw)
 }
 
 fn nul_terminated(field: &[u8]) -> String {
@@ -61,7 +73,7 @@ const FIRMWARE_VERSION: (u8, u8, u8) = (22, 5, 0);
 pub(crate) const SYSTEM_SETTINGS_SAVE: crate::cpu::SaveKey =
     crate::cpu::SaveKey::shared(0x8000_0000_0000_0050);
 
-const SYSTEM_SETTINGS_FILE: &str = "/settings";
+pub(crate) const SYSTEM_SETTINGS_FILE: &str = "/settings";
 
 /// A file without this magic is ignored in favour of the defaults.
 const SYSTEM_SETTINGS_MAGIC: &[u8; 8] = b"swsetsys";
@@ -75,7 +87,8 @@ const THEME_SETTINGS_SIZE: usize = 0x8;
 const THEME_KEY_SIZE: usize = 0x10;
 const INITIAL_LAUNCH_SETTINGS_SIZE: usize = 0x20;
 const DEVICE_NICK_NAME_SIZE: usize = 0x80;
-const LOCATION_NAME_SIZE: usize = 0x24;
+/// `LocationName`: an IANA zone name and its NUL.
+pub(crate) const LOCATION_NAME_SIZE: usize = 0x24;
 const STEADY_CLOCK_TIME_POINT_SIZE: usize = 0x10;
 const SYSTEM_CLOCK_CONTEXT_SIZE: usize = 0x20;
 const CLOCK_SOURCE_ID_SIZE: usize = 0x10;
@@ -195,7 +208,6 @@ impl Default for SystemSettings {
         let mut nick_name = [0u8; DEVICE_NICK_NAME_SIZE];
         nick_name[..DEVICE_NICK_NAME.len()].copy_from_slice(DEVICE_NICK_NAME);
 
-        // `time` has no TZif database, so UTC is the only zone.
         let mut location = [0u8; LOCATION_NAME_SIZE];
         location[..DEVICE_TIME_ZONE.len()].copy_from_slice(DEVICE_TIME_ZONE);
 
@@ -259,7 +271,7 @@ impl Default for SystemSettings {
 
 const DEVICE_NICK_NAME: &[u8] = b"switch-wasm";
 
-/// The zone `time` resolves calendar conversions against.
+/// The zone a new console starts in, until the page or System Settings picks another.
 pub(crate) const DEVICE_TIME_ZONE: &[u8] = b"UTC";
 
 /// The `Uuid` Miis made on this console are stamped with; fixed so they stay this console's.
@@ -812,10 +824,17 @@ impl Cpu {
             nickname: nul_terminated(&settings.device_nick_name),
             language: nul_terminated(&settings.language_code.to_le_bytes()),
             region: settings.region,
+            time_zone: nul_terminated(&settings.device_time_zone_location_name),
         }
     }
 
-    /// Store the console's name, language and region together, as one write to their save.
+    /// The IANA location name of the console's time zone, which the host turns into an offset.
+    pub fn time_zone(&mut self) -> String {
+        nul_terminated(&self.system_settings().device_time_zone_location_name)
+    }
+
+    /// Store the console's name, language, region and time zone together, as one write to
+    /// their save.
     pub fn set_console_settings(
         &mut self,
         wanted: &ConsoleSettings,
@@ -827,6 +846,8 @@ impl Cpu {
         if wanted.region > MAX_REGION {
             return Err("not a region the console has");
         }
+        let location =
+            location_name(&wanted.time_zone).ok_or("not a time zone name the console can hold")?;
         let mut nick_name = [0u8; DEVICE_NICK_NAME_SIZE];
         let mut end = wanted.nickname.len().min(DEVICE_NICK_NAME_SIZE - 1);
         while !wanted.nickname.is_char_boundary(end) {
@@ -837,6 +858,7 @@ impl Cpu {
             settings.device_nick_name = nick_name;
             settings.language_code = language_code(language);
             settings.region = wanted.region;
+            settings.device_time_zone_location_name = location;
         });
         Ok(())
     }

@@ -50,6 +50,7 @@ pub(crate) use crate::services::acc::{default_uid, DEFAULT_NICKNAME};
 pub use crate::services::acc::{random_uid, UserAccount, UsersRefused, MAX_USERS, NICKNAME_LEN};
 pub use crate::services::am::{ErrorDialog, KeyboardRequest};
 pub use crate::services::settings::ConsoleSettings;
+pub use crate::services::time::ZoneOffsets;
 use regs::VRegs;
 use switch_arm::bits::*;
 use switch_arm::regs::REG_FILE;
@@ -364,6 +365,12 @@ pub struct Machine {
     pub(crate) unix_time: i64,
     /// See [`Cpu::set_utc_offset`].
     pub(crate) utc_offset: i32,
+    /// See [`Cpu::set_zone_offsets`].
+    pub(crate) zone_offsets: crate::services::time::HostZones,
+    /// The last zone the host did not know, so it is warned about once.
+    pub(crate) unknown_zone: Option<String>,
+    /// `LocationName`s `time:timezone` lists; see [`Cpu::set_time_zone_names`].
+    pub(crate) time_zone_names: Vec<[u8; crate::services::settings::LOCATION_NAME_SIZE]>,
     /// `time`'s shared memory, mapped by each process that asks for it.
     pub(crate) time_shmem: std::sync::Arc<crate::mem::SharedPages>,
     /// User accounts in `acc` order; never empty.
@@ -636,6 +643,11 @@ impl Cpu {
                 audio_format: (0, 0),
                 unix_time: 0,
                 utc_offset: 0,
+                zone_offsets: Default::default(),
+                unknown_zone: None,
+                time_zone_names: crate::services::settings::location_name("UTC")
+                    .into_iter()
+                    .collect(),
                 time_shmem: crate::mem::SharedPages::new(crate::services::time::SHARED_MEMORY_SIZE),
                 users: vec![UserAccount::new(default_uid(), DEFAULT_NICKNAME, None)],
                 current_user: 0,
