@@ -26,7 +26,7 @@ pre-commit:
       glob: "*.ts"
       run: bun run typecheck
 
-# The page tests need `make wasm` first.
+# The page tests need `make debug` first.
 pre-push:
   piped: true
   jobs:

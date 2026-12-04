@@ -30,7 +30,7 @@ interface Window {
   }): Promise<FileSystemDirectoryHandle>;
 }
 
-// The wasm-bindgen core, declared because it does not exist until `make wasm`.
+// The wasm-bindgen core, declared because it does not exist until `make debug`.
 declare module '@core/switch_wasm.js' {
   export default function init(
     options?: { module_or_path: string | WebAssembly.Module },

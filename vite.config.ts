@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 
 // Frontend build: `web/` is the root, `web/public` is copied verbatim.
 
-// The dev server serves `make wasm`'s build; the site build ships `make wasm-release`'s.
+// The dev server serves `make debug`'s build; the site build ships `make release`'s.
 const coreDir = (command: 'serve' | 'build') => fileURLToPath(
   new URL(`./target/wasm32-unknown-unknown/${command === 'serve' ? 'debug' : 'release'}`,
     import.meta.url));

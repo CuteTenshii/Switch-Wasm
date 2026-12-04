@@ -37,10 +37,10 @@ bun run typecheck
 bun run lint
 bun run stylelint
 bun run test:unit
-bun run test:e2e   # needs `make wasm` first
+bun run test:e2e   # needs `make debug` first
 ```
 
-Host tests don't prove a change works in the browser. For anything the page or the WebAssembly build touches, build with `make wasm` and try it in a browser.
+Host tests don't prove a change works in the browser. For anything the page or the WebAssembly build touches, build with `make debug` and try it in a browser.
 
 ## Commits
 

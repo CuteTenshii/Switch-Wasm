@@ -8,7 +8,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
-# Used by `make wasm` and the host tools; not shipped.
+# Used by `make debug` and the host tools; not shipped.
 [profile.dev]
 opt-level = 2
 debug = "line-tables-only"

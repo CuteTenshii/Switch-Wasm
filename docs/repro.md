@@ -35,7 +35,7 @@ Game images and keys (`.nro`, `.nsp`, `.xci`, `.nca`, `.keys`) are gitignored.
 
 ## In the browser
 
-- `make wasm` once, then `bun run dev`.
+- `make debug` once, then `bun run dev`.
 - **Debug > Graphics > Rendering** shows which renderer is drawing and why, device totals, device time per frame, fallback reasons and device errors.
 - **Debug > Graphics > Display** is the display path. Guest frames against canvas updates say how many presents were never painted; the timing table separates the worker's run slice from painting its newest frame on the canvas.
 - **Debug > CPU > Translation** counts blocks translated, compiled to wasm, entered and chained.

@@ -58,7 +58,7 @@ other assets must be imported so Vite can hash and rewrite their URLs.
 
 ```sh
 bun install
-make wasm
+make debug
 make assets
 cargo test --workspace
 cargo fmt --all
@@ -85,19 +85,19 @@ actual browser run, not just host tests.
   `web` modules that need no page: zip, file detection, formatting and display
   metrics, and CRC-32. They need no wasm build.
 - `bun run test:e2e` runs the Playwright page tests in `tests/e2e` against
-  the dev server, so `make wasm` first (and `bunx playwright install
+  the dev server, so `make debug` first (and `bunx playwright install
   chromium` once per machine). CI runs them against `dist`.
 - `node tools/jit_wasm_check.mjs` checks that the browser build runs the blocks
-  it emits, against the interpreter, after `make wasm`. Host tests cannot: the
+  it emits, against the interpreter, after `make debug`. Host tests cannot: the
   offsets emitted code uses are wasm32's, and only the browser build has
   anything that can compile a module.
 
 ### Builds
 
 - `make` with no target is `make assets`.
-- `make wasm` builds `switch-wasm`, with its WebGPU backend, in cargo's dev
+- `make debug` builds `switch-wasm`, with its WebGPU backend, in cargo's dev
   profile and runs `wasm-bindgen`. The installed CLI version must match
-  `Cargo.lock`. `make wasm-release` is the same in the release profile, the
+  `Cargo.lock`. `make release` is the same in the release profile, the
   only build performance results are quoted from.
 - `make assets` builds the release WebAssembly and then the Vite site in
   `dist`.
@@ -116,7 +116,7 @@ actual browser run, not just host tests.
 
 ### Running
 
-- `bun run dev` serves the source on port 8000 after `make wasm`.
+- `bun run dev` serves the source on port 8000 after `make debug`.
 - `bun run preview` serves `dist`.
 - `node tools/browser_boot.mjs <container> [--keys=…] [--title-keys=…]
   [--seconds=N] [--out=log.txt]` boots a container in the built site in a real

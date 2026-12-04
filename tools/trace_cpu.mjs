@@ -1,7 +1,7 @@
 // Where the JavaScript and WebAssembly of a Chromium trace spent their time, by function:
 //   node tools/trace_cpu.mjs <trace.json> [--thread=regex] [--rows=N]
 // The trace comes from `browser_boot.mjs --trace=... --trace-cpu`. A wasm function has a name only
-// when the core was built with its name section (`make wasm-release WASM_BINDGEN_FLAGS=`).
+// when the core was built with its name section (`make release WASM_BINDGEN_FLAGS=`).
 import { readFileSync } from 'node:fs';
 import { commandLine, fail } from './common.mjs';
 

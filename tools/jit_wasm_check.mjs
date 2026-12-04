@@ -2,7 +2,7 @@
 // interpreter, on small guest loops:
 //   node tools/jit_wasm_check.mjs [--wasm=<switch_wasm_bg.wasm>]
 //
-// Needs `make wasm` to have been run.
+// Needs `make debug` to have been run.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
