@@ -57,17 +57,18 @@ other assets must be imported so Vite can hash and rewrite their URLs.
 ## Commands
 
 ```sh
-bun install
-make debug
-make assets
-cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-bun run typecheck
-bun run lint
-bun run stylelint
-bun run test:unit
-bun run test:e2e
+bun install                # frontend dependencies and the lefthook pre-commit hook
+make debug                 # the core in cargo's dev profile, for `bun run dev`
+make release               # the core in cargo's release profile, with fat LTO
+make assets                # the release core, then the Vite site in dist
+cargo test --workspace     # host tests for every crate
+cargo fmt --all            # rewrite Rust files with rustfmt
+cargo clippy --workspace --all-targets -- -D warnings  # Rust lints, warnings fail
+bun run typecheck          # tsc on the web, worker and test projects
+bun run lint               # Oxlint, type-aware, on TypeScript and tools
+bun run stylelint          # Stylelint on web/**/*.css
+bun run test:unit          # bun test on tests/unit, no wasm build needed
+bun run test:e2e           # Playwright page tests against the dev server
 ```
 
 Use the narrowest relevant check while iterating, then run checks proportional
@@ -97,7 +98,7 @@ actual browser run, not just host tests.
 - `make` with no target prints the targets.
 - `make debug` builds `switch-wasm`, with its WebGPU backend, in cargo's dev
   profile and runs `wasm-bindgen`. The installed CLI version must match
-  `Cargo.lock`. `make release` is the same in the release profile, the
+  `Cargo.lock`. `make release` is the same in cargo's release profile, the
   only build performance results are quoted from.
 - `make assets` builds the release WebAssembly and then the Vite site in
   `dist`.
