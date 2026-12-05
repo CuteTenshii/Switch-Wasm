@@ -102,7 +102,7 @@ const SAVE_TYPE_DEVICE: u8 = 3;
 const SAVE_TYPE_CACHE: u8 = 5;
 
 /// `fs`'s "target not found" (2002-1002).
-const TARGET_NOT_FOUND: u32 = 2 | (1002 << 9);
+pub(crate) const TARGET_NOT_FOUND: u32 = 2 | (1002 << 9);
 
 /// System save ids have the top bit set; application ids never do.
 fn save_data_type(key: SaveKey) -> u8 {

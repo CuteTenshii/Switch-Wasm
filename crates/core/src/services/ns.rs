@@ -2,8 +2,8 @@
 //! (`aoc`), play statistics (`pdm`), play report (`prepo`) and album (`caps`)
 //! services.
 
-use super::fs::BIS_SYSTEM;
-use crate::cpu::{Cpu, Mount};
+use super::fs::{BIS_SYSTEM, TARGET_NOT_FOUND};
+use crate::cpu::{Cpu, Mount, SaveKey};
 use crate::Result;
 
 /// `NsApplicationControlData`: the NACP, then up to this much icon.
@@ -665,6 +665,25 @@ impl Cpu {
             // UnregisterNetworkServiceAccountWithUserSaveDataDeletion(Uid): no network account
             // is registered, so there is nothing to unregister or delete.
             Some(221) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            // DeleteUserSystemSaveData(Uid, u64 system_save_data_id), argument order from the
+            // 21.2.0 Home Menu's stub. A missing save fails as `fs` fails it.
+            Some(210) => {
+                let user: [u8; 16] = self
+                    .read_bytes(self.ipc_request_data(tls), 16)
+                    .try_into()
+                    .unwrap_or([0; 16]);
+                let key = SaveKey {
+                    id: self.ipc_arg_u64(tls, 0x10),
+                    user,
+                    cache: None,
+                };
+                let result = if self.delete_existing_save_data(key) {
+                    0
+                } else {
+                    TARGET_NOT_FOUND
+                };
+                self.write_ipc_response(tls, result, &[], &[], &[])
+            }
             Some(55) => self.ns_desired_application_language(tls),
             // GetApplicationControlData(u8 source, u64 application_id) -> u32 size.
             Some(400) => self.ns_application_control_data(tls),
@@ -812,8 +831,8 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
-    use super::desired_application_language;
-    use crate::cpu::Cpu;
+    use super::{desired_application_language, TARGET_NOT_FOUND};
+    use crate::cpu::{Cpu, SaveKey};
     use crate::kernel::ipc::testing::*;
 
     #[test]
@@ -1408,6 +1427,59 @@ mod tests {
             assert!(cpu.events[&event].signaled, "cmd {cmd}");
             assert_eq!(cpu.service_name(session), Some("ns:async-unnamed"));
         }
+    }
+
+    /// `DeleteUserSystemSaveData(uid, id)`'s result.
+    fn delete_user_system_save(cpu: &mut Cpu, user: &[u8; 16], id: u64) -> u32 {
+        let mut payload = user.to_vec();
+        payload.extend_from_slice(&id.to_le_bytes());
+        write_request(cpu, 210, &payload);
+        cpu.ns_request(TLS, 9, Some(210)).unwrap();
+        cpu.mem.read_u32(TLS + 0x18).unwrap()
+    }
+
+    #[test]
+    fn deleting_a_users_system_save_empties_only_that_users_save() {
+        const ID: u64 = 0x8000_0000_0000_0010;
+        let ann = SaveKey {
+            id: ID,
+            user: *b"ann-uid-00000001",
+            cache: None,
+        };
+        let ben = SaveKey {
+            user: *b"ben-uid-00000002",
+            ..ann
+        };
+        let mut cpu = request(false, 0, &[]);
+        cpu.register_service_handle(9, "ns:app-manager");
+        for key in [ann, ben] {
+            cpu.save_data_mut(key).write_file("/settings", vec![1; 4]);
+            cpu.save_data_mut(key).take_changes();
+        }
+
+        assert_eq!(delete_user_system_save(&mut cpu, &ann.user, ID), 0);
+        let removed: Vec<_> = cpu
+            .save_data_mut(ann)
+            .take_changes()
+            .into_iter()
+            .map(|change| (change.path, change.kind))
+            .collect();
+        assert_eq!(removed, vec![("/settings".to_string(), None)]);
+        assert!(
+            cpu.save_data_mut(ben).take_changes().is_empty(),
+            "ben's save is untouched"
+        );
+
+        assert_eq!(
+            delete_user_system_save(&mut cpu, &ann.user, ID),
+            TARGET_NOT_FOUND,
+            "already deleted"
+        );
+        assert_eq!(
+            delete_user_system_save(&mut cpu, &ann.user, ID + 1),
+            TARGET_NOT_FOUND,
+            "never existed"
+        );
     }
 
     #[test]

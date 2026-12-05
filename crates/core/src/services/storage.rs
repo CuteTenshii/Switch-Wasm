@@ -211,6 +211,16 @@ impl Cpu {
         self.deleted_saves.insert(key);
     }
 
+    /// Delete a save (not a cache storage) as `delete_save_data` does; `false`, with nothing
+    /// changed, when it does not exist.
+    pub(crate) fn delete_existing_save_data(&mut self, key: SaveKey) -> bool {
+        let exists = self.saves.contains_key(&key) && !self.deleted_saves.contains(&key);
+        if exists {
+            self.delete_save_data(key);
+        }
+        exists
+    }
+
     /// Every opened save, for a host that persists them.
     pub fn save_keys(&self) -> Vec<SaveKey> {
         self.saves.keys().copied().collect()
