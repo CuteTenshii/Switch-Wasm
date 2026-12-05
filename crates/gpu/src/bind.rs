@@ -80,12 +80,12 @@ pub(super) fn bytes_fingerprint(bytes: &[u8]) -> u64 {
 /// the default hasher is too slow for.
 fn fingerprint(entries: &[wgpu::BindGroupLayoutEntry], resources: &[Resource]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut small = std::collections::hash_map::DefaultHasher::new();
+    let mut small = switch_core::IdHasher::default();
     entries.hash(&mut small);
     let mut lanes = [small.finish(), 1, 2, 3];
     for resource in resources {
         let Resource::Bytes(binding, bytes) = resource else {
-            let mut other = std::collections::hash_map::DefaultHasher::new();
+            let mut other = switch_core::IdHasher::default();
             resource.hash(&mut other);
             lanes[0] = (lanes[0] ^ other.finish())
                 .wrapping_mul(K[0])
@@ -101,16 +101,23 @@ fn fingerprint(entries: &[wgpu::BindGroupLayoutEntry], resources: &[Resource]) -
 }
 
 /// A stage's banks as the table `cbRead` indexes, then the banks themselves, whole words.
-pub(super) fn pack_banks<'a>(banks: impl Iterator<Item = &'a ConstantUpload>) -> Vec<u8> {
+pub(super) fn pack_banks<'a>(banks: impl Iterator<Item = &'a ConstantUpload> + Clone) -> Vec<u8> {
     pack_banks_at(banks).0
 }
 
 /// [`pack_banks`], and where each bank's bytes start in the result; `None` for one left out.
 fn pack_banks_at<'a>(
-    banks: impl Iterator<Item = &'a ConstantUpload>,
+    banks: impl Iterator<Item = &'a ConstantUpload> + Clone,
 ) -> (Vec<u8>, Vec<Option<u64>>) {
     let table = wgsl::CONSTANT_BANKS as usize * 2;
-    let mut bytes = vec![0u8; table * 4];
+    // Sized once: a draw packs tens of kilobytes, and growing as it went was a fifth of packing.
+    let packed: usize = banks
+        .clone()
+        .filter(|bank| bank.bank < wgsl::CONSTANT_BANKS)
+        .map(|bank| bank.bytes.len() / 4 * 4)
+        .sum();
+    let mut bytes = Vec::with_capacity(table * 4 + packed);
+    bytes.resize(table * 4, 0);
     let mut offsets = Vec::new();
     for bank in banks {
         if bank.bank >= wgsl::CONSTANT_BANKS {

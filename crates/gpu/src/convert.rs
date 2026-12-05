@@ -300,13 +300,24 @@ pub(crate) fn held_attachment_format(
     features: wgpu::Features,
     format: Format,
 ) -> Result<(wgpu::TextureFormat, Widen)> {
-    match device_attachment_format(features, format) {
-        Ok(wanted) => Ok((wanted, Widen::None)),
-        Err(refused) => match sampled_texture_format(features, format) {
-            Ok(widened @ (_, Widen::Unorm16)) => Ok(widened),
-            _ => Err(refused),
-        },
+    // Asked for every draw's targets, so the refusal's message is built only when nothing replaces it.
+    let wanted = texture_format(format)?;
+    if renders_into(features, wanted) {
+        return Ok((wanted, Widen::None));
     }
+    match sampled_texture_format(features, format) {
+        Ok(widened @ (_, Widen::Unorm16)) => Ok(widened),
+        _ => device_attachment_format(features, format).map(|wanted| (wanted, Widen::None)),
+    }
+}
+
+/// Whether the device has `format` and may render into it.
+fn renders_into(features: wgpu::Features, format: wgpu::TextureFormat) -> bool {
+    features.contains(format.required_features())
+        && format
+            .guaranteed_format_features(features)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
 /// The value a 16-bit unorm channel stores for `value`, rounded as the rasterizer rounds it.
@@ -410,7 +421,7 @@ pub(crate) fn storage_format(format: wgpu::TextureFormat) -> Option<wgsl::Storag
 
 #[cfg(test)]
 mod tests {
-    use super::{sampled_texture_format, widen, Widen};
+    use super::{held_attachment_format, sampled_texture_format, widen, Widen};
     use switch_core::gpu::pipeline::Format;
     use switch_core::gpu::surface::ColorFormat;
 
@@ -451,6 +462,27 @@ mod tests {
 
         assert!(sampled_texture_format(wgpu::Features::empty(), Format::R16Unorm).is_err());
         assert!(sampled_texture_format(web, Format::Bc1RgbaUnorm).is_err());
+    }
+
+    /// A target is held in its own format where the device renders into it, as the float
+    /// sibling where only that is filterable, and refused where neither is.
+    #[test]
+    fn a_target_is_held_as_the_device_can_render_it() {
+        // The feature makes the format sampleable, not renderable, and holds no stand-in.
+        let native = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        assert!(held_attachment_format(native, Format::Rgba16Unorm).is_err());
+        assert_eq!(
+            held_attachment_format(wgpu::Features::empty(), Format::Rgba8Unorm).unwrap(),
+            (wgpu::TextureFormat::Rgba8Unorm, Widen::None)
+        );
+        let web = wgpu::Features::FLOAT32_FILTERABLE;
+        assert_eq!(
+            held_attachment_format(web, Format::Rgba16Unorm).unwrap(),
+            (wgpu::TextureFormat::Rgba32Float, Widen::Unorm16)
+        );
+        assert!(held_attachment_format(web, Format::Rgba16Snorm).is_err());
+        assert!(held_attachment_format(wgpu::Features::empty(), Format::Rgba16Unorm).is_err());
+        assert!(held_attachment_format(web, Format::Bc1RgbaUnorm).is_err());
     }
 
     /// An `f32` holds `v / 65535` exactly.

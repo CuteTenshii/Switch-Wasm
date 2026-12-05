@@ -751,11 +751,11 @@ type BuiltModule = (Layout, u64, wgpu::ShaderModule);
 #[derive(Debug, Default)]
 struct Space {
     /// Surfaces this is holding, by guest address.
-    held: std::collections::HashMap<u64, Held>,
+    held: switch_core::IdMap<u64, Held>,
     /// Readbacks asked for and not yet collected, oldest first.
     pending: Vec<Pending>,
     /// Memory atomics wrote on the device, by guest address, owed to guest memory at the next flush.
-    globals: std::collections::HashMap<u64, HeldGlobal>,
+    globals: switch_core::IdMap<u64, HeldGlobal>,
     /// Guest memory has to catch up with every surface at the next present: something
     /// other than a device surface is about to depend on it. See [`Gpu::submit_frame_inner`].
     sync_all: bool,
@@ -771,23 +771,64 @@ struct Space {
     /// Asks made for a whole frame's surfaces; each readback carries its ask's number.
     asked: u64,
     /// Deswizzled texture bytes, evicted when the guest writes their pages.
-    texture_cache: std::collections::HashMap<TextureKey, std::sync::Arc<[u8]>>,
+    texture_cache: switch_core::IdMap<TextureKey, std::sync::Arc<[u8]>>,
     /// Translated shaders by address and stage.
-    shader_cache: std::collections::HashMap<ShaderKey, CachedShader>,
+    shader_cache: switch_core::IdMap<ShaderKey, CachedShader>,
     /// Which cached translations a guest page holds program words for.
-    shader_pages: std::collections::HashMap<u32, Vec<ShaderKey>>,
+    shader_pages: switch_core::IdMap<u32, Vec<ShaderKey>>,
     /// Which cached textures a guest page holds bytes for.
-    page_owners: std::collections::HashMap<u32, Vec<TextureKey>>,
+    page_owners: switch_core::IdMap<u32, Vec<TextureKey>>,
     /// Device copies of cached textures; only keys `texture_cache` also holds.
-    gpu_textures:
-        std::collections::HashMap<TextureKey, Vec<(wgpu::TextureViewDimension, wgpu::Texture)>>,
+    gpu_textures: switch_core::IdMap<TextureKey, Vec<(wgpu::TextureViewDimension, wgpu::Texture)>>,
     /// Textures made from held surfaces alone, kept until one of those surfaces is written.
-    held_copies: std::collections::HashMap<HeldCopyKey, HeldCopy>,
+    held_copies: switch_core::IdMap<HeldCopyKey, HeldCopy>,
     /// What compute launches only read, by address and length, kept until the guest writes it.
-    inputs: std::collections::HashMap<InputKey, Input>,
+    inputs: switch_core::IdMap<InputKey, Input>,
     /// Which kept inputs a guest page holds bytes for.
-    input_pages: std::collections::HashMap<u32, Vec<InputKey>>,
+    input_pages: switch_core::IdMap<u32, Vec<InputKey>>,
     input_bytes: u64,
+    /// Where a surface may be held with its pages unwatched, for [`Gpu::watch_held`] to watch
+    /// before the next draw; one waiting on a readback stays listed.
+    unwatched: Vec<u64>,
+    /// Bumped whenever a surface joins `held`, `retired` or `pending`; leaving only shortens them.
+    joins: u64,
+    /// The spans of `held`, `retired` and `pending`, and the joins and lengths they were taken at.
+    spans: std::cell::RefCell<Option<(SpansAt, held::SurfaceSpans)>>,
+}
+
+/// [`Space::joins`] and the lengths of `held`, `retired` and `pending`.
+type SpansAt = (u64, usize, usize, usize);
+
+impl Space {
+    /// Hold `held` at `addr`, for [`Gpu::watch_held`] to watch.
+    fn hold_surface(&mut self, addr: u64, held: Held) -> Option<Held> {
+        self.unwatched.push(addr);
+        self.joins += 1;
+        self.held.insert(addr, held)
+    }
+
+    /// Whether any surface held, retired or on its way back shares memory with `range`.
+    fn surface_in(&self, range: &std::ops::Range<u64>) -> bool {
+        let at = (
+            self.joins,
+            self.held.len(),
+            self.retired.len(),
+            self.pending.len(),
+        );
+        let mut spans = self.spans.borrow_mut();
+        if spans.as_ref().is_none_or(|(was, _)| *was != at) {
+            let held = self.held.values().flat_map(|held| {
+                std::iter::once(&held.target).chain(held.other.as_ref().map(|other| &other.target))
+            });
+            let retired = self.retired.iter().map(|retired| &retired.held.target);
+            let pending = self.pending.iter().filter_map(|pending| pending.target());
+            let all = held.chain(retired).chain(pending).map(held::surface_span);
+            *spans = Some((at, held::SurfaceSpans::of(all)));
+        }
+        spans
+            .as_ref()
+            .is_some_and(|(_, spans)| spans.touches(range))
+    }
 }
 
 /// A surface the guest stopped rendering into, and the present it was retired before.
@@ -885,56 +926,52 @@ pub struct Gpu {
     space_id: u32,
     space: Space,
     /// Every other address space's, by id.
-    parked: std::collections::HashMap<u32, Space>,
+    parked: switch_core::IdMap<u32, Space>,
     /// Per-draw resources, destroyed after submission: a browser only frees dropped resources on GC.
     scratch: Vec<Scratch>,
     /// Bind groups of draws whose textures stay cached, by what they bind: most draws repeat one.
-    bind_groups: std::collections::HashMap<u64, CachedBinding>,
+    bind_groups: switch_core::IdMap<u64, CachedBinding>,
     /// Compiled shader modules, keyed by a hash of the WGSL source.
-    modules: std::collections::HashMap<u64, wgpu::ShaderModule>,
+    modules: switch_core::IdMap<u64, wgpu::ShaderModule>,
     /// Modules by the translation they were written from, its stage and its layout, so a
     /// repeated draw neither writes nor hashes the WGSL again.
-    built_modules: std::collections::HashMap<(u64, u8), Vec<BuiltModule>>,
+    built_modules: switch_core::IdMap<(u64, u8), Vec<BuiltModule>>,
     /// Translations made so far, which numbers the next.
     translations: u64,
     /// The stand-in fragment stage of a draw without one, translated once.
     no_fragment: Option<std::sync::Arc<Translation>>,
     /// Vertex and index buffers by usage and fingerprint, with the bytes they hold: most draws
     /// repeat a mesh an earlier one uploaded. See [`Gpu::shared_buffer`].
-    shared_buffers: std::collections::HashMap<(u32, u64), Vec<SharedBuffer>>,
+    shared_buffers: switch_core::IdMap<(u32, u64), Vec<SharedBuffer>>,
     shared_bytes: u64,
     /// Render pipelines, by everything they were built from.
-    pipelines: std::collections::HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pipelines: switch_core::IdMap<PipelineKey, wgpu::RenderPipeline>,
     /// Assembled triangle lists of non-indexed draws, by primitive and vertex count.
     sequential_indices:
-        std::collections::HashMap<(switch_core::gpu::raster::Primitive, u32), std::sync::Arc<[u8]>>,
+        switch_core::IdMap<(switch_core::gpu::raster::Primitive, u32), std::sync::Arc<[u8]>>,
     /// Texture views by texture and dimension. See [`Gpu::view`].
-    views: std::collections::HashMap<
-        (wgpu::Texture, Option<wgpu::TextureViewDimension>),
-        wgpu::TextureView,
-    >,
+    views:
+        switch_core::IdMap<(wgpu::Texture, Option<wgpu::TextureViewDimension>), wgpu::TextureView>,
     /// Samplers by their settings; `createSampler` is slow in browsers.
-    samplers: std::collections::HashMap<SamplerKey, wgpu::Sampler>,
+    samplers: switch_core::IdMap<SamplerKey, wgpu::Sampler>,
     /// Bind group layouts, by the entries they describe.
-    group_layouts:
-        std::collections::HashMap<Vec<wgpu::BindGroupLayoutEntry>, wgpu::BindGroupLayout>,
+    group_layouts: switch_core::IdMap<Vec<wgpu::BindGroupLayoutEntry>, wgpu::BindGroupLayout>,
     /// Depth upload pipelines by depth format. See [`LOAD_DEPTH_WGSL`].
-    depth_loaders: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    depth_loaders: switch_core::IdMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// See [`builtin::COPY_STENCIL_WGSL`]: the clearing draw, then one a bit.
     stencil_copiers: Vec<wgpu::RenderPipeline>,
     /// Depth to colour pipelines by colour format. See [`builtin::DEPTH_TO_COLOUR_WGSL`].
-    depth_readers: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    depth_readers: switch_core::IdMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// See [`builtin::PACKED_DEPTH_WGSL`], by whether a held surface supplies the depth.
-    packed_depth: std::collections::HashMap<bool, wgpu::RenderPipeline>,
+    packed_depth: switch_core::IdMap<bool, wgpu::RenderPipeline>,
     remap_held: Option<wgpu::ComputePipeline>,
     /// Rectangle clear pipelines. See [`CLEAR_RECT_WGSL`].
-    clear_pipelines: std::collections::HashMap<ClearKey, wgpu::RenderPipeline>,
+    clear_pipelines: switch_core::IdMap<ClearKey, wgpu::RenderPipeline>,
     /// 2D blit pipelines, by target format and entry point.
-    blit_pipelines:
-        std::collections::HashMap<(wgpu::TextureFormat, &'static str), wgpu::RenderPipeline>,
+    blit_pipelines: switch_core::IdMap<(wgpu::TextureFormat, &'static str), wgpu::RenderPipeline>,
     /// The canvas, once the page has handed one over. See [`Gpu::set_screen`].
     screen: Option<screen::Screen>,
-    scan_pipelines: std::collections::HashMap<
+    scan_pipelines: switch_core::IdMap<
         (wgpu::TextureFormat, switch_core::gpu::renderer::PostFilter),
         wgpu::RenderPipeline,
     >,
@@ -943,7 +980,7 @@ pub struct Gpu {
     /// Every present brings every surface back, to compare against keeping them.
     sync_every_present: bool,
     /// Multisample resampling pipelines. See [`resample_wgsl`].
-    resample_pipelines: std::collections::HashMap<ResampleKey, wgpu::RenderPipeline>,
+    resample_pipelines: switch_core::IdMap<ResampleKey, wgpu::RenderPipeline>,
     /// `--web-limits` on `screenshot`: hide native-only features so a native run takes the browser's routes.
     web_limits: bool,
     /// `--device-msaa` on `screenshot`: let the device multisample where it can. Off: see [`Gpu::route`].
@@ -970,7 +1007,7 @@ pub struct Gpu {
     last_constants: [Option<(u32, u64)>; 2],
     /// Where the arena holds each run of constants placed since it last started over, by
     /// `bytes_fingerprint`; a hit is checked against `constant_staging`.
-    placed_constants: std::collections::HashMap<u64, u32>,
+    placed_constants: switch_core::IdMap<u64, u32>,
     /// Whether a draw placed constants and is not recorded yet, so a submit in between must
     /// not start the arena over.
     constants_unrecorded: bool,
@@ -1049,7 +1086,7 @@ pub struct Gpu {
     pub held_copies_made: u64,
     pub held_copies_reused: u64,
     /// See [`Gpu::colour_scratch`], by format, width and height.
-    colour_scratches: std::collections::HashMap<(wgpu::TextureFormat, u32, u32), wgpu::Texture>,
+    colour_scratches: switch_core::IdMap<(wgpu::TextureFormat, u32, u32), wgpu::Texture>,
     /// Kept copies brought up to date by copying in only the layers that changed.
     pub held_copies_updated: u64,
     /// Kept copies a draw that renders to their surfaces sampled as they were, since the guest
@@ -1104,7 +1141,7 @@ pub struct Gpu {
     /// `--software-compute` on `screenshot`: every launch goes to the software dispatch.
     software_compute: bool,
     pub compute_refusals: std::collections::BTreeMap<String, u64>,
-    compute_pipelines: std::collections::HashMap<compute::ComputeKey, wgpu::ComputePipeline>,
+    compute_pipelines: switch_core::IdMap<compute::ComputeKey, wgpu::ComputePipeline>,
     gpu_texture_bytes: u64,
     /// Pages of textures `prepare` kept and has not watched yet.
     texture_pages_to_watch: Vec<u32>,

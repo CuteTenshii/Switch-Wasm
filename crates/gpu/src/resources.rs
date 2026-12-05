@@ -76,12 +76,13 @@ impl Gpu {
                 Stage::Compute => 2,
             },
         );
-        if let Some((_, hash, module)) = self
-            .built_modules
-            .get(&key)
-            .and_then(|built| built.iter().find(|(l, _, _)| l == layout))
-        {
-            return Ok((*hash, module.clone()));
+        // Most recent first: a translation drawn with many layouts compares each until a match.
+        if let Some(built) = self.built_modules.get_mut(&key) {
+            if let Some(at) = built.iter().position(|(l, _, _)| l == layout) {
+                built[..=at].rotate_right(1);
+                let (_, hash, module) = &built[0];
+                return Ok((*hash, module.clone()));
+            }
         }
         let source =
             wgsl::module(translation, stage, layout).map_err(|e| format!("module: {e}"))?;
@@ -93,7 +94,7 @@ impl Gpu {
         self.built_modules
             .entry(key)
             .or_default()
-            .push((layout.clone(), hash, module.clone()));
+            .insert(0, (layout.clone(), hash, module.clone()));
         Ok((hash, module))
     }
 

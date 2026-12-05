@@ -114,11 +114,9 @@ impl Gpu {
             held.dirty = true;
             held.writes += 1;
             held.overwritten.clear();
-            textures.push(held.texture.clone());
-            views.push(
-                held.texture
-                    .create_view(&wgpu::TextureViewDescriptor::default()),
-            );
+            let texture = held.texture.clone();
+            views.push(self.view(&texture, None));
+            textures.push(texture);
         }
         let colour_clear = color
             .filter(|_| whole)
@@ -294,32 +292,7 @@ impl Gpu {
         if layer != 0 {
             return false;
         }
-        // Block-linear rows pad out to whole blocks, past `len`.
-        let span = |t: &Target| {
-            let len = u64::from(t.layout.layer_stride(t.row_bytes, t.rows)).max(t.len());
-            t.addr..t.addr + len
-        };
-        let cleared = span(&surface);
-        let overlaps = |t: &Target| {
-            let other = span(t);
-            other.start < cleared.end && cleared.start < other.end
-        };
-        !self.space.held.values().any(|held| {
-            overlaps(&held.target)
-                || held
-                    .other
-                    .as_ref()
-                    .is_some_and(|other| overlaps(&other.target))
-        }) && !self
-            .space
-            .retired
-            .iter()
-            .any(|retired| overlaps(&retired.held.target))
-            && !self
-                .space
-                .pending
-                .iter()
-                .any(|pending| pending.target().is_some_and(overlaps))
+        !self.space.surface_in(&crate::held::surface_span(&surface))
     }
 
     /// Clear the depth surface's depth, its stencil or both, on the device.
@@ -393,7 +366,7 @@ impl Gpu {
             return Ok(());
         }
         let texture = self.blank_target(target)?;
-        self.space.held.insert(
+        self.space.hold_surface(
             target.addr,
             Held {
                 texture,

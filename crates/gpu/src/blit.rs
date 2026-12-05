@@ -121,22 +121,7 @@ impl Gpu {
 
     /// Whether `ranges` miss every surface held on the device or on its way back.
     pub(super) fn touches_no_surface(&self, ranges: &[Range<u64>]) -> bool {
-        let clear = |target: &Target| {
-            let held = span(target);
-            !ranges.iter().any(|range| overlap(&held, range))
-        };
-        self.space.held.values().all(|held| {
-            clear(&held.target) && held.other.as_ref().is_none_or(|other| clear(&other.target))
-        }) && self
-            .space
-            .retired
-            .iter()
-            .all(|retired| clear(&retired.held.target))
-            && self
-                .space
-                .pending
-                .iter()
-                .all(|pending| pending.target().is_none_or(clear))
+        !ranges.iter().any(|range| self.space.surface_in(range))
     }
 
     /// Whether `ranges` miss every buffer shaders wrote on the device, held or on its way back.

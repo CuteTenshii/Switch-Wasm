@@ -131,7 +131,7 @@ pub(crate) struct Held {
     /// What draws render into when coverage is not measured in the surface's texels.
     /// See [`Shape`].
     pub(crate) companion: Option<Companion>,
-    /// The CPU pages being watched for guest writes; empty until they can be.
+    /// The CPU pages being watched for guest writes, in order; empty until they can be.
     /// See [`Gpu::watch_held`](crate::Gpu).
     pub(crate) watched: Vec<u32>,
     /// The same depth surface at its other size. See [`Gpu::switch_crop`](crate::Gpu).

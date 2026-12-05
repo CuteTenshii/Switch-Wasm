@@ -590,6 +590,11 @@ impl DepthLayout {
 
 /// The [`DepthLayout`] of a `SET_ZT_FORMAT` value.
 pub(crate) fn depth_format_layout(raw: u32) -> Result<DepthLayout> {
+    depth_layout(raw).ok_or_else(|| Error::Gpu(format!("3d: unsupported depth format {raw:#x}")))
+}
+
+/// [`depth_format_layout`] without the refusal, for asking whether a format is depth at all.
+pub(crate) fn depth_layout(raw: u32) -> Option<DepthLayout> {
     // `S8` has no depth field.
     let (bytes, depth_bits, depth_shift, stencil_shift) = match raw {
         0x0A => (4, 0, 0, None),      // ZF32
@@ -599,14 +604,9 @@ pub(crate) fn depth_format_layout(raw: u32) -> Result<DepthLayout> {
         0x16 => (4, 24, 0, Some(24)), // S8Z24
         0x17 => (1, 0, 0, Some(0)),   // S8
         0x19 => (8, 0, 0, Some(32)),  // ZF32_X24S8
-        other => {
-            return Err(Error::Gpu(format!(
-                "3d: unsupported depth format {:#x}",
-                other
-            )))
-        }
+        _ => return None,
     };
-    Ok(DepthLayout {
+    Some(DepthLayout {
         bytes,
         depth_bits,
         depth_shift,

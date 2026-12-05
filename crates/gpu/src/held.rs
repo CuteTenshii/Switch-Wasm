@@ -30,10 +30,7 @@ pub(super) fn surface_span(target: &Target) -> std::ops::Range<u64> {
 
 /// Whether a surface is held at every layer of `key`, so sampling it takes the device's
 /// texels rather than guest memory's. A volume's interleaved slices are no surfaces of their own.
-pub(super) fn every_layer_held(
-    held: &std::collections::HashMap<u64, Held>,
-    key: &TextureKey,
-) -> bool {
+pub(super) fn every_layer_held(held: &switch_core::IdMap<u64, Held>, key: &TextureKey) -> bool {
     key.addr != 0
         && key.block_depth_gobs <= 1
         && (0..key.layers.max(1)).all(|layer| {
@@ -53,8 +50,21 @@ fn note_overwritten(held: &mut Held, ctx: &ExecCtx, written: &std::collections::
     }
 }
 
+/// Whether any of the `written` pages is one of the `watched`, both sorted: a surface's
+/// pages are bounded, so most surfaces are passed over without a search.
+fn watches_any(watched: &[u32], written: &[u32]) -> bool {
+    let (Some(&first), Some(&last)) = (watched.first(), watched.last()) else {
+        return false;
+    };
+    let from = written.partition_point(|&page| page < first);
+    written[from..]
+        .iter()
+        .take_while(|&&page| page <= last)
+        .any(|page| watched.binary_search(page).is_ok())
+}
+
 /// Whether two targets are one depth surface, one cropped from the other.
-fn crop_of_each_other(a: &Target, b: &Target) -> bool {
+pub(super) fn crop_of_each_other(a: &Target, b: &Target) -> bool {
     let contains = |x: &Target, y: &Target| x.width >= y.width && x.height >= y.height;
     a.depth_kind().is_some()
         && Target {
@@ -77,6 +87,38 @@ fn held_span(held: &Held) -> std::ops::Range<u64> {
 
 pub(super) fn spans_overlap(a: &std::ops::Range<u64>, b: &std::ops::Range<u64>) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+/// Spans by start, each with the furthest end of it and those starting before it, so one
+/// binary search answers whether any overlaps a range as [`spans_overlap`] has it.
+#[derive(Debug, Default)]
+pub(crate) struct SurfaceSpans {
+    starts: Vec<u64>,
+    reach: Vec<u64>,
+}
+
+impl SurfaceSpans {
+    pub(crate) fn of(spans: impl Iterator<Item = std::ops::Range<u64>>) -> SurfaceSpans {
+        let mut spans: Vec<_> = spans.map(|span| (span.start, span.end)).collect();
+        spans.sort_unstable();
+        let mut furthest = 0;
+        let reach = spans
+            .iter()
+            .map(|&(_, end)| {
+                furthest = furthest.max(end);
+                furthest
+            })
+            .collect();
+        SurfaceSpans {
+            starts: spans.into_iter().map(|(start, _)| start).collect(),
+            reach,
+        }
+    }
+
+    pub(crate) fn touches(&self, range: &std::ops::Range<u64>) -> bool {
+        let before = self.starts.partition_point(|&start| start < range.end);
+        before > 0 && self.reach[before - 1] > range.start
+    }
 }
 
 impl Gpu {
@@ -150,7 +192,7 @@ impl Gpu {
             return Ok(());
         }
         let texture = self.upload_target(target, ctx)?;
-        self.space.held.insert(
+        self.space.hold_surface(
             target.addr,
             Held {
                 texture,
@@ -215,7 +257,7 @@ impl Gpu {
         }
         new.overwritten.extend(std::mem::take(&mut old.overwritten));
         new.other = Some(Box::new(old));
-        self.space.held.insert(target.addr, new);
+        self.space.hold_surface(target.addr, new);
         Ok(true)
     }
 
@@ -296,7 +338,7 @@ impl Gpu {
         self.copy_depth(&crop.texture, &texture);
         self.scratch.push(Scratch::Texture(crop.texture));
         self.crop_switches += 1;
-        self.space.held.insert(
+        self.space.hold_surface(
             full.addr,
             Held {
                 texture,
@@ -476,12 +518,14 @@ impl Gpu {
             self.settle_retired_where(|other| spans_overlap(other, &span));
             self.submit_batch();
             let pending = self.start_read_back(&target, &texture, kept);
+            self.space.joins += 1;
             self.space.pending.push(pending);
         }
         if let Some(held) = self.space.held.get_mut(&addr) {
             held.dirty = false;
             held.watched.clear();
             held.overwritten.clear();
+            self.space.unwatched.push(addr);
         }
     }
 
@@ -510,6 +554,7 @@ impl Gpu {
         }
         self.surfaces_retired += 1;
         self.space.retired_spans.push(held_span(&held));
+        self.space.joins += 1;
         self.space.retired.push(Retired {
             held,
             presented: self.frames_presented,
@@ -528,7 +573,7 @@ impl Gpu {
         };
         let retired = self.space.retired.remove(at);
         self.surfaces_resurrected += 1;
-        self.space.held.insert(target.addr, retired.held);
+        self.space.hold_surface(target.addr, retired.held);
         true
     }
 
@@ -581,6 +626,7 @@ impl Gpu {
         // A surface nothing drew into is already what guest memory says.
         if held.dirty {
             let pending = self.start_read_back(&held.target, &held.texture, kept_pages(&held));
+            self.space.joins += 1;
             self.space.pending.push(pending);
         }
         // Destroyed rather than dropped, so a browser frees it without waiting for GC.
@@ -1111,6 +1157,7 @@ impl Gpu {
                 let done = if r.is_ok() { MAP_READY } else { MAP_FAILED };
                 sink.store(done, std::sync::atomic::Ordering::Release);
             });
+            self.space.joins += 1;
             self.space.pending.push(Pending {
                 staging,
                 what: Readback::Global {
@@ -1237,10 +1284,13 @@ impl Gpu {
     /// surfaces whose watched pages were written, which only the guest can have done.
     pub(super) fn watch_held(&mut self, ctx: &ExecCtx, written: &[u32]) {
         if !written.is_empty() {
+            let mut sorted = written.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
             let written: std::collections::HashSet<u32> = written.iter().copied().collect();
             let mut hit = Vec::new();
             for held in self.space.held.values_mut() {
-                if !held.watched.iter().any(|page| written.contains(page)) {
+                if !watches_any(&held.watched, &sorted) {
                     continue;
                 }
                 hit.push(held.target.addr);
@@ -1254,7 +1304,7 @@ impl Gpu {
             let mut at = 0;
             while at < self.space.retired.len() {
                 let held = &mut self.space.retired[at].held;
-                if held.watched.iter().any(|page| written.contains(page)) {
+                if watches_any(&held.watched, &sorted) {
                     note_overwritten(held, ctx, &written);
                     written_over.push(self.space.retired.remove(at).held);
                 } else {
@@ -1265,13 +1315,8 @@ impl Gpu {
                 self.send_back(held);
             }
         }
-        // Run before every draw over every held surface, nearly all of them watched already.
-        if self
-            .space
-            .held
-            .values()
-            .all(|held| !held.watched.is_empty())
-        {
+        // Run before every draw, when nearly every held surface is watched already.
+        if self.space.unwatched.is_empty() {
             return;
         }
         let pending: Vec<_> = self
@@ -1280,19 +1325,28 @@ impl Gpu {
             .iter()
             .filter_map(|pending| pending.target().map(surface_span))
             .collect();
-        for held in self
-            .space
-            .held
-            .values_mut()
-            .filter(|held| held.watched.is_empty())
-        {
-            let span = held_span(held);
-            if pending.iter().any(|p| spans_overlap(p, &span)) {
+        let mut listed = std::mem::take(&mut self.space.unwatched);
+        listed.sort_unstable();
+        listed.dedup();
+        for addr in listed {
+            let Some(held) = self.space.held.get_mut(&addr) else {
+                continue;
+            };
+            if !held.watched.is_empty() {
                 continue;
             }
-            held.watched = guest_pages(ctx, span.start, span.end - span.start);
-            for &page in &held.watched {
-                ctx.mem.mark_gpu_page(u64::from(page) << PAGE_BITS);
+            let span = held_span(held);
+            if !pending.iter().any(|p| spans_overlap(p, &span)) {
+                let mut pages = guest_pages(ctx, span.start, span.end - span.start);
+                pages.sort_unstable();
+                pages.dedup();
+                held.watched = pages;
+                for &page in &held.watched {
+                    ctx.mem.mark_gpu_page(u64::from(page) << PAGE_BITS);
+                }
+            }
+            if held.watched.is_empty() {
+                self.space.unwatched.push(addr);
             }
         }
     }
@@ -1662,4 +1716,63 @@ fn gpu_pages(ctx: &ExecCtx, span: std::ops::Range<u64>) -> Vec<(std::ops::Range<
         at += take;
     }
     pages
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::{spans_overlap, SurfaceSpans};
+
+    /// Every span set, empty and nested ones included, answers as checking each span would.
+    #[test]
+    fn surface_spans_answer_as_each_span_would() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..500 {
+            let spans: Vec<_> = (0..next(8))
+                .map(|_| {
+                    let start = next(64);
+                    start..start + next(24)
+                })
+                .collect();
+            let index = SurfaceSpans::of(spans.iter().cloned());
+            for start in 0..96 {
+                for len in 0..12 {
+                    let range = start..start + len;
+                    let expected = spans.iter().any(|span| spans_overlap(span, &range));
+                    assert_eq!(
+                        index.touches(&range),
+                        expected,
+                        "{range:?} against {spans:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::watches_any;
+
+    /// A written page is found among the watched ones wherever it falls, and only then.
+    #[test]
+    fn written_pages_are_found_among_the_watched_ones() {
+        let watched = [3, 4, 9, 20, 21];
+        for page in 0..30 {
+            assert_eq!(
+                watches_any(&watched, &[page]),
+                watched.contains(&page),
+                "page {page}"
+            );
+        }
+        assert!(watches_any(&watched, &[0, 5, 21, 40]));
+        assert!(!watches_any(&watched, &[0, 5, 10, 19, 22]));
+        assert!(!watches_any(&[], &[1, 2]));
+        assert!(!watches_any(&watched, &[]));
+    }
 }
