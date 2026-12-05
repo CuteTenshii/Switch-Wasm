@@ -32,7 +32,8 @@ const APPLICATION_VIEW_FLAGS: u32 = 0x0040_1F17;
 /// `RequestCheckLatestUpdate`'s `IAsyncValue`.
 const ASYNC_LATEST_UPDATE: &str = "ns:async-latest-update";
 
-/// The async object of `ns:app-manager` 4042 and `ns:ecommerce` 8 and 10, whose interface is not known.
+/// The async object of `ns:app-manager` 2367 and 4042 and `ns:ecommerce` 8 and 10, whose
+/// interface is not known.
 const ASYNC_UNNAMED: &str = "ns:async-unnamed";
 
 /// The bytes a finished async object holds.
@@ -684,6 +685,20 @@ impl Cpu {
                 };
                 self.write_ipc_response(tls, result, &[], &[], &[])
             }
+            // IsAnyApplicationEntityInstalled(u64 application_id) -> bool, the shape of the 21.2.0
+            // Home Menu's stub: a title is installed exactly when it has a record.
+            Some(1300) => self.ns_has_application_record(tls),
+            // GetPromotionInfo(out PromotionInfo[], in u64 ids[], in 0x10-byte entries[]), per
+            // the 21.2.0 Home Menu's stub: no title is on promotion, as in 1704's views.
+            Some(2400) => {
+                self.zero_output_buffer(tls, 0);
+                self.write_ipc_response(tls, 0, &[], &[], &[])
+            }
+            // NeedsSystemUpdateToFormatSdCard -> bool.
+            Some(1501) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
+            // GetLastSdCardFormatUnexpectedResult: the answer is the reply's result, and no
+            // format has failed.
+            Some(1502) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             Some(55) => self.ns_desired_application_language(tls),
             // GetApplicationControlData(u8 source, u64 application_id) -> u32 size.
             Some(400) => self.ns_application_control_data(tls),
@@ -708,8 +723,8 @@ impl Cpu {
             // 20.0.0+, unnamed: no input, no output; qlaunch panics if it fails.
             Some(4053) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             // 20.0.0+, unnamed: 16 bytes in, an event and an async object out (qlaunch's client
-            // stub reads that shape); which async interface it is is unknown.
-            Some(4042) => self.ns_reply_with_async(tls, handle, ASYNC_UNNAMED),
+            // stubs read that shape); which async interface it is is unknown.
+            Some(2367) | Some(4042) => self.ns_reply_with_async(tls, handle, ASYNC_UNNAMED),
             _ => self.unimplemented_command(tls, iface, cmd_id),
         }
     }
@@ -1429,6 +1444,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_unnamed_application_manager_async_command_finishes_with_success() {
+        let mut cpu = request(false, 2367, &[0u8; 0x10]);
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.ns_request(TLS, 9, Some(2367)).unwrap();
+        let (event, session) = async_reply(&cpu);
+        assert!(cpu.events[&event].signaled);
+        assert_eq!(cpu.service_name(session), Some("ns:async-unnamed"));
+    }
+
     /// `DeleteUserSystemSaveData(uid, id)`'s result.
     fn delete_user_system_save(cpu: &mut Cpu, user: &[u8; 16], id: u64) -> u32 {
         let mut payload = user.to_vec();
@@ -1480,6 +1505,59 @@ mod tests {
             TARGET_NOT_FOUND,
             "never existed"
         );
+    }
+
+    #[test]
+    fn only_a_listed_title_has_an_entity_installed() {
+        let mut cpu = request(false, 0, &[]);
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.set_application_records(&[0x0100_4890_117B_2000]);
+        let installed = |cpu: &mut Cpu, id: u64| {
+            write_request(cpu, 1300, &id.to_le_bytes());
+            cpu.ns_request(TLS, 9, Some(1300)).unwrap();
+            assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+            cpu.mem.read_u8(TLS + 0x20).unwrap()
+        };
+        assert_eq!(installed(&mut cpu, 0x0100_4890_117B_2000), 1);
+        assert_eq!(installed(&mut cpu, 0x0100_1520_0002_2000), 0);
+    }
+
+    #[test]
+    fn no_title_is_on_promotion() {
+        const IDS: u64 = 0x10000;
+        const ENTRIES: u64 = 0x10100;
+        const OUT: u64 = 0x10200;
+        let mut cpu = request(false, 0, &[]);
+        cpu.mem.map_zero(IDS, 0x1000).unwrap();
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.mem
+            .write_bytes(IDS, &0x0100_4890_117B_2000u64.to_le_bytes())
+            .unwrap();
+        cpu.mem.write_bytes(OUT, &[0xEE; 0x20]).unwrap();
+        write_buffer_request(
+            &mut cpu,
+            2400,
+            &[],
+            &[(IDS, 8), (ENTRIES, 0x10)],
+            &[(OUT, 0x20)],
+        );
+        cpu.ns_request(TLS, 9, Some(2400)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(cpu.read_bytes(OUT, 0x20), vec![0u8; 0x20]);
+    }
+
+    #[test]
+    fn formatting_the_sd_card_needs_no_update_and_has_never_failed() {
+        let mut cpu = request(false, 1501, &[]);
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.mem.write_u8(TLS + 0x20, 0xff).unwrap();
+        cpu.ns_request(TLS, 9, Some(1501)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), 0, "no update needed");
+
+        write_request(&mut cpu, 1502, &[]);
+        cpu.ns_request(TLS, 9, Some(1502)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "the last result");
     }
 
     #[test]
