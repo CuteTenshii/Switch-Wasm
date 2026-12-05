@@ -2280,8 +2280,9 @@ fn an_explicit_level_samples_the_mip_level_it_names() {
     assert!(reads_level(&colours(3, 0.0, nearest), 0));
     assert!(reads_level(&colours(3, 1.0, nearest), 1));
     assert!(reads_level(&colours(3, 4.0, nearest), 1));
-    // Nearest mips round half down, and blend nothing.
-    assert!(reads_level(&colours(3, 0.5, nearest), 0));
+    // Nearest mips pick the nearer level, and blend nothing. Not at 0.5: Vulkan leaves that tie
+    // to the driver, so the rasterizer's own tests pin it.
+    assert!(reads_level(&colours(3, 0.25, nearest), 0));
     assert!(reads_level(&colours(3, 0.75, nearest), 1));
     // Linear mips blend the two levels, so the colours are neither level's alone.
     let blended = mip_colours_within(testing::lod_fragment_shader(3, 1.0, 0.5), linear, 1);
