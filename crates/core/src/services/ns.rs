@@ -7,7 +7,7 @@ use crate::cpu::{Cpu, Mount};
 use crate::Result;
 
 /// `NsApplicationControlData`: the NACP, then up to this much icon.
-const NACP_SIZE: usize = 0x4000;
+pub(crate) const NACP_SIZE: usize = 0x4000;
 
 const ICON_SIZE_MAX: usize = 0x20000;
 
@@ -197,6 +197,23 @@ impl Cpu {
         self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
     }
 
+    /// `GetApplicationRightsOnClient(u32 flags, u64 application_id, Uid) -> u32 count`: one
+    /// `ApplicationRightsOnClient` for that title and user in out buffer 0, as Eden answers.
+    /// Its flag bits are undocumented and left clear.
+    fn ns_application_rights_on_client(&mut self, tls: u64) -> Result<()> {
+        const RIGHTS_SIZE: usize = 0x20;
+        let at = self.ipc_request_data(tls);
+        let mut rights = [0u8; RIGHTS_SIZE];
+        rights[..8].copy_from_slice(&self.mem.read_u64(at.wrapping_add(8))?.to_le_bytes());
+        rights[8..0x18].copy_from_slice(&self.read_bytes(at.wrapping_add(0x10), 0x10));
+        let (addr, size) = self.ipc_output_buffer(tls, 0).unwrap_or((0, 0));
+        let count = u32::from(addr != 0 && size as usize >= RIGHTS_SIZE);
+        if count == 1 {
+            self.mem.write_bytes(addr, &rights)?;
+        }
+        self.write_ipc_response(tls, 0, &[], &count.to_le_bytes(), &[])
+    }
+
     /// `HasApplicationRecord(u64 application_id) -> bool`.
     fn ns_has_application_record(&mut self, tls: u64) -> Result<()> {
         let id = self.mem.read_u64(self.ipc_request_data(tls))?;
@@ -316,6 +333,10 @@ impl Cpu {
             },
             // `IDynamicRightsInterface`: licence-sharing checks before launch.
             "ns:dynamic-rights" => match cmd_id {
+                // GetRunningApplicationStatus(u64 rights handle) -> u32: 0, nothing restricted.
+                Some(13) => self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[]),
+                // NotifyApplicationRightsCheckStart: sent before a launch; rights are never checked.
+                Some(18) => self.write_ipc_response(tls, 0, &[], &[], &[]),
                 // HasAccountRestrictedRightsInRunningApplications -> false.
                 Some(26) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
@@ -645,6 +666,11 @@ impl Cpu {
                 self.ns_write_application_views(tls, APPLICATION_VIEW_SIZE_20)?;
                 self.write_ipc_response(tls, 0, &[], &[], &[])
             }
+            Some(2050) => self.ns_application_rights_on_client(tls),
+            // CheckApplicationLaunchVersion(u64 application_id): the installed version runs.
+            Some(38) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            // IsApplicationUpdateRequested(u64 application_id) -> (bool, u32 version): never.
+            Some(906) => self.write_ipc_response(tls, 0, &[], &[0u8; 8], &[]),
             // IsQualificationTransitionSupportedByProcessId(u64 process_id) -> bool.
             Some(2520) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
             // 20.0.0+, unnamed: one u64 out, 0 (as in Eden).
@@ -862,6 +888,67 @@ mod tests {
         cpu.ns_request(TLS, 9, Some(92)).unwrap();
         let id = cpu.process().program_id;
         assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap(), id);
+    }
+
+    #[test]
+    fn the_rights_checks_before_a_launch_are_answered() {
+        let mut cpu = request(false, 18, &[]);
+        cpu.register_service_handle(9, "ns:dynamic-rights");
+        cpu.ns_request(TLS, 9, Some(18)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "notify");
+
+        let mut cpu = request(false, 13, &7u64.to_le_bytes());
+        cpu.mem.write_u32(TLS + 0x20, 0xFFFF_FFFF).unwrap();
+        cpu.register_service_handle(9, "ns:dynamic-rights");
+        cpu.ns_request(TLS, 9, Some(13)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "status result");
+        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 0, "status written");
+    }
+
+    #[test]
+    fn the_rights_on_the_client_name_the_title_and_user_asked_about() {
+        const GAME: u64 = 0x0100_4890_117B_2000;
+        let user = [0x11u8; 16];
+        let mut payload = vec![0u8; 0x20];
+        payload[..4].copy_from_slice(&3u32.to_le_bytes());
+        payload[8..0x10].copy_from_slice(&GAME.to_le_bytes());
+        payload[0x10..].copy_from_slice(&user);
+        let mut cpu = request(false, 2050, &[]);
+        cpu.mem.map_zero(0x10000, 0x1000).unwrap();
+        cpu.mem.write_bytes(0x10000, &[0xAA; 0x80]).unwrap();
+        cpu.register_service_handle(9, "ns:app-manager");
+        write_map_buffer_request(&mut cpu, 2050, &payload, 0x10000, 0x60, false);
+        cpu.ns_request(TLS, 9, Some(2050)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(cpu.mem.read_u32(TLS + 0x20).unwrap(), 1, "count");
+        assert_eq!(cpu.mem.read_u64(0x10000).unwrap(), GAME);
+        assert_eq!(cpu.read_bytes(0x10008, 0x10), user);
+        assert_eq!(cpu.read_bytes(0x10018, 8), vec![0u8; 8], "flags clear");
+        assert_eq!(cpu.mem.read_u8(0x10020).unwrap(), 0xAA, "one entry only");
+    }
+
+    #[test]
+    fn no_launch_waits_on_an_update() {
+        let id = 0x0100_4890_117B_2000u64.to_le_bytes();
+        let mut cpu = request(false, 906, &id);
+        cpu.mem.write_bytes(TLS + 0x20, &[0xAA; 8]).unwrap();
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.ns_request(TLS, 9, Some(906)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u8(TLS + 0x20).unwrap(),
+            0,
+            "no update requested"
+        );
+
+        let mut cpu = request(false, 38, &id);
+        cpu.register_service_handle(9, "ns:app-manager");
+        cpu.ns_request(TLS, 9, Some(38)).unwrap();
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 0x18).unwrap(),
+            0,
+            "the version may launch"
+        );
     }
 
     #[test]

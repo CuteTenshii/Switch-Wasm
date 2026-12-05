@@ -54,10 +54,11 @@ impl Cpu {
                 // ConfirmResumeApplicationPermission, ConfirmSnsPostPermission,
                 // ConfirmSystemSettingsPermission, ConfirmStereoVisionPermission,
                 // ConfirmShowNewsPermission, EndFreeCommunication,
-                // ResetConfirmedStereoVisionPermission: success means permitted.
-                Some(1001..=1005) | Some(1013) | Some(1016) | Some(1017) | Some(1064) => {
-                    self.write_ipc_response(tls, 0, &[], &[], &[])
-                }
+                // ResetConfirmedStereoVisionPermission, and the 20.0.0+
+                // ConfirmLaunchApplicationPermission and ConfirmLaunchSharedApplicationPermission:
+                // success means permitted.
+                Some(1001..=1005) | Some(1013) | Some(1016) | Some(1017) | Some(1019)
+                | Some(1020) | Some(1064) => self.write_ipc_response(tls, 0, &[], &[], &[]),
                 // IsRestrictionTemporaryUnlocked / IsRestrictedSystemSettingsEntered /
                 // IsRestrictionEnabled / IsPlayTimerEnabled / IsRestrictedByPlayTimer.
                 Some(1006) | Some(1010) | Some(1031) | Some(1453) | Some(1455) => {
@@ -122,6 +123,26 @@ impl Cpu {
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             _ => self.unimplemented_command(tls, &iface, cmd_id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::ipc::testing::*;
+
+    #[test]
+    fn the_20_0_0_launch_confirmations_permit_the_launch() {
+        // ConfirmLaunchApplicationPermission and its shared-application form.
+        for command in [1019, 1020] {
+            let mut cpu = request(false, command, &[0u8; 0x20]);
+            cpu.register_service_handle(9, "pctl:service");
+            cpu.pctl_request(TLS, 9, Some(command)).unwrap();
+            assert_eq!(
+                cpu.mem.read_u32(TLS + 0x18).unwrap(),
+                0,
+                "command {command}"
+            );
         }
     }
 }

@@ -157,6 +157,9 @@ impl Cpu {
                 Some(0) | Some(2) | Some(16) | Some(18) => {
                     self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[])
                 }
+                // FindTransferTaskInfo -> a 0x30-byte TransferTaskInfo, zeroed as in Eden: nothing
+                // is ever backed up. The Home Menu panics when it fails.
+                Some(25) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x30], &[]),
                 // Delete / RaiseTransferTaskPriority / SuspendTransferTask, both forms.
                 Some(3) | Some(4) | Some(10) | Some(19) | Some(20) | Some(23) => {
                     self.write_ipc_response(tls, 0, &[], &[], &[])
@@ -681,6 +684,20 @@ fn play_history_registration_key(owner: [u64; 2], local_play: u8) -> [u8; 0x40] 
 #[cfg(test)]
 mod tests {
     use crate::kernel::ipc::testing::*;
+
+    #[test]
+    fn finding_a_save_transfer_task_answers_with_an_empty_one() {
+        let mut cpu = request(false, 25, &[0xAB; 0x30]);
+        cpu.register_service_handle(9, "olsc:transfer-task-list");
+        cpu.olsc_request(TLS, 9, Some(25)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x3FF,
+            4 + 12 + 4,
+            "0x30 bytes of task info"
+        );
+        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x30), vec![0u8; 0x30]);
+    }
 
     #[test]
     fn a_user_presence_and_setting_read_back_zeroed() {
