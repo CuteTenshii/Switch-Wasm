@@ -1199,6 +1199,25 @@ impl TextureUpload {
         }
     }
 
+    /// How many bytes [`TextureUpload::read_texels`] gives, without reading them.
+    pub fn texel_len(&self) -> Result<usize> {
+        let levels = match &self.texels {
+            Texels::Read(bytes) => return Ok(bytes.len()),
+            Texels::Unread(levels) => levels,
+        };
+        let Some(base) = levels.first() else {
+            return Ok(0);
+        };
+        let copy = image_copy(base)?;
+        Ok(levels
+            .iter()
+            .map(|level| {
+                let (_, row_bytes, rows) = copy.shape(level);
+                row_bytes as usize * rows as usize * level.layers.max(1) as usize
+            })
+            .sum())
+    }
+
     /// Whether this stands in for a null image.
     pub fn is_null(&self) -> bool {
         self.key.addr == 0
@@ -1619,6 +1638,11 @@ mod tests {
         assert_eq!(
             left.read_texels(&ctx).unwrap(),
             read.read_texels(&ctx).unwrap()
+        );
+        assert_eq!(
+            left.texel_len().unwrap(),
+            read.read_texels(&ctx).unwrap().len(),
+            "texels left unread know their length"
         );
     }
 

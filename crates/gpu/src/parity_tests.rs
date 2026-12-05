@@ -2697,6 +2697,86 @@ fn a_held_depth_surface_samples_as_the_depth_it_holds() {
     }
 }
 
+/// A size query of a depth surface held on the device answers the surface's size without
+/// reading its texels out of guest memory, which a query never looks at.
+#[test]
+fn a_size_query_of_a_held_surface_reads_no_texels() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    // i2f.f32.u32 and mufu.rcp of r0 and r1, the width and height, drawn as `1 / size`.
+    let i2f =
+        |reg: u64| testing::encode(0x5cb8, &[(0, 8, reg), (20, 8, reg), (8, 2, 2), (10, 2, 2)]);
+    let rcp = |reg: u64| 0x5080_0000_0047_0000 | reg << 8 | reg;
+    let ops = [
+        0xef94_0030_0107_ff04, // ld b32 $r4 c3[0x10], the handle
+        0xdf50_0081_8047_0400, // txq.b $r0 $r4 dimension 0x3
+        i2f(0),
+        i2f(1),
+        rcp(0),
+        rcp(1),
+    ];
+    let set = [(5, 0), (2, 0), (3, 1.0f32.to_bits())];
+    let build = |gpu: Option<&mut super::Gpu>| {
+        let mut h = Harness::with_fragment_shader(testing::alu_fragment_shader(&set, &ops));
+        h.bindless_texture();
+        h.depth_target(0x0207);
+        // ZF32, neither tested nor written, so the draw only asks its size.
+        h.engine.regs.set(0x3FA, 0x0A);
+        h.engine.regs.set(testing::DEPTH_TEST_ENABLE, 0);
+        h.engine.regs.set(testing::DEPTH_WRITE_ENABLE, 0);
+        let (tic, depth) = (h.base + 0x1400 + 32, h.base + 0x1000);
+        let identity = (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
+        let mut ctx = h.ctx();
+        for (word, value) in [
+            (0, 0x2f | (7 << 7) | identity),
+            (1, depth as u32),
+            (2, (depth >> 32) as u32 | (3 << 21)),
+            (3, 0),
+            (4, (testing::TARGET_WIDTH - 1) | (1 << 23)),
+            (5, testing::TARGET_HEIGHT - 1),
+        ] {
+            ctx.write_u32(tic + word * 4, value).unwrap();
+        }
+        h.write_vertex(0, [-1.0, 1.0, 0.0, 1.0], [0.0; 4]);
+        h.write_vertex(1, [1.0, 1.0, 0.0, 1.0], [0.0; 4]);
+        h.write_vertex(2, [-1.0, -1.0, 0.0, 1.0], [0.0; 4]);
+        match gpu {
+            Some(gpu) => {
+                h.clear_depth_with(gpu).expect("the clear");
+                let read = gpu.texture_misses;
+                h.draw_with(gpu).expect("the draw");
+                assert_eq!(
+                    gpu.texture_misses, read,
+                    "the query read the surface's texels"
+                );
+                h.flush_with(gpu);
+            }
+            None => {
+                h.clear_depth_with(&mut Software).expect("the clear");
+                h.draw_with(&mut Software).expect("the draw");
+            }
+        }
+        h.target()
+    };
+    let want = build(None);
+    let (fallbacks, drawn) = (gpu.fallbacks, gpu.drawn);
+    let got = build(Some(&mut gpu));
+    assert_eq!(
+        gpu.fallbacks, fallbacks,
+        "the draw fell back: {:?}",
+        gpu.last_fallback
+    );
+    assert_eq!(gpu.drawn, drawn + 1, "the draw did not run on the device");
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the pass");
+    assert!(
+        want.iter().any(|&texel| texel != 0),
+        "the reference drew no size: {want:x?}"
+    );
+    assert_eq!(got, want, "the colour surface differs");
+}
+
 /// A depth surface last drawn as a crop beside a narrower colour target samples whole: the
 /// crop's corner over the rest, which is the full surface the device holds or, when it never
 /// drew it, guest memory. A layer of a shadow map array samples so too, out of the corner of a

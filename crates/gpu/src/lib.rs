@@ -780,6 +780,9 @@ struct Space {
     page_owners: switch_core::IdMap<u32, Vec<TextureKey>>,
     /// Device copies of cached textures; only keys `texture_cache` also holds.
     gpu_textures: switch_core::IdMap<TextureKey, Vec<(wgpu::TextureViewDimension, wgpu::Texture)>>,
+    /// Zero-filled textures that answer size queries, which read no texels; a shape's size
+    /// never goes stale, so they are kept.
+    sized_textures: switch_core::IdMap<(TextureKey, wgpu::TextureViewDimension), wgpu::Texture>,
     /// Textures made from held surfaces alone, kept until one of those surfaces is written.
     held_copies: switch_core::IdMap<HeldCopyKey, HeldCopy>,
     /// What compute launches only read, by address and length, kept until the guest writes it.

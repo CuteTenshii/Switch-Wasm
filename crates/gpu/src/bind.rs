@@ -592,9 +592,15 @@ impl Gpu {
             && !held.iter().any(|(_, surface)| {
                 matches!(surface, HeldLayer::PackedDepth(_) | HeldLayer::Remapped(..))
             });
+        // A size query needs a texture of the image's shape, not its texels.
+        let sized_only = declared_texture.sized_only
+            && !compare
+            && fold.is_none()
+            && direct.is_none()
+            && matches!(upload.texels, Texels::Unread(_));
         let read;
         let upload = match upload.texels {
-            Texels::Unread(_) if direct.is_none() && !covered => {
+            Texels::Unread(_) if direct.is_none() && !covered && !sized_only => {
                 read = self.read_unread(upload, ctx)?;
                 &read
             }
@@ -606,6 +612,8 @@ impl Gpu {
         }
         let texture = if let Some(surface) = direct {
             surface
+        } else if sized_only {
+            self.sized_texture(upload, view_dimension)?
         } else if !held.is_empty() {
             // Kept in `held_copies` until a newer copy replaces it, so a group binding it is reusable.
             let target = |addr: &u64| self.space.held.get(addr).map(|held| &held.texture);
@@ -1926,6 +1934,28 @@ impl Gpu {
         } else {
             self.scratch.push(Scratch::Texture(texture.clone()));
         }
+        Ok(texture)
+    }
+
+    /// A texture of `upload`'s shape for a size query, zero-filled and made once: no guest
+    /// memory is read for it. BotW asks eight textures' sizes a frame, one a 3.7 MB depth surface.
+    fn sized_texture(
+        &mut self,
+        upload: &switch_core::gpu::upload::TextureUpload,
+        view: wgpu::TextureViewDimension,
+    ) -> std::result::Result<wgpu::Texture, String> {
+        if let Some(texture) = self.space.sized_textures.get(&(upload.key, view)) {
+            return Ok(texture.clone());
+        }
+        let len = upload.texel_len().map_err(|e| format!("{e:?}"))?;
+        let zeros = TextureUpload {
+            texels: Texels::Read(std::sync::Arc::from(vec![0u8; len])),
+            ..upload.clone()
+        };
+        let (texture, _) = self.upload_texture(&zeros, view, None, &[])?;
+        self.space
+            .sized_textures
+            .insert((upload.key, view), texture.clone());
         Ok(texture)
     }
 
