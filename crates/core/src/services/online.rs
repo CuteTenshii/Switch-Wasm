@@ -157,9 +157,10 @@ impl Cpu {
                 Some(0) | Some(2) | Some(16) | Some(18) => {
                     self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[])
                 }
-                // FindTransferTaskInfo -> a 0x30-byte TransferTaskInfo, zeroed as in Eden: nothing
-                // is ever backed up. The Home Menu panics when it fails.
-                Some(25) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x30], &[]),
+                // GetCurrentTransferTaskInfo / FindTransferTaskInfo -> a 0x30-byte
+                // TransferTaskInfo, zeroed as in Eden: nothing is ever backed up. The Home Menu
+                // panics when 25 fails.
+                Some(24) | Some(25) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x30], &[]),
                 // Delete / RaiseTransferTaskPriority / SuspendTransferTask, both forms.
                 Some(3) | Some(4) | Some(10) | Some(19) | Some(20) | Some(23) => {
                     self.write_ipc_response(tls, 0, &[], &[], &[])
@@ -200,6 +201,9 @@ impl Cpu {
                 Some(3) | Some(17) => {
                     self.write_ipc_response(tls, 0, &[], &0u32.to_le_bytes(), &[])
                 }
+                // GetDataNewnessByApplicationId(u64 application_id) -> u8: 0, as in Eden; the
+                // values are undocumented. The 21.2.0 Home Menu's stub reads one byte.
+                Some(14) => self.write_ipc_response(tls, 0, &[], &[0u8], &[]),
                 // ClearDataInfoCache / DeleteDataInfoCache.
                 Some(6) | Some(9) => self.write_ipc_response(tls, 0, &[], &[], &[]),
                 // GetDataInfoCacheUpdateNativeHandleHolder.
@@ -207,6 +211,12 @@ impl Cpu {
                     self.reply_with_interface(tls, handle, "olsc:error-holder")?;
                     Ok(())
                 }
+                // GetSecondarySave(u64 application_id) -> (bool, 0x18 bytes at +8): none, as in
+                // Eden; the 21.2.0 Home Menu's stub reads that layout.
+                Some(22) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x20], &[]),
+                // 20.0.0+ GetDataInfoV2(u64 application_id) -> a 0x38-byte DataInfo, zeroed as in
+                // Eden: nothing is backed up. Sizes from the 21.2.0 Home Menu's stub.
+                Some(27) => self.write_ipc_response(tls, 0, &[], &[0u8; 0x38], &[]),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             "olsc:daemon" => match cmd_id {
@@ -686,17 +696,65 @@ mod tests {
     use crate::kernel::ipc::testing::*;
 
     #[test]
-    fn finding_a_save_transfer_task_answers_with_an_empty_one() {
-        let mut cpu = request(false, 25, &[0xAB; 0x30]);
-        cpu.register_service_handle(9, "olsc:transfer-task-list");
-        cpu.olsc_request(TLS, 9, Some(25)).unwrap();
+    fn the_current_and_found_save_transfer_tasks_are_empty() {
+        for (command, payload) in [(24, &[0xAB; 0x14][..]), (25, &[0xAB; 0x30][..])] {
+            let mut cpu = request(false, command, payload);
+            cpu.register_service_handle(9, "olsc:transfer-task-list");
+            cpu.olsc_request(TLS, 9, Some(command)).unwrap();
+            assert_eq!(
+                cpu.mem.read_u32(TLS + 0x18).unwrap(),
+                0,
+                "command {command}"
+            );
+            assert_eq!(
+                cpu.mem.read_u32(TLS + 4).unwrap() & 0x3FF,
+                4 + 12 + 4,
+                "0x30 bytes of task info"
+            );
+            assert_eq!(cpu.read_bytes(TLS + 0x20, 0x30), vec![0u8; 0x30]);
+        }
+    }
+
+    #[test]
+    fn no_title_has_a_secondary_save() {
+        let mut cpu = request(false, 22, &0x0100_4890_117B_2000u64.to_le_bytes());
+        cpu.mem.write_u8(TLS + 0x20, 1).unwrap();
+        cpu.register_service_handle(9, "olsc:remote-storage");
+        cpu.olsc_request(TLS, 9, Some(22)).unwrap();
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
         assert_eq!(
             cpu.mem.read_u32(TLS + 4).unwrap() & 0x3FF,
-            4 + 12 + 4,
-            "0x30 bytes of task info"
+            4 + 8 + 4,
+            "a bool and 0x18 bytes at +8"
         );
-        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x30), vec![0u8; 0x30]);
+        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x20), vec![0u8; 0x20]);
+    }
+
+    #[test]
+    fn a_titles_backed_up_data_newness_is_zero() {
+        let mut cpu = request(false, 14, &0x0100_4890_117B_2000u64.to_le_bytes());
+        cpu.mem.write_u8(TLS + 0x20, 0xEE).unwrap();
+        cpu.register_service_handle(9, "olsc:remote-storage");
+        cpu.olsc_request(TLS, 9, Some(14)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_titles_backed_up_data_info_is_empty() {
+        let mut cpu = request(false, 27, &0x0100_4890_117B_2000u64.to_le_bytes());
+        for offset in 0..0x38 {
+            cpu.mem.write_u8(TLS + 0x20 + offset, 0xEE).unwrap();
+        }
+        cpu.register_service_handle(9, "olsc:remote-storage");
+        cpu.olsc_request(TLS, 9, Some(27)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 4).unwrap() & 0x3FF,
+            4 + 14 + 4,
+            "0x38 bytes of data info"
+        );
+        assert_eq!(cpu.read_bytes(TLS + 0x20, 0x38), vec![0u8; 0x38]);
     }
 
     #[test]
