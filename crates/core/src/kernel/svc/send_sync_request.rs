@@ -214,6 +214,7 @@ impl Cpu {
             | "am:global-state-controller"
             | "am:cradle-firmware-updater"
             | "am:application-creator"
+            | "am:application-accessor"
             | "am:lock-accessor"
             | "am:storage"
             | "am:storage-accessor"

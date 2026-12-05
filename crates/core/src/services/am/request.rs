@@ -111,6 +111,12 @@ impl Cpu {
             "am:library-applet-creator" => {
                 self.am_library_applet_creator_request(tls, handle, cmd_id, &iface)
             }
+            "am:application-creator" => {
+                self.am_application_creator_request(tls, handle, cmd_id, &iface)
+            }
+            "am:application-accessor" => {
+                self.am_application_accessor_request(tls, handle, cmd_id, &iface)
+            }
             "am:library-applet-accessor" => {
                 self.am_library_applet_accessor_request(tls, handle, cmd_id, &iface)
             }

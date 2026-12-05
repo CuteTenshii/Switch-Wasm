@@ -111,6 +111,8 @@ pub(crate) struct Process {
     pub(crate) am_storage_of: IdMap<u64, u64>,
     /// Library applets created through `ILibraryAppletCreator`, by accessor object.
     pub(crate) am_applets: IdMap<u64, am::LibraryApplet>,
+    /// Games created through `IApplicationCreator`, by accessor object.
+    pub(crate) am_applications: IdMap<u64, am::Application>,
     /// The software keyboard waiting on the host for text.
     pub(crate) am_keyboard: Option<am::PendingKeyboard>,
     /// The process's own RomFS (`OpenDataStorageByCurrentProcess`), read by range.
@@ -223,6 +225,7 @@ impl Process {
             am_contexts: Vec::new(),
             am_storage_of: IdMap::default(),
             am_applets: IdMap::default(),
+            am_applications: IdMap::default(),
             am_keyboard: None,
             romfs: None,
             manual_romfs: None,
@@ -304,7 +307,13 @@ impl Cpu {
         }
         if let Some((caller, accessor)) = caller {
             let exited = matches!(ending, Ending::Exited);
-            self.in_process(caller, |cpu| cpu.finish_library_applet(accessor, exited));
+            self.in_process(caller, |cpu| {
+                if cpu.is_application_accessor(accessor) {
+                    cpu.finish_application(accessor);
+                } else {
+                    cpu.finish_library_applet(accessor, exited);
+                }
+            });
         }
         if self.pid == pid {
             self.reschedule();

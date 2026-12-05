@@ -26,6 +26,8 @@ pub(crate) enum AppletMessage {
     RequestToDisplay = 41,
     /// The same transition told to an applet rather than an application.
     ChangeIntoForeground = 1,
+    /// Told to the Home Menu when a game it started takes the screen.
+    ChangeIntoBackground = 2,
     /// Docked or undocked; titles re-read `GetOperationMode` on this.
     OperationModeChanged = 30,
     /// Sent alongside `OperationModeChanged`.

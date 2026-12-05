@@ -7,8 +7,11 @@ use crate::cpu::{AppletMessage, Cpu, Ending, SHARED_BUFFER_USABLE_SLOTS};
 use crate::trace::Level;
 use crate::Result;
 
+mod application;
 mod request;
 mod swkbd;
+
+pub(crate) use application::Application;
 
 pub use swkbd::KeyboardRequest;
 pub(crate) use swkbd::PendingKeyboard;

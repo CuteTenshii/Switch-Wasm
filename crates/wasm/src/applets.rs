@@ -30,6 +30,9 @@ pub(crate) fn add_applet(s: &mut Session, src: HostSource) -> i32 {
             exefs,
             exefs_index,
             romfs,
+            add_on_content: Vec::new(),
+            manual: None,
+            nacp: None,
         })
     });
     match installed {

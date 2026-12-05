@@ -6,6 +6,7 @@ import type {
 } from '../shared/protocol';
 import { noteRegistered, reportActivity } from './activity';
 import { tryGpu } from './gpu';
+import { setInstalled } from './games';
 import { flushLog } from './log';
 import {
   switch_audio_json, switch_clear_screen, switch_console_settings_json, switch_set_console_settings,
@@ -18,7 +19,7 @@ import {
   switch_net_connections_json, switch_net_disconnect, switch_net_set_settings, switch_net_status_json,
   switch_next_load,
   switch_open_nca,
-  switch_inspect_nca, switch_open_container, switch_peek_icon, switch_peek_title, switch_set_installed, switch_reg_dump, switch_restore_nand, switch_restore_storage, switch_run,
+  switch_inspect_nca, switch_open_container, switch_peek_icon, switch_peek_title, switch_reg_dump, switch_restore_nand, switch_restore_storage, switch_run,
   switch_set_battery, switch_set_device_timing, switch_set_host_pad, switch_set_post_filter, switch_set_jit, switch_set_operation_mode, switch_set_touch, switch_threads_json,
   switch_set_trace, switch_set_trace_channels, switch_store_profile_edits, switch_thread_dump,
   switch_user_stage, switch_users_commit,
@@ -83,7 +84,7 @@ export const CMD = {
     const icon = switch_peek_icon();
     return { title, icon: icon.length ? icon : null };
   },
-  setInstalled: switch_set_installed,
+  setInstalled,
   openNca(file) {
     return switch_open_nca(file, file.name);
   },

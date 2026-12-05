@@ -1,7 +1,7 @@
 // The start screen's game list: the games in a folder the player picked, each launched with
 // the update and add-on content found beside it. Chromium keeps the folder for the next visit.
 
-import type { PeekedTitle } from '../shared/protocol';
+import type { InstalledGame, PeekedTitle } from '../shared/protocol';
 import { LIBRARY_KEY, LIBRARY_STORE, idbApply, idbGet, libraryIdb } from '../shared/db';
 import { bootFile } from './boot';
 import { holdForLaunch } from './container';
@@ -50,7 +50,7 @@ const openButton = $<HTMLButtonElement>('overlay-open-folder');
 const dirInput = $<HTMLInputElement>('library-dir');
 
 let folder: Folder | null = null;
-// The title ids last sent as the console's installed games, joined.
+// The files and title ids last sent as the console's installed games, joined.
 let installed = '';
 // The folder whose files are being peeked, so a second pass does not start beside it.
 let peeking: Folder | null = null;
@@ -162,15 +162,24 @@ function renderRow(row: Row): HTMLElement {
   return item;
 }
 
-// The Home Menu lists the folder's games, newest-listed first in the order the rows show.
+// The Home Menu lists the folder's games in the order the rows show, and starts each with its
+// update and DLC.
 function syncInstalled(rows: Row[]): void {
-  // A game with no name had no control data to read, and the Home Menu fails on one without it.
-  const ids = rows.flatMap(({ found: { peek } }) =>
-    peek?.kind === 'game' && peek.name !== undefined ? [peek.title_id] : []);
-  const key = ids.join(',');
+  const games: InstalledGame[] = rows.flatMap(({ found, update, dlc }) => {
+    const peek = found.peek;
+    // A game with no name had no control data to read, and the Home Menu fails on one without it.
+    if (peek?.kind !== 'game' || peek.name === undefined) return [];
+    return [{ titleId: peek.title_id, file: found.file, update: update?.file ?? null, dlc: dlc.map((f) => f.file) }];
+  });
+  const paths = (row: Row) => [row.found, row.update, ...row.dlc].map((f) => f?.path ?? '').join('|');
+  const key = rows.map(paths).join(',') + '/' + games.map((game) => game.titleId).join(',');
   if (key === installed) return;
   installed = key;
-  void call('setInstalled', ids).catch((err: unknown) => {
+  call('setInstalled', games).then((failures) => {
+    for (const { titleId, reason } of failures) {
+      log('The Home Menu cannot start ' + titleId + ': ' + reason, 'warn');
+    }
+  }, (err: unknown) => {
     log('The Home Menu will not list these games: ' + (err as Error).message, 'debug');
   });
 }

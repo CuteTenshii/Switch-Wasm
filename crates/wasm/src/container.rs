@@ -184,7 +184,7 @@ fn display_version<S: ByteSource>(
 }
 
 /// The control data of the Control NCA among `ncas`, if one reads.
-fn read_control<S: ByteSource>(
+pub(crate) fn read_control<S: ByteSource>(
     files: &[switch_formats::nsp::Pfs0File],
     ncas: &[(usize, Nca)],
     src: &S,
@@ -385,7 +385,7 @@ fn add_on_content_entries(a: &mut json::Array, content_ids: &[u64]) {
 }
 
 /// Whether a title id is add-on content: the base plus 0x1000 and an 11-bit index.
-fn is_add_on_content_id(title_id: u64) -> bool {
+pub(crate) fn is_add_on_content_id(title_id: u64) -> bool {
     (0x1000..0x1800).contains(&(title_id & 0x1FFF))
 }
 

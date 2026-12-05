@@ -40,6 +40,7 @@ mod container;
 mod cores;
 mod debug;
 mod display;
+mod games;
 #[cfg(target_arch = "wasm32")]
 mod idb;
 mod input;
@@ -91,6 +92,9 @@ struct Session {
     staged_users: Vec<switch_core::cpu::UserAccount>,
     /// Whether the booted title reads system data archives that only firmware provides.
     needs_firmware: bool,
+    /// The host files each installed folder game is read from, by program id.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    installed_games: std::collections::BTreeMap<u64, Vec<u32>>,
     cpu: Cpu,
     last_error: String,
     activity: activity::Reporter,
@@ -209,6 +213,7 @@ pub fn switch_init() {
             container_nacp: None,
             staged_users: Vec::new(),
             needs_firmware: false,
+            installed_games: std::collections::BTreeMap::new(),
             cpu,
             last_error: String::new(),
             activity: activity::Reporter::default(),
@@ -312,12 +317,6 @@ impl Dlc {
     fn window(&self) -> Result<Window<HostSource>, String> {
         Window::new(self.src, self.nca.0, self.nca.1, "add-on content nca")
     }
-}
-
-#[derive(Default, Clone, Copy)]
-struct Added<'a> {
-    update: Option<&'a Update>,
-    dlc: &'a [Dlc],
 }
 
 /// The open container as a source.

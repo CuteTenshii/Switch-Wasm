@@ -919,6 +919,9 @@ fn install_firmware_program(
         exefs: Rc::new(exefs),
         exefs_index,
         romfs,
+        add_on_content: Vec::new(),
+        manual: None,
+        nacp: None,
     });
 }
 
@@ -1796,15 +1799,53 @@ impl Update {
 fn install_titles(cpu: &mut Cpu, keys: &KeySet) {
     let mut ids = Vec::new();
     for path in &flags().boot.installed {
-        match open_control(path, &mut keys.clone()) {
+        let mut keys = keys.clone();
+        match open_control(path, &mut keys) {
             Ok(control) => {
                 cpu.add_application_control(control.title_id, &control.nacp_raw, &control.icon);
                 ids.push(control.title_id);
+                install_application(cpu, &mut keys, Path::new(path));
             }
             Err(e) => eprintln!("{path} is not listed as installed: {e}"),
         }
     }
     cpu.set_application_records(&ids);
+}
+
+/// Install the Program NCA in container `path`, so the Home Menu can start it.
+fn install_application(cpu: &mut Cpu, keys: &mut KeySet, path: &Path) {
+    use std::rc::Rc;
+    use switch_formats::source::Window;
+    let ((offset, size), nca) = open_program(path, keys);
+    let window = || Window::new(open_source(path), offset, size, "program nca");
+    let installed = nca
+        .exefs_section_index()
+        .ok_or_else(|| "no ExeFS".to_string())
+        .and_then(|exefs_index| {
+            let exefs = window().and_then(|w| nca.section_source(w, keys, exefs_index))?;
+            let romfs = match nca.romfs_section_index() {
+                Some(index) => Some(Rc::new(
+                    window().and_then(|w| nca.romfs_source(w, keys, index))?,
+                ) as Rc<dyn ByteSource>),
+                None => None,
+            };
+            Ok(switch_core::cpu::Installed {
+                nca: nca.clone(),
+                exefs: Rc::new(exefs),
+                exefs_index,
+                romfs,
+                add_on_content: Vec::new(),
+                manual: None,
+                nacp: None,
+            })
+        });
+    match installed {
+        Ok(installed) => cpu.install_program(installed),
+        Err(e) => eprintln!(
+            "{} cannot be started from the Home Menu: {e}",
+            path.display()
+        ),
+    }
 }
 
 /// Give the running title the add-on content `--dlc <a.nsp>,<b.nsp>` names,

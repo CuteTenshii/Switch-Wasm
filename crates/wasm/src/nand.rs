@@ -41,8 +41,7 @@ pub fn switch_nand_identify(content: &web_sys::Blob) -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn switch_nand_launch(content: &web_sys::Blob) -> Result<f64, String> {
-    use crate::boot::load_and_boot_nca;
-    use crate::Added;
+    use crate::games::GameParts;
     let s = session();
     let src = HostSource {
         file: crate::hostfiles::add(content),
@@ -50,7 +49,14 @@ pub fn switch_nand_launch(content: &web_sys::Blob) -> Result<f64, String> {
     };
     let nca =
         switch_formats::nca::Nca::parse_source(&src, Some(&s.keys)).map_err(|e| e.to_string())?;
-    let booted = load_and_boot_nca(&s.keys, &mut s.cpu, nca, src, Added::default())?;
+    let parts = GameParts {
+        program: (nca, src),
+        update: None,
+        dlc: Vec::new(),
+        manual: None,
+        nacp: None,
+    };
+    let booted = crate::boot::boot_game(&s.keys, &mut s.cpu, parts)?;
     s.needs_firmware = !booted.missing.is_empty();
     Ok(booted.entry as f64)
 }

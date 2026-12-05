@@ -67,6 +67,12 @@ pub struct Installed {
     pub exefs: Rc<dyn ByteSource>,
     pub exefs_index: usize,
     pub romfs: Option<Rc<dyn ByteSource>>,
+    /// An application's add-on content, by content id, mounted in each process that runs it.
+    pub add_on_content: Vec<(u64, Rc<dyn ByteSource>)>,
+    /// The RomFS of an application's `HtmlDocument` NCA, which its web applets open.
+    pub manual: Option<Rc<dyn ByteSource>>,
+    /// An application's NACP: its save sizes and add-on content base id.
+    pub nacp: Option<crate::control::Nacp>,
 }
 
 impl Cpu {
@@ -74,8 +80,83 @@ impl Cpu {
         self.installed.insert(installed.nca.program_id, installed);
     }
 
+    /// Take back an installed program; a process already running it keeps running.
+    pub fn uninstall_program(&mut self, program_id: u64) {
+        self.installed.remove(&program_id);
+    }
+
     pub(crate) fn is_installed(&self, program_id: u64) -> bool {
         self.installed.contains_key(&program_id)
+    }
+
+    /// `installed`'s ExeFS, read and checked against its section hash table.
+    fn installed_program(&mut self, installed: &Installed) -> Result<Program> {
+        let nca = &installed.nca;
+        let exefs = nca.pfs0_from_section(&*installed.exefs, installed.exefs_index)?;
+        match nca.pfs0_hash_coverage(installed.exefs_index) {
+            Some((block, blocks)) => self.log(
+                Level::Info,
+                &format!(
+                    "[exefs] {:#x} bytes, {blocks} blocks of {block:#x} verified against the section hash table",
+                    exefs.len()
+                ),
+            ),
+            None => self.log(
+                Level::Warn,
+                &format!(
+                    "[exefs] {:#x} bytes; hash table geometry unrecognised, contents NOT verified",
+                    exefs.len()
+                ),
+            ),
+        }
+        Program::parse(nca.program_id, exefs)
+    }
+
+    /// Boot `installed` as the title, in the running process, with its RomFS, Manual, NACP
+    /// and add-on content. Returns where each module landed, entry first.
+    pub fn boot_installed(&mut self, installed: &Installed) -> Result<Vec<crate::nso::LoadedNso>> {
+        let program = self.installed_program(installed)?;
+        if let Some(romfs) = &installed.romfs {
+            self.set_romfs_source(Box::new(romfs.clone()));
+        }
+        self.adopt_application(installed);
+        let loaded = self.boot_program(&program)?;
+        // After the modules, so its lines follow the boot's.
+        self.mount_add_on_content(installed);
+        Ok(loaded)
+    }
+
+    /// Give the running process what an application brings besides its modules and RomFS:
+    /// its Manual, and its NACP's save sizes and add-on content base id.
+    fn adopt_application(&mut self, installed: &Installed) {
+        if let Some(manual) = &installed.manual {
+            self.set_manual_source(Box::new(manual.clone()));
+        }
+        if let Some(nacp) = &installed.nacp {
+            self.set_save_data_quota(crate::services::fs::SaveDataQuota::from(nacp));
+            self.set_add_on_content_base_id(nacp.add_on_content_base_id);
+        }
+    }
+
+    /// Mount the add-on content of `installed` that belongs to it; report and skip the rest.
+    fn mount_add_on_content(&mut self, installed: &Installed) {
+        for (content_id, src) in &installed.add_on_content {
+            let size = src.len();
+            match self.add_add_on_content(*content_id, Box::new(src.clone())) {
+                Some(index) => self.log(
+                    Level::Info,
+                    &format!(
+                        "[aoc] {content_id:016x} mounted as add-on content {index}, {size:#x} bytes"
+                    ),
+                ),
+                None => self.log(
+                    Level::Warn,
+                    &format!(
+                        "[aoc] {content_id:016x} is not this title's add-on content; not mounted"
+                    ),
+                ),
+            }
+        }
     }
 
     /// Take `program`'s identity and `main.npdm` settings for the running process.
@@ -155,6 +236,20 @@ impl Cpu {
         }
     }
 
+    /// Start installed application `program_id` as a new process beside the running one, set
+    /// up as [`Cpu::boot_installed`] sets up a booted one.
+    pub(crate) fn spawn_application(&mut self, program_id: u64) -> Result<u64> {
+        let pid = self.spawn_installed(program_id)?;
+        if let Some(installed) = self.installed.get(&program_id).cloned() {
+            self.in_process(pid, |cpu| {
+                cpu.adopt_application(&installed);
+                cpu.ensure_launch_cache_storage();
+                cpu.mount_add_on_content(&installed);
+            });
+        }
+        Ok(pid)
+    }
+
     /// Start installed program `program_id` as a new process beside the running one.
     pub(crate) fn spawn_installed(&mut self, program_id: u64) -> Result<u64> {
         let installed = self
@@ -162,10 +257,7 @@ impl Cpu {
             .get(&program_id)
             .cloned()
             .ok_or_else(|| Error::Cpu(format!("{program_id:016x} is not installed")))?;
-        let exefs = installed
-            .nca
-            .pfs0_from_section(&*installed.exefs, installed.exefs_index)?;
-        let program = Program::parse(program_id, exefs)?;
+        let program = self.installed_program(&installed)?;
         if !program.is_64_bit() {
             return Err(Error::Cpu(format!(
                 "{program_id:016x} is a 32-bit program, which only runs as the booted title"
