@@ -108,6 +108,17 @@ impl Cpu {
         self.application_controls.insert(application_id, data);
     }
 
+    /// The control data [`Cpu::add_application_control`] registered for `application_id`.
+    pub fn application_control(&self, application_id: u64) -> Option<crate::control::Control> {
+        let data = self.application_controls.get(&application_id)?;
+        let (nacp, icon) = data.split_at(data.len().min(NACP_SIZE));
+        Some(crate::control::Control::from_parts(
+            application_id,
+            nacp,
+            icon,
+        ))
+    }
+
     /// Set the titles `ns` reports as installed, most recent first. Their names and icons come
     /// from [`Cpu::add_application_control`]. A change signals the record update event.
     pub fn set_application_records(&mut self, application_ids: &[u64]) {
@@ -804,6 +815,20 @@ mod tests {
     use super::desired_application_language;
     use crate::cpu::Cpu;
     use crate::kernel::ipc::testing::*;
+
+    #[test]
+    fn a_registered_control_reads_back_as_the_titles_details() {
+        let mut cpu = Cpu::new();
+        let nacp = crate::control::testing::nacp("A Short Hike", "adamgryu", "1.0.3");
+        cpu.add_application_control(0x0100_4890_117B_2000, &nacp, &[0xFF, 0xD8, 0xFF]);
+        let control = cpu.application_control(0x0100_4890_117B_2000).unwrap();
+        assert_eq!(control.title_id, 0x0100_4890_117B_2000);
+        assert_eq!(control.name, "A Short Hike");
+        assert_eq!(control.publisher, "adamgryu");
+        assert_eq!(control.nacp.display_version, "1.0.3");
+        assert_eq!(control.icon, [0xFF, 0xD8, 0xFF]);
+        assert!(cpu.application_control(0x0100_0000_0000_1000).is_none());
+    }
 
     #[test]
     fn pdm_reports_a_console_nothing_has_been_played_on() {

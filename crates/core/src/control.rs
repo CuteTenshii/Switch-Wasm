@@ -433,19 +433,23 @@ impl Control {
         if icon.is_empty() && nacp.is_empty() {
             return None;
         }
-        // A NACP that fails to parse still leaves a usable icon.
-        let nacp_raw = nacp;
+        Some(Control::from_parts(0, nacp, icon))
+    }
+
+    /// Title `title_id`'s control data from its raw NACP and icon. A NACP that fails to parse
+    /// still leaves a usable icon.
+    pub fn from_parts(title_id: u64, nacp_raw: &[u8], icon: &[u8]) -> Control {
         let nacp = Nacp::parse(nacp_raw).unwrap_or_else(|_| Nacp::empty());
         let title = nacp.preferred();
-        Some(Control {
-            title_id: 0,
+        Control {
+            title_id,
             language: title.map_or("", |t| t.language),
             name: title.map_or(String::new(), |t| t.name.clone()),
             publisher: title.map_or(String::new(), |t| t.publisher.clone()),
             icon: icon.to_vec(),
             nacp,
             nacp_raw: nacp_raw.to_vec(),
-        })
+        }
     }
 
     pub fn icon_mime(&self) -> &'static str {

@@ -4,6 +4,7 @@ import type { Housekeeping, SliceReport } from '../shared/protocol';
 import { reportActivity } from './activity';
 import { CMD } from './commands';
 import { tryGpu } from './gpu';
+import { reportStartedGame } from './games';
 import { flushLog } from './log';
 import {
   switch_fb_size, switch_frame_count, switch_halted, switch_pace, switch_present, switch_run,
@@ -113,6 +114,7 @@ function slice(scheduledBy: number): void {
     housekeeping: stopped || ++tick % HOUSEKEEPING_EVERY === 0 ? housekeeping() : null,
   };
   postToPage({ type: 'slice', report });
+  reportStartedGame();
 
   if (!tracing) {
     const scale = Math.min(2, Math.max(0.5, SLICE_TARGET_MS / Math.max(ms, 0.1)));

@@ -130,6 +130,11 @@ declare module '@core/switch_wasm.js' {
   // Install a folder game so the Home Menu can start it; its hex title id. Throws the reason.
   export function switch_install_game(file: Blob, update: Blob | undefined, dlc: Blob[]): string;
   export function switch_uninstall_game(title_id: string): void;
+  // The game the Home Menu started, in hex, while it runs; empty while only the booted title does.
+  export function switch_started_game(): string;
+  // A game's details as `switch_peek_title` gives them, or `{}`.
+  export function switch_game_details(title_id: string): string;
+  export function switch_game_icon(title_id: string): Uint8Array<ArrayBuffer>;
   export function switch_load_keys(prod: Uint8Array | null, title: Uint8Array | null): void;
   export function switch_load_control(): Promise<void>;
   // `boot.rs` and `nand.rs`: the entry address; they throw the reason when a program will not boot.

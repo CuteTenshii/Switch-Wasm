@@ -308,6 +308,15 @@ fn peeked_title(
     control: &switch_core::control::Control,
 ) -> String {
     s.peeked_icon = control.icon.clone();
+    title_details(kind, title_id, control)
+}
+
+/// A title's details as [`peek`] gives them for a game or homebrew.
+pub(crate) fn title_details(
+    kind: &str,
+    title_id: &str,
+    control: &switch_core::control::Control,
+) -> String {
     json::object(|o| {
         o.field("kind", kind)
             .field("title_id", title_id)

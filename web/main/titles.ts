@@ -1,6 +1,6 @@
 // The titles seen this session, so a title read again (listed, then launched) shows one icon URL.
 
-import type { Bytes } from '../shared/protocol';
+import type { Bytes, TitleDetails } from '../shared/protocol';
 
 /** A game or homebrew as the page shows it. */
 export interface KnownTitle {
@@ -11,16 +11,6 @@ export interface KnownTitle {
   // The NACP display version ("1.0.1"); may be empty.
   version: string;
   iconUrl: string | null;
-}
-
-// What the core says about a title, from a peek or its control data, in the core's own names.
-interface TitleDetails {
-  title_id?: string;
-  name?: string;
-  publisher?: string;
-  version?: string;
-  // Empty or absent where the icon is a JPEG, as the console stores them.
-  icon_mime?: string;
 }
 
 interface TitleIcon {

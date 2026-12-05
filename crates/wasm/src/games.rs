@@ -287,3 +287,38 @@ fn forget_game(s: &mut crate::Session, program_id: u64) {
         }
     }
 }
+
+/// The game the Home Menu started, in hex, while it runs; empty while only the booted title
+/// does.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn switch_started_game() -> String {
+    session()
+        .cpu
+        .running_application()
+        .map_or_else(String::new, |id| format!("{id:016x}"))
+}
+
+/// Game `title_id`'s (hex) details as `switch_peek_title` gives a game's, from the control data
+/// its peek registered, or `{}` when there is none.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn switch_game_details(title_id: &str) -> String {
+    match game_control(title_id) {
+        Some(control) => crate::container::title_details("game", title_id, &control),
+        None => "{}".to_owned(),
+    }
+}
+
+/// Game `title_id`'s (hex) icon, or empty.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn switch_game_icon(title_id: &str) -> Vec<u8> {
+    game_control(title_id).map_or_else(Vec::new, |control| control.icon)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn game_control(title_id: &str) -> Option<switch_core::control::Control> {
+    let id = u64::from_str_radix(title_id, 16).ok()?;
+    session().cpu.application_control(id)
+}

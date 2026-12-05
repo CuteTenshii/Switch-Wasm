@@ -3,6 +3,16 @@
 // Byte payloads own a plain ArrayBuffer, so they can go to ImageData, Blob or a transfer.
 export type Bytes = Uint8Array<ArrayBuffer>;
 
+// What the core says about a title, from a peek or its control data, in the core's own names.
+export interface TitleDetails {
+  title_id?: string;
+  name?: string;
+  publisher?: string;
+  version?: string;
+  // Empty or absent where the icon is a JPEG, as the console stores them.
+  icon_mime?: string;
+}
+
 // `wasm` is the worker's linear memory size.
 export interface RamUsage {
   guest: number;
@@ -613,6 +623,9 @@ export type WorkerMessage =
   | { type: 'log'; text: string; level: LogLevel }
   | { type: 'slice'; report: SliceReport }
   | { type: 'loop_failed'; error: string }
+  // From the run loop when the game the Home Menu started changes; `null` once only the booted
+  // title runs.
+  | { type: 'started_game'; game: { details: TitleDetails; icon: Bytes } | null }
   // From `switch_restore_nand`: system data archives registered so far, of all stored.
   | { type: 'nand_progress'; done: number; total: number }
   // Once at startup: the ring audio is written to, in the worker's shared memory.

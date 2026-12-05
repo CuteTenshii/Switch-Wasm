@@ -220,6 +220,18 @@ impl Cpu {
         self.in_process(pid, |cpu| cpu.process_mut().in_focus = true);
     }
 
+    /// The program id of a game the Home Menu started, while it runs.
+    pub fn running_application(&self) -> Option<u64> {
+        self.machine.processes.values().find_map(|process| {
+            let (caller, accessor) = process.caller?;
+            let started = self.machine.processes.get(&caller)?;
+            started
+                .am_applications
+                .contains_key(&accessor)
+                .then_some(process.program_id)
+        })
+    }
+
     /// Whether `accessor` in the running process is a game it started, rather than a library
     /// applet.
     pub(crate) fn is_application_accessor(&self, accessor: u64) -> bool {
@@ -375,8 +387,13 @@ mod tests {
         let (_, accessor) = create(&mut cpu, GAME);
         let key = Cpu::object_key(accessor, 0);
         let home = cpu.pid;
+        let applet = cpu.create_process();
+        cpu.machine.process_mut(applet).caller = Some((home, key + 1));
+        assert_eq!(cpu.running_application(), None, "an applet is no game");
         let game = cpu.create_process();
         cpu.machine.process_mut(game).caller = Some((home, key));
+        cpu.machine.process_mut(game).program_id = GAME;
+        assert_eq!(cpu.running_application(), Some(GAME));
         cpu.process_mut()
             .am_applications
             .get_mut(&key)
@@ -392,6 +409,7 @@ mod tests {
         );
 
         cpu.end_process(game, Ending::Exited);
+        assert_eq!(cpu.running_application(), None);
         assert!(cpu.process().in_focus);
         assert_eq!(
             cpu.next_applet_message(),

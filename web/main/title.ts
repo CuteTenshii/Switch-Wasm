@@ -1,6 +1,7 @@
 // The running title, shown on the top bar and in the tab.
 import { $ } from './dom';
-import type { KnownTitle } from './titles';
+import { onWorker } from './rpc';
+import { knownTitle, type KnownTitle } from './titles';
 
 const rootEl = $('running');
 const iconEl = $<HTMLImageElement>('running-icon');
@@ -12,9 +13,21 @@ const APP_NAME = 'switch-wasm';
 const PAGE_TITLE = document.title;
 
 let iconUrl: string | null = null;
+// The title booted, shown whenever no game the Home Menu started runs over it.
+let booted: KnownTitle | null = null;
 
 // `version` is the applied update when there is one. Pass `null` when the session is discarded.
 export function setRunning(title: KnownTitle | null): void {
+  booted = title;
+  show(title);
+}
+
+onWorker('started_game', ({ game }) => {
+  if (!booted) return;
+  show(game ? knownTitle(game.details, game.icon) : booted);
+});
+
+function show(title: KnownTitle | null): void {
   iconUrl = title?.iconUrl ?? null;
   rootEl.hidden = !title;
   rootEl.title = title
