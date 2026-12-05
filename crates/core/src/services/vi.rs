@@ -330,6 +330,7 @@ impl Cpu {
                 };
                 // GPU backends keep render targets on the device; the display reads guest memory.
                 self.present_when_landed(buffer)?;
+                self.pace_present();
                 self.write_ipc_response(tls, 0, &[], &[], &[])
             }
             // GetSharedFrameBufferAcquirableEvent: a slot is always free, so it stays signalled.

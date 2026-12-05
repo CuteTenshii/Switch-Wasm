@@ -399,6 +399,52 @@ fn the_system_shared_buffer_hands_out_slots_an_applet_can_present() {
 }
 
 #[test]
+fn presenting_the_shared_buffer_waits_for_the_refresh() {
+    // The Home Menu and system applets present only through the shared buffer.
+    const VI: u64 = 0xB500;
+    const DONE: u64 = 0x6000;
+    let mut cpu = cpu_at(0x1000);
+    cpu.bootstrap();
+    cpu.set_pc(0x1000);
+    cpu.register_service_handle(VI, "vi:m");
+    ipc_request(&mut cpu, VI, 4, None, 8225);
+    ipc_request(&mut cpu, VI, 4, None, 8254);
+
+    // PresentSharedFrameBuffer with slot 0, then a store to show the call returned.
+    build_ipc_request(&mut cpu, 4, None, 8255);
+    cpu.mem.map_zero(DONE, 0x1000).unwrap();
+    let code = [
+        movz(0, VI as u32, 0, true),
+        svc(0x21),
+        movz(9, DONE as u32, 0, true),
+        movz(1, 0x55, 0, false),
+        0xb900_0121, // str w1, [x9]
+        svc(7),
+    ];
+    let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+    cpu.mem.map_zero(0x2000, 0x100).unwrap();
+    cpu.mem.map(0x2000, &bytes).unwrap();
+    cpu.set_pc(0x2000);
+    cpu.run(1_000_000).unwrap();
+
+    assert_eq!(
+        cpu.mem.read_u32(DONE).unwrap(),
+        0x55,
+        "the present never returned"
+    );
+    assert_eq!(
+        cpu.mem.read_u32(cpu.tls_base() + 0x18).unwrap(),
+        0,
+        "the present was refused"
+    );
+    assert!(
+        cpu.cycles >= switch_core::cpu::VSYNC_PERIOD_CYCLES,
+        "the present returned at cycle {}, before the display refreshed",
+        cpu.cycles
+    );
+}
+
+#[test]
 fn docking_moves_every_answer_that_depends_on_it() {
     // The operation mode drives `am`, `apm`, `vi`, `clkrst` and touch together.
     use switch_core::cpu::OperationMode;

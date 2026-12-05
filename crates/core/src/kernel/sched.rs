@@ -48,13 +48,16 @@ pub(crate) const STARVE_DECISIONS: u32 = 8;
 impl Cpu {
     /// Park the presenting thread until the next 60 Hz refresh, as a swapchain would.
     /// Takes effect after the reply is written; see [`Cpu::pending_sleep`].
+    /// Each process paces its own layer, so an applet drawn over another does not halve both.
     pub(crate) fn pace_present(&mut self) {
-        let tick = self.last_present_cycles.wrapping_add(VSYNC_PERIOD_CYCLES);
-        if self.cycles < tick {
+        let cycles = self.cycles;
+        let last = &mut self.process_mut().last_present_cycles;
+        let tick = last.wrapping_add(VSYNC_PERIOD_CYCLES);
+        // A title slower than the panel is not dragged backwards.
+        *last = cycles.max(tick);
+        if cycles < tick {
             self.pending_sleep = Some(tick);
         }
-        // A title slower than the panel is not dragged backwards.
-        self.last_present_cycles = self.cycles.max(tick);
     }
 
     /// Present `buffer` now, or once the surfaces its frame drew into have come back from
@@ -427,6 +430,39 @@ mod tests {
         cpu.cycles += 700;
         assert_eq!(cpu.pace_to_real_time(200), 500, "ahead by what ran past it");
         assert_eq!(cpu.cycles, 2_200, "a clock never runs backwards");
+    }
+
+    #[test]
+    fn two_processes_presenting_together_each_wait_one_refresh() {
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        let applet = cpu.create_process();
+        cpu.cycles = 1_000;
+
+        cpu.pace_present();
+        let menu_wake = cpu.pending_sleep.take();
+        let applet_wake = cpu.in_process(applet, |cpu| {
+            cpu.pace_present();
+            cpu.pending_sleep.take()
+        });
+
+        let refresh = Some(super::VSYNC_PERIOD_CYCLES);
+        assert_eq!(
+            menu_wake, refresh,
+            "the first present did not wait for the refresh"
+        );
+        assert_eq!(
+            applet_wake, refresh,
+            "the second layer waited behind the first one's frame"
+        );
+
+        cpu.cycles = super::VSYNC_PERIOD_CYCLES;
+        cpu.pace_present();
+        assert_eq!(
+            cpu.pending_sleep.take(),
+            Some(2 * super::VSYNC_PERIOD_CYCLES),
+            "the next frame did not wait a whole refresh"
+        );
     }
 
     #[test]

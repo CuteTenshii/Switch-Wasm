@@ -122,6 +122,8 @@ pub(crate) struct Process {
     pub(crate) manual_romfs: Option<Box<dyn switch_formats::source::ByteSource>>,
     /// Whether the shared buffer's pages are mapped at `SHARED_BUFFER_ADDR`.
     pub(crate) shared_buffer_mapped: bool,
+    /// The refresh this process's last present was paced to; see [`Cpu::pace_present`].
+    pub(crate) last_present_cycles: u64,
     /// Bytes `svcSetHeapSize` last granted, which `svcQueryMemory` reports as heap.
     pub(crate) heap_size: u64,
     /// Bytes the loaded modules span, `.bss` included, which count as used memory.
@@ -230,6 +232,7 @@ impl Process {
             romfs: None,
             manual_romfs: None,
             shared_buffer_mapped: false,
+            last_present_cycles: 0,
             heap_size: 0,
             image_size: 0,
             hid_shmem_addr: 0,
