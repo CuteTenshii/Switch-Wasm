@@ -321,11 +321,43 @@ impl Gpu {
             rect.x1 = rect.x1.min(cropped.width);
             rect.y1 = rect.y1.min(cropped.height);
         }
+        let cropped = self.corner_to_clear(cropped, rect);
         let clear = DepthClear {
             depth: depth.then(|| engine.clear_depth_value()),
             stencil: stencil.then(|| engine.clear_stencil_value() & 0xFF),
         };
         self.clear_on_device(None, Some((cropped, clear)), rect, ctx)
+    }
+
+    /// The corner of `surface` a small clear at its origin covers, when neither it nor a crop of
+    /// it is held: holding all of it would first upload it from guest memory, 3.7 MB for a
+    /// reduction pass's 8x8 or 1x1 clear of a 1280x720 depth surface. A clear of most of a
+    /// surface, as of a shadow map, holds it whole so later draws find it.
+    fn corner_to_clear(&self, surface: Target, rect: state::ScissorRect) -> Target {
+        let corner = rect.x0 == 0
+            && rect.y0 == 0
+            && rect.x1 > 0
+            && rect.y1 > 0
+            && u64::from(rect.x1) * u64::from(rect.y1) * 4
+                <= u64::from(surface.width) * u64::from(surface.height);
+        let kept = self.space.held.get(&surface.addr).is_some_and(|held| {
+            held.target == surface || crate::held::crop_of_each_other(&held.target, &surface)
+        }) || self
+            .space
+            .retired
+            .iter()
+            .any(|retired| retired.held.target == surface);
+        if !corner || kept {
+            return surface;
+        }
+        crate::crop_depth(
+            surface,
+            Some(Target {
+                width: rect.x1,
+                height: rect.y1,
+                ..surface
+            }),
+        )
     }
 
     /// The clear rectangle in texels: pixels scaled by the sample tile.
