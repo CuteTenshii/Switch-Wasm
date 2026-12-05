@@ -6523,19 +6523,16 @@ fn a_line_lights_the_same_pixels_on_both_renderers() {
     });
 }
 
-/// WebGPU draws lines a pixel wide and has no line loop, so those are the rasterizer's.
+/// WebGPU has no line loop, so that is the rasterizer's.
 #[test]
-fn a_wide_line_and_a_line_loop_fall_back_to_the_rasterizer() {
+fn a_line_loop_falls_back_to_the_rasterizer() {
     let Some((_serial, mut gpu)) = device() else {
         return;
     };
-    let wide = |h: &mut Harness| {
-        h.engine.regs.set(0x4ED, 3.0f32.to_bits());
-        lines(h, 1, &[((1.0, 3.5), [1.0; 4]), ((9.0, 3.5), [1.0; 4])]);
-    };
-    let looped = |h: &mut Harness| {
+    let build = |renderer: &mut dyn Renderer| {
+        let mut h = Harness::new();
         lines(
-            h,
+            &mut h,
             2,
             &[
                 ((1.0, 1.25), [1.0; 4]),
@@ -6543,21 +6540,41 @@ fn a_wide_line_and_a_line_loop_fall_back_to_the_rasterizer() {
                 ((6.25, 5.0), [1.0; 4]),
             ],
         );
+        h.draw_with(renderer).expect("the draw");
+        h.flush_with(renderer);
+        h.target()
     };
-    for set_up in [&wide as &dyn Fn(&mut Harness), &looped] {
-        let build = |renderer: &mut dyn Renderer| {
-            let mut h = Harness::new();
-            set_up(&mut h);
-            h.draw_with(renderer).expect("the draw");
-            h.flush_with(renderer);
-            h.target()
-        };
-        let want = build(&mut Software);
-        let before = gpu.fallbacks;
-        let got = build(&mut gpu);
-        assert_eq!(gpu.fallbacks, before + 1, "the device drew it");
-        assert_eq!(got, want);
-    }
+    let want = build(&mut Software);
+    let before = gpu.fallbacks;
+    let got = build(&mut gpu);
+    assert_eq!(gpu.fallbacks, before + 1, "the device drew it");
+    assert_eq!(got, want);
+}
+
+/// WebGPU draws lines a pixel wide, so the device draws a wider one at that width rather than
+/// falling back: the pixels the rasterizer lights for the same line one pixel wide.
+#[test]
+fn a_wide_line_draws_one_pixel_wide_on_the_device() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let build = |renderer: &mut dyn Renderer, width: f32| {
+        let mut h = Harness::new();
+        h.engine.regs.set(0x4ED, width.to_bits());
+        lines(&mut h, 1, &[((1.0, 3.5), [1.0; 4]), ((9.0, 3.5), [1.0; 4])]);
+        h.draw_with(renderer).expect("the draw");
+        h.flush_with(renderer);
+        h.target()
+    };
+    let want = build(&mut Software, 1.0);
+    let before = gpu.fallbacks;
+    let got = build(&mut gpu, 3.0);
+    assert_eq!(
+        gpu.fallbacks, before,
+        "it fell back: {:?}",
+        gpu.last_fallback
+    );
+    assert_eq!(got, want);
 }
 
 /// A one-pixel point and a triangle read the same `gl_PointCoord` on both renderers.
