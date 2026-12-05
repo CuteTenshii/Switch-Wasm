@@ -206,6 +206,8 @@ impl Cpu {
             Some(20) => self.write_ipc_response(tls, 0, &[], &[1u8], &[]),
             // IsAnyInternetRequestAccepted / IsAnyForegroundRequestAccepted.
             Some(21) | Some(22) => self.write_ipc_response(tls, 0, &[], &[1u8], &[]),
+            // ConfirmSystemAvailability: the link is up, so the system is available.
+            Some(33) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             _ => {
                 self.warn_no_implementation("nifm:general-service", cmd_id);
                 self.write_ipc_response(tls, 0, &[], &[], &[])
@@ -354,6 +356,18 @@ mod tests {
             word[..3],
             [1, 3, 4],
             "Wi-Fi, strength 3, Connected (not 2, which is still connecting)"
+        );
+    }
+
+    #[test]
+    fn the_system_is_confirmed_available() {
+        let mut cpu = request(false, 33, &[]);
+        cpu.register_service_handle(9, "nifm:general-service");
+        cpu.nifm_general_service_request(TLS, 9, Some(33)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+        assert!(
+            cpu.unimplemented_ipc.is_empty(),
+            "answered, not passed over"
         );
     }
 
