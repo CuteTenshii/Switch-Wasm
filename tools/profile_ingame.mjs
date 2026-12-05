@@ -250,8 +250,9 @@ if (darwin) {
   const shots = String(Math.round(record / TOP_INTERVAL_S) + 1);
   const top = spawn('top', ['-H', '-b', '-d', String(TOP_INTERVAL_S), '-n', shots, '-p', `${renderer},${gpu}`], { stdio: ['ignore', 'pipe', 'ignore'] });
   top.stdout.pipe(topFile);
-  const chains = callers ? ['--call-graph=fp'] : [];
-  const perf = spawnSync('perf', ['record', '-q', '-e', 'cpu-clock:u', ...chains, '-F', String(SAMPLE_HZ), '-p', String(renderer), '-o', data, '--', 'sleep', String(record)], { encoding: 'utf8' });
+  // At perf_event_paranoid 2 a `:u` event refuses call chains; `--user-callchains` keeps them user-only instead.
+  const [event, chains] = callers ? ['cpu-clock', ['--call-graph=fp', '--user-callchains']] : ['cpu-clock:u', []];
+  const perf = spawnSync('perf', ['record', '-q', '-e', event, ...chains, '-F', String(SAMPLE_HZ), '-p', String(renderer), '-o', data, '--', 'sleep', String(record)], { encoding: 'utf8' });
   profiled = perf.status === 0;
   if (!profiled) console.error(`perf failed: ${perf.stderr.trim()}`);
   await new Promise((done) => top.on('close', done));
