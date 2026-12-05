@@ -310,6 +310,10 @@ impl Cpu {
                 Some(321) => self.write_ipc_response(tls, 0, &[], &0u64.to_le_bytes(), &[]),
                 // SetNpadSystemExtStateEnabled: the pad always carries SystemExt.
                 Some(322) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+                // GetLastActiveUniquePad: id 0, which names no pad, since none has a unique id.
+                Some(323) => self.write_ipc_response(tls, 0, &[], &0u64.to_le_bytes(), &[]),
+                // IsButtonConfigStorage{Embedded,Full,Left,Right}Empty(slot): no button remap was ever saved.
+                Some(1255..=1258) => self.write_ipc_response(tls, 0, &[], &[1u8], &[]),
                 // Firmware update setup and teardown: no pad firmware to flash.
                 Some(1000) | Some(1120) | Some(1131) | Some(1135) => {
                     self.write_ipc_response(tls, 0, &[], &[], &[])
@@ -1125,6 +1129,28 @@ mod tests {
             cpu.mem.read_u32(TLS + 0x20).unwrap(),
             crate::cpu::supported_npad_style_set()
         );
+    }
+
+    #[test]
+    fn the_home_menu_finds_no_active_unique_pad_and_no_saved_button_config() {
+        let mut cpu = request(false, 323, &[]);
+        cpu.mem.write_u64(TLS + 0x20, u64::MAX).unwrap();
+        cpu.register_service_handle(9, "hid:sys");
+        cpu.hid_request(TLS, 9, Some(323)).unwrap();
+        assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "323 refused");
+        assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap(), 0, "a unique pad id");
+
+        for cmd in 1255..=1258 {
+            marshal(&mut cpu, false, cmd, &0u32.to_le_bytes());
+            cpu.mem.write_u8(TLS + 0x20, 0).unwrap();
+            cpu.hid_request(TLS, 9, Some(cmd)).unwrap();
+            assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "{cmd} refused");
+            assert_eq!(
+                cpu.mem.read_u8(TLS + 0x20).unwrap(),
+                1,
+                "{cmd}: storage empty"
+            );
+        }
     }
 
     #[test]
