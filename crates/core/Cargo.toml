@@ -23,5 +23,6 @@ workspace = true
 
 [dev-dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
+libc = "0.2"
 switch-formats = { path = "../formats", features = ["testing"] }
 switch-vp9 = { path = "../vp9", features = ["testing"] }

@@ -1230,6 +1230,7 @@ name = "switch-core"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "switch-arm",
  "switch-formats",
  "switch-h264",
@@ -1248,6 +1249,7 @@ name = "switch-gpu"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "pollster",
  "switch-arm",
  "switch-core",

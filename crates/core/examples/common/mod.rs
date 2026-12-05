@@ -37,6 +37,9 @@ pub struct Shared {
     /// Present as fast as the guest asks instead of pacing to 60 Hz.
     #[arg(long)]
     no_vsync_throttle: bool,
+    /// Write everything the tool prints, its output and its errors, to this file as it prints it.
+    #[arg(long, value_name = "FILE")]
+    log: Option<std::path::PathBuf>,
 }
 
 /// The flags of a tool that boots a container or an NRO through [`Program`] or [`Title`].
@@ -196,6 +199,9 @@ pub fn parse<C: Parser>(groups_of: impl FnOnce(&C) -> Flags) -> C {
     std::env::set_var("DISABLE_MANGOHUD", "1");
     let cli = C::parse();
     let flags = groups_of(&cli);
+    if let Some(path) = &flags.shared.log {
+        log_to(path);
+    }
     if trace_from_frame(&flags).is_none() {
         switch_core::trace::set_mask(&channels(&flags));
     }
@@ -206,6 +212,36 @@ pub fn parse<C: Parser>(groups_of: impl FnOnce(&C) -> Flags) -> C {
     }));
     FLAGS.set(flags).ok();
     cli
+}
+
+/// Point stdout and stderr at `path`, so what the core and the device print lands there too.
+#[cfg(unix)]
+fn log_to(path: &Path) {
+    use std::os::fd::AsRawFd;
+    let file = match fs::File::create(path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("cannot write {}: {e}", path.display());
+            std::process::exit(1)
+        }
+    };
+    for stream in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: both descriptors are open; dup2 swaps what `stream` refers to atomically.
+        if unsafe { libc::dup2(file.as_raw_fd(), stream) } < 0 {
+            eprintln!(
+                "cannot log to {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            std::process::exit(1)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn log_to(path: &Path) {
+    eprintln!("--log {}: only on Unix", path.display());
+    std::process::exit(1)
 }
 
 /// `--trace <channels>[@<frame>]`.
