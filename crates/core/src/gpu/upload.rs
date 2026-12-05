@@ -902,6 +902,35 @@ pub fn image_targets(
 /// One GOB, the block-linear unit rows are padded to.
 const GOB_BYTES: u64 = 512;
 
+/// A texture's slot and handle, with the TIC and TSC words its handle names: all
+/// [`describe_texture`] reads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DescriptorKey {
+    slot: TextureSlot,
+    handle: u32,
+    tic: [u64; 4],
+    tsc: [u64; 2],
+}
+
+/// Entries [`DESCRIBED`] holds before it starts over.
+const DESCRIBED_ENTRIES: usize = 4096;
+
+thread_local! {
+    /// Each texture as its descriptors decode, without its texels: draws bind the same few
+    /// textures over and over, and decoding them was a tenth of a draw.
+    static DESCRIBED: std::cell::RefCell<crate::IdMap<DescriptorKey, TextureUpload>> =
+        std::cell::RefCell::default();
+}
+
+/// The words of the descriptor at `at`; `None` where they are not all mapped.
+fn descriptor_words<const N: usize>(ctx: &ExecCtx, at: u64) -> Option<[u64; N]> {
+    let mut words = [0; N];
+    for (i, word) in words.iter_mut().enumerate() {
+        *word = ctx.read_u64(at + i as u64 * 8).ok()?;
+    }
+    Some(words)
+}
+
 /// Resolve a texture slot and copy it out. A `texs` immediate indexes the
 /// `TexCbIndex` constant bank for a bindless handle into the TIC/TSC pools.
 fn read_texture(
@@ -910,8 +939,56 @@ fn read_texture(
     slot: TextureSlot,
     cached: &mut dyn FnMut(&TextureKey) -> Cached,
 ) -> Result<TextureUpload> {
-    let stage = pools.stage;
     let handle = pools.handle(ctx, slot)?;
+    // Dumping and tracing a texture happen as it is decoded, so those decode it every time.
+    let memo = !crate::dump::wants(crate::dump::Artefact::Texture) && !texture::trace_textures();
+    let tic_at = pools.header_pool + u64::from(texture::image_id(handle)) * 32;
+    let tsc_at = pools.sampler_pool + u64::from(texture::sampler_id(handle)) * 32;
+    let key = match (descriptor_words(ctx, tic_at), descriptor_words(ctx, tsc_at)) {
+        (Some(tic), Some(tsc)) if memo => Some(DescriptorKey {
+            slot,
+            handle,
+            tic,
+            tsc,
+        }),
+        _ => None,
+    };
+    let found = key.and_then(|key| DESCRIBED.with(|memo| memo.borrow().get(&key).cloned()));
+    let mut upload = match found {
+        Some(upload) => upload,
+        None => {
+            let upload = describe_texture(pools, ctx, slot, handle)?;
+            if let Some(key) = key {
+                DESCRIBED.with(|memo| {
+                    let mut memo = memo.borrow_mut();
+                    if memo.len() >= DESCRIBED_ENTRIES {
+                        memo.clear();
+                    }
+                    memo.insert(key, upload.clone());
+                });
+            }
+            upload
+        }
+    };
+    upload.stage = pools.stage;
+    if let Texels::Unread(levels) = &upload.texels {
+        upload.texels = match cached(&upload.key) {
+            Cached::Bytes(bytes) => Texels::Read(bytes),
+            Cached::Defer => Texels::Unread(levels.clone()),
+            Cached::Read => Texels::Read(read_levels(ctx, levels)?),
+        };
+    }
+    Ok(upload)
+}
+
+/// The texture `handle` names, with its texels left [`Texels::Unread`]; a null image's are read.
+fn describe_texture(
+    pools: TexturePools<'_>,
+    ctx: &ExecCtx,
+    slot: TextureSlot,
+    handle: u32,
+) -> Result<TextureUpload> {
+    let stage = pools.stage;
     let Some(descriptors) =
         texture::read_descriptors(ctx, pools.header_pool, pools.sampler_pool, handle)?
     else {
@@ -988,11 +1065,7 @@ fn read_texture(
         })
         .collect();
     let levels: Vec<Texture> = std::iter::once(image).chain(chain).collect();
-    let texels = match cached(&key) {
-        Cached::Bytes(bytes) => Texels::Read(bytes),
-        Cached::Defer => Texels::Unread(levels),
-        Cached::Read => Texels::Read(read_levels(ctx, &levels)?),
-    };
+    let texels = Texels::Unread(levels);
     Ok(TextureUpload {
         stage,
         slot,
@@ -1644,6 +1717,46 @@ mod tests {
             read.read_texels(&ctx).unwrap().len(),
             "texels left unread know their length"
         );
+    }
+
+    #[test]
+    fn a_texture_read_again_follows_its_rewritten_descriptors() {
+        use crate::gpu::testing::{self as harness, Harness as Engine};
+        fn read(h: &mut Engine) -> TextureUpload {
+            let engine = &h.engine;
+            let bank = |bank: u8| engine.bound_constbuf(ShaderStage::Fragment, u32::from(bank));
+            let pools = TexturePools {
+                stage: ShaderStage::Fragment,
+                tex_cb_index: engine.tex_cb_index(),
+                header_pool: engine.tex_header_pool(),
+                sampler_pool: engine.tex_sampler_pool(),
+                bank: &bank,
+            };
+            let slot = TextureSlot::Bindless {
+                bank: harness::BINDLESS_HANDLE_BANK as u8,
+                offset: harness::BINDLESS_HANDLE_OFFSET as u16,
+            };
+            let ctx = ExecCtx {
+                mem: &h.mem,
+                vmm: &h.vmm,
+                as_id: h.as_id,
+                host1x: &mut h.host1x,
+                stats: &mut h.stats,
+                trace: false,
+            };
+            read_textures(pools, &ctx, &[slot], &mut |_| Cached::Read)
+                .unwrap()
+                .remove(0)
+        }
+        let mut h = Engine::new();
+        h.bindless_mip_texture(2, 0, 0, 0xfff);
+        let first = read(&mut h);
+        assert_eq!(read(&mut h), first);
+        assert_eq!(first.mips.len(), 1, "the sampler reads level 1");
+        h.bindless_mip_texture(0, 0, 0, 0xfff);
+        let rewritten = read(&mut h);
+        assert!(rewritten.mips.is_empty(), "the sampler reads no levels now");
+        assert_ne!(rewritten.sampler, first.sampler);
     }
 
     struct Harness {

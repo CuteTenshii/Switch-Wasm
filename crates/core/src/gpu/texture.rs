@@ -728,7 +728,7 @@ fn dump_texture(texture: &Texture, ctx: &ExecCtx) -> Result<()> {
 }
 
 /// `--trace tex`: print every TIC as it is parsed.
-fn trace_textures() -> bool {
+pub(crate) fn trace_textures() -> bool {
     crate::trace::enabled(crate::trace::Trace::Tex)
 }
 
