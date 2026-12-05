@@ -188,7 +188,7 @@ impl Gpu {
             None => {}
         }
         self.note_aliases(target);
-        if self.resurrect(target) {
+        if self.resurrect(target, true)? {
             return Ok(());
         }
         let texture = self.upload_target(target, ctx)?;
@@ -545,9 +545,15 @@ impl Gpu {
     /// every frame, and reading each back was most of what its frames waited on in a browser.
     /// Held again as the same surface, it comes back as it was ([`Gpu::resurrect`]); anything
     /// reading its memory sends it back first ([`Gpu::settle_retired_where`]), and so does a
-    /// few presents unused ([`Gpu::age_retired`]). One the guest wrote over, or held at two
-    /// sizes or through a companion, goes back at once.
+    /// few presents unused ([`Gpu::age_retired`]). One the guest wrote over, or held through a
+    /// companion, goes back at once. One held at two sizes is kept as one, as it would go back:
+    /// BotW's depth buffer, held beside a 16x1 crop, went back 3.7 MB at a time every other frame.
     pub(super) fn retire(&mut self, held: Held) {
+        let held = if held.overwritten.is_empty() && held.companion.is_none() {
+            self.merge_crop(held)
+        } else {
+            held
+        };
         if !held.overwritten.is_empty() || held.companion.is_some() || held.other.is_some() {
             self.ask_for(held);
             return;
@@ -561,20 +567,30 @@ impl Gpu {
         });
     }
 
-    /// Hold `target` again from the retired surface that was it, if one was kept.
-    pub(super) fn resurrect(&mut self, target: &Target) -> bool {
-        let Some(at) = self
-            .space
-            .retired
+    /// Hold `target` again from the retired surface that was it, or that it is a crop of or
+    /// holds as a crop, switched to its size with `keep_contents` as [`Gpu::switch_crop`] does.
+    /// Guest memory is stale under a retired surface, so a crop of one is never uploaded.
+    pub(super) fn resurrect(&mut self, target: &Target, keep_contents: bool) -> Result<bool> {
+        let retired = &self.space.retired;
+        let Some(at) = retired
             .iter()
             .position(|retired| retired.held.target == *target)
+            .or_else(|| {
+                retired
+                    .iter()
+                    .position(|retired| crop_of_each_other(&retired.held.target, target))
+            })
         else {
-            return false;
+            return Ok(false);
         };
         let retired = self.space.retired.remove(at);
         self.surfaces_resurrected += 1;
+        let exact = retired.held.target == *target;
         self.space.hold_surface(target.addr, retired.held);
-        true
+        if exact {
+            return Ok(true);
+        }
+        self.switch_crop(target, keep_contents)
     }
 
     /// Send back, oldest first, the retired surfaces whose memory `under` takes in.

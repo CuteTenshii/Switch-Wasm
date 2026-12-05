@@ -5726,6 +5726,97 @@ fn a_depth_surface_alternating_with_its_crop_stays_on_the_device_and_agrees() {
     assert_eq!(got.2, want.2, "depth");
 }
 
+/// A depth surface held at two sizes is retired as one, without a readback, and held again as
+/// its crop with what both sizes drew.
+#[test]
+fn a_depth_surface_held_at_two_sizes_is_retired_whole_and_held_again_as_its_crop() {
+    const COLOUR_ADDRESS_LOW: u32 = 0x201;
+    const COLOUR_PITCH: u32 = 0x202;
+    const NARROW_TARGET: u64 = 0x3000;
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let new = || {
+        let mut h = Harness::new();
+        h.depth_target(0x0203);
+        h.engine.regs.set(0x364, 0.75f32.to_bits());
+        h
+    };
+    let wide_then_narrow = |h: &mut Harness, renderer: &mut dyn Renderer| {
+        h.engine.regs.set(COLOUR_ADDRESS_LOW, h.base as u32);
+        h.engine.regs.set(COLOUR_PITCH, testing::TARGET_WIDTH * 4);
+        h.triangle([1.0, 0.0, 1.0, 1.0]);
+        h.clear_with(renderer, [true; 4]).expect("the clear");
+        h.clear_depth_with(renderer).expect("the depth clear");
+        h.draw_with(renderer).expect("the full draw");
+        h.engine
+            .regs
+            .set(COLOUR_ADDRESS_LOW, (h.base + NARROW_TARGET) as u32);
+        h.engine.regs.set(COLOUR_PITCH, testing::TARGET_WIDTH * 2);
+        h.triangle([0.0, 1.0, 0.0, 1.0]);
+        h.draw_with(renderer).expect("the cropped draw");
+    };
+    let narrow_again = |h: &mut Harness, renderer: &mut dyn Renderer| {
+        h.triangle([0.0, 0.0, 1.0, 1.0]);
+        h.draw_with(renderer).expect("the cropped draw again");
+        h.flush_with(renderer);
+        let narrow = h.base + NARROW_TARGET;
+        let narrow_row: Vec<u32> = {
+            let ctx = h.ctx();
+            (0..testing::TARGET_WIDTH / 2)
+                .map(|x| ctx.read_u32(narrow + u64::from(x) * 4).unwrap())
+                .collect()
+        };
+        h.engine.regs.set(COLOUR_ADDRESS_LOW, h.base as u32);
+        h.engine.regs.set(COLOUR_PITCH, testing::TARGET_WIDTH * 4);
+        (h.target(), narrow_row, h.depth())
+    };
+    let mut reference = new();
+    wide_then_narrow(&mut reference, &mut Software);
+    let want = narrow_again(&mut reference, &mut Software);
+
+    let before = gpu.fallbacks;
+    let mut h = new();
+    wide_then_narrow(&mut h, &mut gpu);
+    let (addr, narrow, wide) = gpu
+        .space
+        .held
+        .iter()
+        .find_map(|(addr, held)| held.other.as_ref().map(|o| (*addr, held.target, o.target)))
+        .expect("the depth surface held at two sizes");
+    assert!(
+        wide.width > narrow.width,
+        "{wide:?} is not wider than {narrow:?}"
+    );
+    let held = gpu.space.held.remove(&addr).expect("held");
+    let in_flight = gpu.space.pending.len();
+    gpu.retire(held);
+    assert_eq!(
+        gpu.space.pending.len(),
+        in_flight,
+        "retiring it read it back"
+    );
+    assert!(
+        gpu.space
+            .retired
+            .iter()
+            .any(|retired| retired.held.target == wide && retired.held.other.is_none()),
+        "not kept whole"
+    );
+    assert!(gpu.resurrect(&narrow, true).expect("held again"));
+    assert_eq!(gpu.space.held[&addr].target, narrow);
+    assert!(gpu.space.retired.is_empty());
+    let got = narrow_again(&mut h, &mut gpu);
+    assert_eq!(
+        gpu.fallbacks, before,
+        "the draw fell back: {:?}",
+        gpu.last_fallback
+    );
+    assert_eq!(got.0, want.0, "wide colour");
+    assert_eq!(got.1, want.1, "narrow colour");
+    assert_eq!(got.2, want.2, "depth");
+}
+
 #[test]
 fn a_draw_beside_a_depth_surface_larger_only_one_way_agrees() {
     let Some((_serial, mut gpu)) = device() else {

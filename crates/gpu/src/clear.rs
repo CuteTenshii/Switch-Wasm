@@ -394,7 +394,7 @@ impl Gpu {
         }
         self.note_aliases(target);
         // Its texels are about to be cleared, but its texture serves.
-        if self.resurrect(target) {
+        if self.resurrect(target, false)? {
             return Ok(());
         }
         let texture = self.blank_target(target)?;
