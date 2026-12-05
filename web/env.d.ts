@@ -68,6 +68,7 @@ declare module '@core/switch_wasm.js' {
   export function switch_force_software(on: boolean): void;
   export function switch_set_device_timing(mode: string): void;
   export function switch_set_post_filter(name: string): void;
+  export function switch_set_vsync(on: boolean): void;
   // Throws when `url` is not a WebSocket address.
   export function switch_net_connect(url: string): void;
   export function switch_net_disconnect(): void;

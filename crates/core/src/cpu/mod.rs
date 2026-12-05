@@ -128,7 +128,7 @@ pub struct Cpu {
     parked_jits: BTreeMap<u64, jit::Jit>,
     /// Whether [`Cpu::run`] uses the JIT; see [`Cpu::set_jit_enabled`].
     jit_enabled: bool,
-    /// Whether a blocking wait on vsync parks until the tick; see [`Cpu::set_vsync_throttle`].
+    /// Whether presents and blocking vsync waits park until the tick; see [`Cpu::set_vsync_throttle`].
     pub(crate) vsync_throttle: bool,
     /// Set by a service call that would block; acted on after the reply is written to the caller's X0.
     pub(crate) pending_yield: bool,

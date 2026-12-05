@@ -394,12 +394,14 @@
         <span class="section-title">Graphics</span>
       </summary>
       <div class="section-body">
-        <div class="panel-tools">
-          <label class="field" for="setting-anti-aliasing"><span class="field-label">Anti-aliasing</span>
-            <select id="setting-anti-aliasing" class="select">
-              <option value="off" selected>Off</option>
-              <option value="fxaa">FXAA</option>
-            </select></label>
+        <div class="settings-grid">
+          <label class="field-label" for="setting-anti-aliasing">Anti-aliasing</label>
+          <select id="setting-anti-aliasing" class="select">
+            <option value="off" selected>Off</option>
+            <option value="fxaa">FXAA</option>
+          </select>
+          <span class="field-label">VSync</span>
+          <label class="check"><input type="checkbox" id="setting-vsync" checked><span>Cap at 60 fps</span></label>
         </div>
         <p class="muted tiny">FXAA smooths jagged edges, and softens small text a little along with them.</p>
       </div>

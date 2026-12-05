@@ -456,6 +456,8 @@ export interface Commands {
   setDeviceTiming(mode: DeviceTimingMode): void;
   // Anti-alias frames the device draws onto the canvas, or show them as they are.
   setPostFilter(mode: PostFilterMode): void;
+  // Pace presents to the 60 Hz refresh, or let titles present as fast as they can.
+  setVsync(on: boolean): void;
   // Give the guest a network through the relay at `url`, or take it away.
   connectNetwork(url: string): void;
   disconnectNetwork(): void;

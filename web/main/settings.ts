@@ -26,6 +26,17 @@ antiAliasing.addEventListener('change', () => {
 // The core hands the filter to every device it installs, so the worker needs it only once.
 void whenReady().then(() => call('setPostFilter', postFilter(antiAliasing.value)));
 
+const vsyncSetting = remembered('vsync', () => true);
+const vsync = $<HTMLInputElement>('setting-vsync');
+vsync.checked = vsyncSetting.read();
+
+vsync.addEventListener('change', () => {
+  vsyncSetting.write(vsync.checked);
+  void whenReady().then(() => call('setVsync', vsync.checked));
+});
+
+void whenReady().then(() => call('setVsync', vsync.checked));
+
 const consoleName = $<HTMLInputElement>('setting-console-name');
 const language = $<HTMLSelectElement>('setting-language');
 const region = $<HTMLSelectElement>('setting-region');

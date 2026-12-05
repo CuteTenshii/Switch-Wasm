@@ -56,6 +56,12 @@ pub fn switch_set_post_filter(name: &str) {
     session().cpu.nv.gpu.set_post_filter(filter);
 }
 
+/// Pace presents to the 60 Hz refresh (on), or let titles present as fast as they can (off).
+#[wasm_bindgen]
+pub fn switch_set_vsync(on: bool) {
+    session().cpu.set_vsync_throttle(on);
+}
+
 /// Set the battery level `psm` reports.
 #[wasm_bindgen]
 pub fn switch_set_battery(percent: u32, charging: bool) {

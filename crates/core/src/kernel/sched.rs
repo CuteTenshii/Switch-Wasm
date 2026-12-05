@@ -50,6 +50,9 @@ impl Cpu {
     /// Takes effect after the reply is written; see [`Cpu::pending_sleep`].
     /// Each process paces its own layer, so an applet drawn over another does not halve both.
     pub(crate) fn pace_present(&mut self) {
+        if !self.vsync_throttle {
+            return;
+        }
         let cycles = self.cycles;
         let last = &mut self.process_mut().last_present_cycles;
         let tick = last.wrapping_add(VSYNC_PERIOD_CYCLES);
@@ -163,7 +166,8 @@ impl Cpu {
         self.reschedule();
     }
 
-    /// Off answers a blocking vsync wait at once instead of parking until the tick.
+    /// Vsync: off lets a title present as fast as it can, instead of parking each present
+    /// and each blocking vsync wait until the next 60 Hz refresh.
     pub fn set_vsync_throttle(&mut self, on: bool) {
         self.vsync_throttle = on;
     }
@@ -463,6 +467,19 @@ mod tests {
             Some(2 * super::VSYNC_PERIOD_CYCLES),
             "the next frame did not wait a whole refresh"
         );
+    }
+
+    #[test]
+    fn with_vsync_off_a_present_does_not_wait() {
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        cpu.set_vsync_throttle(false);
+        cpu.cycles = 1_000;
+
+        cpu.pace_present();
+        cpu.pace_present();
+
+        assert_eq!(cpu.pending_sleep, None, "a present waited with vsync off");
     }
 
     #[test]
