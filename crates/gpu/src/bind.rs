@@ -1255,7 +1255,8 @@ impl Gpu {
                     self.draw_shadow_corner(texture, *layer, surface)?;
                 }
                 HeldLayer::UnormDepth(surface) => {
-                    unorm_depths.push(self.depth_to_colour(surface, texture.format()));
+                    let nth = unorm_depths.len();
+                    unorm_depths.push(self.depth_to_colour(surface, texture.format(), nth));
                 }
                 _ => {}
             }
@@ -1287,7 +1288,6 @@ impl Gpu {
                 HeldLayer::UnormDepth(_) => {
                     let colour = unorm_depths.next().expect("drawn above");
                     encoder.copy_texture_to_texture(colour.as_image_copy(), into, extent);
-                    self.scratch.push(Scratch::Texture(colour));
                 }
                 HeldLayer::Remapped(surface, target) => {
                     self.remap_held(&mut encoder, texture, upload, *layer, surface, target)?;
@@ -1302,12 +1302,7 @@ impl Gpu {
                     // Four bytes a texel, rows padded for a texture-buffer copy.
                     let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
                         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-                    let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("held depth"),
-                        size: u64::from(row) * u64::from(height),
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    });
+                    let staging = self.depth_staging(u64::from(row) * u64::from(height));
                     let layout = wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(row),
@@ -1338,7 +1333,6 @@ impl Gpu {
                         into,
                         extent,
                     );
-                    self.scratch.push(Scratch::Buffer(staging));
                 }
             }
         }
@@ -1809,29 +1803,44 @@ impl Gpu {
         &mut self,
         surface: &wgpu::Texture,
         format: wgpu::TextureFormat,
+        nth: usize,
     ) -> wgpu::Texture {
-        let colour = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("held depth as colour"),
-            size: wgpu::Extent3d {
-                width: surface.width(),
-                height: surface.height(),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let key = (surface.width(), surface.height(), format, nth);
+        let colour = match self.depth_colours.get(&key) {
+            Some(colour) => colour.clone(),
+            None => {
+                let colour = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("held depth as colour"),
+                    size: wgpu::Extent3d {
+                        width: key.0,
+                        height: key.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                if self.depth_colours.len() >= crate::MAX_DEPTH_SCRATCH {
+                    for (_, old) in self.depth_colours.drain() {
+                        self.scratch.push(Scratch::Texture(old));
+                    }
+                }
+                self.depth_colours.insert(key, colour.clone());
+                colour
+            }
+        };
         let pipeline = self.depth_reader(format);
         let depth = surface.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::DepthOnly,
             ..Default::default()
         });
+        let layout = self.first_group_layout(&pipeline);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("held depth as colour"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&depth),
@@ -1867,6 +1876,28 @@ impl Gpu {
         }
         self.submit_with_batch(encoder);
         colour
+    }
+
+    /// A buffer of `size` bytes a held depth surface is copied through, kept for the next copy
+    /// of that size: copies through it run in order, and making and destroying one for each
+    /// stalled the browser's GPU process.
+    fn depth_staging(&mut self, size: u64) -> wgpu::Buffer {
+        if let Some(buffer) = self.depth_staging.get(&size) {
+            return buffer.clone();
+        }
+        if self.depth_staging.len() >= crate::MAX_DEPTH_SCRATCH {
+            for (_, old) in self.depth_staging.drain() {
+                self.scratch.push(Scratch::Buffer(old));
+            }
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("held depth"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.depth_staging.insert(size, buffer.clone());
+        buffer
     }
 
     /// The pipeline of [`Gpu::depth_to_colour`], built once per colour format.

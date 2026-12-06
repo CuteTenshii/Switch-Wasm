@@ -378,7 +378,7 @@ impl Gpu {
     /// Draw the part of one depth texture that fits into the top left of another.
     fn copy_depth(&mut self, from: &wgpu::Texture, to: &wgpu::Texture) {
         let pipeline = self.depth_loader(to.format());
-        let layout = pipeline.get_bind_group_layout(0);
+        let layout = self.first_group_layout(&pipeline);
         let source = from.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::DepthOnly,
             ..Default::default()
@@ -856,7 +856,7 @@ impl Gpu {
             ..Default::default()
         };
         let pipeline = self.depth_loader(format);
-        let layout = pipeline.get_bind_group_layout(0);
+        let layout = self.first_group_layout(&pipeline);
         // A held depth surface standing in for the staging image is read through its depth.
         let view = staging.create_view(&wgpu::TextureViewDescriptor {
             aspect: match staging.format().has_depth_aspect() {
@@ -993,6 +993,21 @@ impl Gpu {
             })
             .collect();
         self.stencil_copiers.clone()
+    }
+
+    /// `pipeline`'s first bind group layout, asked of the device once: each ask is a call into
+    /// the browser's GPU process, and the backend's own passes run hundreds of times a frame.
+    pub(super) fn first_group_layout(
+        &mut self,
+        pipeline: &wgpu::RenderPipeline,
+    ) -> wgpu::BindGroupLayout {
+        if let Some(layout) = self.first_group_layouts.get(pipeline) {
+            return layout.clone();
+        }
+        let layout = pipeline.get_bind_group_layout(0);
+        self.first_group_layouts
+            .insert(pipeline.clone(), layout.clone());
+        layout
     }
 
     /// The depth loader for this format, built once.

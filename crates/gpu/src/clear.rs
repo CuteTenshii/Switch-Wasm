@@ -4,8 +4,8 @@ use crate::builtin::CLEAR_RECT_WGSL;
 use crate::convert::{
     depth_texture_format, held_attachment_format, quantize_unorm16, write_mask, Widen,
 };
-use crate::readback::Held;
-use crate::{ClearKey, Gpu, PendingClear};
+use crate::readback::{Held, Scratch};
+use crate::{ClearKey, Gpu, PendingClear, MAX_CLEAR_GROUPS};
 use switch_core::gpu::engine::threed::Engine3D;
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::pipeline::{self as state};
@@ -166,35 +166,20 @@ impl Gpu {
             write_mask: color.map_or([true; 4], |(_, _, channels)| channels),
         };
         // Only a partial clear needs its value in a uniform.
-        let uniform = (!whole).then(|| {
+        let (pipeline, group) = if whole {
+            (None, None)
+        } else {
             let [r, g, b, a] = color.map_or([0.0; 4], |(_, colour, _)| colour);
             let depth_value = depth.and_then(|(_, clear)| clear.depth).unwrap_or(0.0);
-            let mut bytes = Vec::new();
-            for value in [r, g, b, a, depth_value] {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
             // A uniform binding is a multiple of sixteen bytes.
-            bytes.resize(32, 0);
-            self.buffer("clear", &bytes, wgpu::BufferUsages::UNIFORM)
-        });
-        let pipeline = match &uniform {
-            Some(_) => Some(self.clear_pipeline(key)?),
-            None => None,
+            let mut value = [0u8; 32];
+            for (part, out) in [r, g, b, a, depth_value].iter().zip(value.chunks_mut(4)) {
+                out.copy_from_slice(&part.to_le_bytes());
+            }
+            let pipeline = self.clear_pipeline(key)?;
+            let group = self.clear_group(key, &pipeline, value);
+            (Some(pipeline), Some(group))
         };
-        let group = pipeline
-            .as_ref()
-            .zip(uniform.as_ref())
-            .map(|(pipeline, buffer)| {
-                let layout = pipeline.get_bind_group_layout(0);
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clear"),
-                    layout: &layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    }],
-                })
-            });
 
         let mut encoder = self.take_batch();
         {
@@ -446,6 +431,39 @@ impl Gpu {
             usage,
             view_formats: &[],
         }))
+    }
+
+    /// The bind group handing `pipeline` the clear value `value`, built once for each value:
+    /// a title clears to the same few values every frame, and making and destroying a buffer
+    /// for each clear stalled the browser's GPU process.
+    fn clear_group(
+        &mut self,
+        key: ClearKey,
+        pipeline: &wgpu::RenderPipeline,
+        value: [u8; 32],
+    ) -> wgpu::BindGroup {
+        if let Some((_, group)) = self.clear_groups.get(&(key, value)) {
+            return group.clone();
+        }
+        if self.clear_groups.len() >= MAX_CLEAR_GROUPS {
+            // Recorded clears may still bind them, so they go when the scratch does.
+            for (_, (buffer, _)) in self.clear_groups.drain() {
+                self.scratch.push(Scratch::Buffer(buffer));
+            }
+        }
+        let buffer = self.kept_buffer("clear", &value, wgpu::BufferUsages::UNIFORM);
+        let layout = self.first_group_layout(pipeline);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clear"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        self.clear_groups
+            .insert((key, value), (buffer, group.clone()));
+        group
     }
 
     /// The rectangle clear pipeline for these formats, built once. See [`CLEAR_RECT_WGSL`].

@@ -961,6 +961,13 @@ pub struct Gpu {
     group_layouts: switch_core::IdMap<Vec<wgpu::BindGroupLayoutEntry>, wgpu::BindGroupLayout>,
     /// Depth upload pipelines by depth format. See [`LOAD_DEPTH_WGSL`].
     depth_loaders: switch_core::IdMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// Kept for the next held depth copy of their size. See [`Gpu::depth_staging`].
+    depth_staging: switch_core::IdMap<u64, wgpu::Buffer>,
+    /// The backend's own pipelines' first bind group layouts. See [`Gpu::first_group_layout`].
+    first_group_layouts: std::collections::HashMap<wgpu::RenderPipeline, wgpu::BindGroupLayout>,
+    /// [`Gpu::depth_to_colour`]'s targets by size, format and place among one draw's layers,
+    /// which are all drawn before any is copied.
+    depth_colours: switch_core::IdMap<(u32, u32, wgpu::TextureFormat, usize), wgpu::Texture>,
     /// See [`builtin::COPY_STENCIL_WGSL`]: the clearing draw, then one a bit.
     stencil_copiers: Vec<wgpu::RenderPipeline>,
     /// Depth to colour pipelines by colour format. See [`builtin::DEPTH_TO_COLOUR_WGSL`].
@@ -970,6 +977,8 @@ pub struct Gpu {
     remap_held: Option<wgpu::ComputePipeline>,
     /// Rectangle clear pipelines. See [`CLEAR_RECT_WGSL`].
     clear_pipelines: switch_core::IdMap<ClearKey, wgpu::RenderPipeline>,
+    /// Each partial clear value's uniform and bind group. See [`Gpu::clear_group`].
+    clear_groups: switch_core::IdMap<(ClearKey, [u8; 32]), (wgpu::Buffer, wgpu::BindGroup)>,
     /// 2D blit pipelines, by target format and entry point.
     blit_pipelines: switch_core::IdMap<(wgpu::TextureFormat, &'static str), wgpu::RenderPipeline>,
     /// The canvas, once the page has handed one over. See [`Gpu::set_screen`].
@@ -1334,6 +1343,12 @@ struct CachedBinding {
 
 /// Bind groups kept before the cache starts over.
 const MAX_BIND_GROUPS: usize = 2048;
+
+/// Depth copy buffers and targets kept before they start over.
+const MAX_DEPTH_SCRATCH: usize = 32;
+
+/// Partial clear values kept before [`Gpu::clear_group`] starts over.
+const MAX_CLEAR_GROUPS: usize = 256;
 
 /// What a sampler is made of, and so what one is cached by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
