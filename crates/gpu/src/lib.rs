@@ -852,10 +852,20 @@ struct Input {
     pages: Vec<u32>,
 }
 
-/// The constants draws place, kept across submits; a draw's are at most 18 banks of 64 KiB.
+/// The constant arena's tables, one per stage a draw binds unless an earlier one matches, each
+/// at a dynamic offset. Below the banks, so every bank is ahead of whichever table is bound.
+const CONSTANT_TABLES_BYTES: u64 = 4 << 20;
+/// The constant arena's banks, kept across submits; a draw's are at most 18 banks of 64 KiB.
 /// It holds a frame's: a title's draws place about 10 MiB of them a frame, and at
 /// 8 MiB the arena started over before any came round again.
-const CONSTANT_ARENA_BYTES: u64 = 64 << 20;
+const CONSTANT_BANKS_BYTES: u64 = 56 << 20;
+/// What a stage binds from its table's offset: every bank lies within it from any table.
+const CONSTANT_BINDING_BYTES: u64 = CONSTANT_TABLES_BYTES + CONSTANT_BANKS_BYTES;
+/// The arena: the tables, the banks, and room past them for a binding from the last table.
+const CONSTANT_ARENA_BYTES: u64 = CONSTANT_BINDING_BYTES + CONSTANT_TABLES_BYTES;
+/// A table: each bank's start and length in words, the start counted from the table.
+const TABLE_WORDS: usize = switch_shader::wgsl::CONSTANT_BANKS as usize * 2;
+const TABLE_BYTES: u64 = TABLE_WORDS as u64 * 4;
 
 /// Past this, every shared vertex and index buffer is dropped. It holds a frame's: a
 /// title's draws fetch about 150 MiB of them a frame, and at 64 MiB every frame
@@ -1012,14 +1022,22 @@ pub struct Gpu {
     /// Every draw's constants, at the dynamic offsets their bind groups are set with, so a
     /// changed constant changes no bind group. See [`Gpu::stage_constants`].
     constant_arena: Option<wgpu::Buffer>,
-    /// What the arena holds from its start, and how much of that is written to it already.
-    constant_staging: Vec<u8>,
-    constants_flushed: usize,
-    /// Where each stage's last constants placed are, and the size they are bound at.
-    last_constants: [Option<(u32, u64)>; 2],
-    /// Where the arena holds each run of constants placed since it last started over, by
-    /// `bytes_fingerprint`; a hit is checked against `constant_staging`.
-    placed_constants: switch_core::IdMap<u64, u32>,
+    /// What the arena's tables and banks hold from their starts, and how much of each is
+    /// written to it already.
+    constant_tables: Vec<u8>,
+    constant_banks: Vec<u8>,
+    tables_flushed: usize,
+    banks_flushed: usize,
+    /// Each stage's last table, and where each of its banks was last placed in the banks.
+    last_tables: [Option<u32>; 2],
+    last_banks: [[Option<u32>; switch_shader::wgsl::CONSTANT_BANKS as usize]; 2],
+    /// Where the arena holds each table and bank placed since it last started over, by
+    /// `bytes_fingerprint`; a hit is checked against what is staged.
+    placed_tables: switch_core::IdMap<u64, u32>,
+    placed_banks: switch_core::IdMap<u64, u32>,
+    /// Constant bytes placed in the arena, and those a draw found there already.
+    constants_placed: u64,
+    constants_reused: u64,
     /// Whether a draw placed constants and is not recorded yet, so a submit in between must
     /// not start the arena over.
     constants_unrecorded: bool,
@@ -1200,7 +1218,8 @@ impl Drop for Gpu {
         eprintln!(
             "[gpu] read {:.1} MiB of textures, {:.1} MiB of vertices, {:.1} MiB of constants, \
              {:.1} MiB of indices; {} texture reads served from cache, {} not; {} vertex and \
-             index buffers uploaded, {} reused",
+             index buffers uploaded, {} reused; {:.1} MiB of constant banks placed, {:.1} MiB \
+             found placed already",
             mib(u.textures),
             mib(u.vertex),
             mib(u.constants),
@@ -1209,6 +1228,8 @@ impl Drop for Gpu {
             self.texture_misses,
             self.buffers_uploaded,
             self.buffers_reused,
+            mib(self.constants_placed),
+            mib(self.constants_reused),
         );
         let mut splits: Vec<(&String, &u64)> = self.pass_splits.iter().collect();
         splits.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
@@ -1893,6 +1914,8 @@ impl Renderer for Gpu {
                 .field("constants", self.uploaded.constants)
                 .field("index", self.uploaded.index);
         });
+        out.field("constantsPlaced", self.constants_placed)
+            .field("constantsReused", self.constants_reused);
         // Deswizzled bytes kept in the WebAssembly heap, and textures held on the device.
         out.field("textureCacheBytes", self.cached_bytes)
             .field("deviceTextureBytes", self.gpu_texture_bytes);

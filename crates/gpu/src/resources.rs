@@ -3,12 +3,13 @@
 use crate::bind::{bytes_fingerprint, same_bytes};
 use crate::readback::Scratch;
 use crate::{
-    Gpu, Input, InputKey, CONSTANT_ARENA_BYTES, INPUT_CACHE_BYTES, PAGE_BITS, POOL_ALIGN,
-    SHARED_BUFFER_BYTES, TEXTURE_CACHE_BYTES,
+    Gpu, Input, InputKey, CONSTANT_ARENA_BYTES, CONSTANT_BANKS_BYTES, CONSTANT_BINDING_BYTES,
+    CONSTANT_TABLES_BYTES, INPUT_CACHE_BYTES, PAGE_BITS, POOL_ALIGN, SHARED_BUFFER_BYTES,
+    TABLE_BYTES, TABLE_WORDS, TEXTURE_CACHE_BYTES,
 };
 use switch_core::gpu::exec::ExecCtx;
 use switch_core::gpu::renderer::Software;
-use switch_core::gpu::upload::{TextureKey, TextureUpload};
+use switch_core::gpu::upload::{ConstantUpload, TextureKey, TextureUpload};
 use switch_shader::wgsl::{self, Layout, Stage, Translation};
 
 /// Bounds [`Gpu::views`]; a title's draws bind far fewer textures.
@@ -470,46 +471,33 @@ impl Gpu {
             .clone()
     }
 
-    /// Place a stage's packed constants in the arena (`stage` 0 for vertex, 1 for fragment),
-    /// answering the dynamic offset and the size to bind; `None` when they could never fit. The
-    /// size is rounded up to a power of two so that bind groups repeat: `cbRead` bounds each
-    /// bank by the table, never by the binding.
-    pub(super) fn stage_constants(&mut self, stage: usize, bytes: &[u8]) -> Option<(u32, u64)> {
-        let size = (bytes.len() as u64).next_power_of_two().max(256);
-        if size > CONSTANT_ARENA_BYTES {
+    /// Place a stage's constant banks in the arena (`stage` 0 for vertex, 1 for fragment) with
+    /// the table `cbRead` indexes them by, answering the table's dynamic offset and the size to
+    /// bind; `None` when they could never fit. Each bank is placed once and found again by its
+    /// bytes, so a draw that changes one bank places that bank and a table, not every bank.
+    pub(super) fn stage_constants(
+        &mut self,
+        stage: usize,
+        banks: &[&ConstantUpload],
+    ) -> Option<(u32, u64)> {
+        let in_table = |bank: &&&ConstantUpload| bank.bank < wgsl::CONSTANT_BANKS;
+        let wanted: u64 = banks
+            .iter()
+            .filter(in_table)
+            .map(|bank| (bank.bytes.len() & !3) as u64)
+            .sum();
+        if wanted > CONSTANT_BANKS_BYTES {
             return None;
         }
         // Whether this draw placed constants already, which the arena must keep until it is
         // recorded and submitted.
         let placed_already = self.constants_unrecorded;
         self.constants_unrecorded = true;
-        // Instances of one draw usually repeat their constants, and the same offset lets the
-        // next instance widen the draw call before it.
-        let placed_at = |staging: &[u8], offset: u32| {
-            let at = offset as usize;
-            staging
-                .get(at..at + bytes.len())
-                .is_some_and(|held| same_bytes(held, bytes))
-        };
-        if let Some((offset, last_size)) = self.last_constants[stage] {
-            if last_size == size && placed_at(&self.constant_staging, offset) {
-                return Some((offset, size));
-            }
-        }
-        // Frames repeat their constants: a title's draws placed 3.9 GiB of them, 97%
-        // the same bytes placed before. The arena keeps them across submits, found by content.
-        let print = bytes_fingerprint(bytes);
-        if let Some(&offset) = self.placed_constants.get(&print) {
-            if u64::from(offset) + size <= CONSTANT_ARENA_BYTES
-                && placed_at(&self.constant_staging, offset)
-            {
-                self.last_constants[stage] = Some((offset, size));
-                return Some((offset, size));
-            }
-        }
         let align = u64::from(self.device_limits.min_storage_buffer_offset_alignment);
-        let mut offset = (self.constant_staging.len() as u64).next_multiple_of(align);
-        if offset + size > CONSTANT_ARENA_BYTES {
+        let table_end = (self.constant_tables.len() as u64).next_multiple_of(align) + TABLE_BYTES;
+        if table_end > CONSTANT_TABLES_BYTES
+            || self.constant_banks.len() as u64 + wanted > CONSTANT_BANKS_BYTES
+        {
             // Starting over would let later draws overwrite what this one placed first.
             if placed_already {
                 return None;
@@ -518,32 +506,140 @@ impl Gpu {
             self.constants_unrecorded = false;
             self.submit_batch();
             self.constants_unrecorded = true;
-            self.constant_staging.clear();
-            self.constants_flushed = 0;
-            self.placed_constants.clear();
-            self.last_constants = [None; 2];
-            offset = 0;
+            self.start_constants_over();
         }
-        self.constant_staging.resize(offset as usize, 0);
-        self.constant_staging.extend_from_slice(bytes);
-        // Writes to the queue take whole words.
-        let words = self.constant_staging.len().next_multiple_of(4);
-        self.constant_staging.resize(words, 0);
-        self.last_constants[stage] = Some((offset as u32, size));
-        self.placed_constants.insert(print, offset as u32);
-        Some((offset as u32, size))
+        // Each bank's place and length in words, from the start of the banks.
+        let mut placed = [0u32; TABLE_WORDS];
+        for bank in banks.iter().filter(in_table) {
+            let bytes = &bank.bytes[..bank.bytes.len() & !3];
+            if bytes.is_empty() {
+                continue;
+            }
+            let at = self.place_bank(stage, bank.bank as usize, bytes);
+            let slot = bank.bank as usize * 2;
+            placed[slot] = at / 4;
+            placed[slot + 1] = (bytes.len() / 4) as u32;
+        }
+        Some((self.place_table(stage, &placed), CONSTANT_BINDING_BYTES))
+    }
+
+    /// Where the banks hold `bytes`, placing them there unless they already are.
+    fn place_bank(&mut self, stage: usize, bank: usize, bytes: &[u8]) -> u32 {
+        let held = |banks: &[u8], at: u32| {
+            let at = at as usize;
+            banks
+                .get(at..at + bytes.len())
+                .is_some_and(|held| same_bytes(held, bytes))
+        };
+        let len = bytes.len() as u64;
+        if let Some(at) = self.last_banks[stage][bank].filter(|&at| held(&self.constant_banks, at))
+        {
+            self.constants_reused += len;
+            return at;
+        }
+        let print = bytes_fingerprint(bytes);
+        if let Some(&at) = self
+            .placed_banks
+            .get(&print)
+            .filter(|&&at| held(&self.constant_banks, at))
+        {
+            self.last_banks[stage][bank] = Some(at);
+            self.constants_reused += len;
+            return at;
+        }
+        let at = self.constant_banks.len() as u32;
+        self.constant_banks.extend_from_slice(bytes);
+        self.last_banks[stage][bank] = Some(at);
+        self.placed_banks.insert(print, at);
+        self.constants_placed += len;
+        at
+    }
+
+    /// The offset of a table pointing at the banks `placed` names, placing one unless an
+    /// earlier draw's points at the same. Instances of one draw usually repeat their constants,
+    /// and the same offset lets the next instance widen the draw call before it.
+    fn place_table(&mut self, stage: usize, placed: &[u32; TABLE_WORDS]) -> u32 {
+        // `cbRead` counts each bank's start in words from the table, which sits below every bank.
+        let table_at = |offset: u32| {
+            let mut table = [0u8; TABLE_BYTES as usize];
+            let below = (CONSTANT_TABLES_BYTES as u32 - offset) / 4;
+            for (pair, out) in placed.chunks(2).zip(table.chunks_mut(8)) {
+                if pair[1] == 0 {
+                    continue;
+                }
+                out[..4].copy_from_slice(&(below + pair[0]).to_le_bytes());
+                out[4..].copy_from_slice(&pair[1].to_le_bytes());
+            }
+            table
+        };
+        let held = |tables: &[u8], offset: u32| {
+            let at = offset as usize;
+            tables
+                .get(at..at + TABLE_BYTES as usize)
+                .is_some_and(|held| held == table_at(offset))
+        };
+        if let Some(offset) = self.last_tables[stage].filter(|&at| held(&self.constant_tables, at))
+        {
+            return offset;
+        }
+        let mut words = [0u8; TABLE_BYTES as usize];
+        for (word, out) in placed.iter().zip(words.chunks_mut(4)) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        let print = bytes_fingerprint(&words);
+        if let Some(&offset) = self
+            .placed_tables
+            .get(&print)
+            .filter(|&&at| held(&self.constant_tables, at))
+        {
+            self.last_tables[stage] = Some(offset);
+            return offset;
+        }
+        let align = self.device_limits.min_storage_buffer_offset_alignment as usize;
+        let offset = self.constant_tables.len().next_multiple_of(align);
+        self.constant_tables.resize(offset, 0);
+        self.constant_tables
+            .extend_from_slice(&table_at(offset as u32));
+        let offset = offset as u32;
+        self.last_tables[stage] = Some(offset);
+        self.placed_tables.insert(print, offset);
+        offset
+    }
+
+    /// Forget everything placed in the arena, once every draw that reads it is submitted.
+    fn start_constants_over(&mut self) {
+        self.constant_tables.clear();
+        self.constant_banks.clear();
+        self.tables_flushed = 0;
+        self.banks_flushed = 0;
+        self.placed_tables.clear();
+        self.placed_banks.clear();
+        self.last_tables = [None; 2];
+        self.last_banks = [[None; wgsl::CONSTANT_BANKS as usize]; 2];
     }
 
     /// Write what was placed in the arena since the last submit, ahead of the next one. Only
     /// new bytes are written: draws recorded but not yet submitted still read the older ones.
     fn flush_constants(&mut self) {
-        let from = self.constants_flushed;
-        if self.constant_staging.len() > from {
-            if let Some(arena) = &self.constant_arena {
+        let Some(arena) = &self.constant_arena else {
+            self.tables_flushed = self.constant_tables.len();
+            self.banks_flushed = self.constant_banks.len();
+            return;
+        };
+        for (staged, flushed, base) in [
+            (&self.constant_tables, &mut self.tables_flushed, 0),
+            (
+                &self.constant_banks,
+                &mut self.banks_flushed,
+                CONSTANT_TABLES_BYTES,
+            ),
+        ] {
+            let from = *flushed;
+            if staged.len() > from {
                 self.queue
-                    .write_buffer(arena, from as u64, &self.constant_staging[from..]);
+                    .write_buffer(arena, base + from as u64, &staged[from..]);
+                *flushed = staged.len();
             }
-            self.constants_flushed = self.constant_staging.len();
         }
     }
 

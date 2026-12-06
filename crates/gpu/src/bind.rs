@@ -220,19 +220,9 @@ impl Gpu {
                 .zip(&p.constant_patches)
                 .filter(|(c, _)| c.stage == stage)
                 .unzip();
-            let (packed, offsets) = pack_banks_at(banks.into_iter());
-            for (offset, patches) in offsets.into_iter().zip(patches) {
-                let Some(offset) = offset else {
-                    continue;
-                };
-                constant_patches.extend(patches.iter().map(|patch| Patch {
-                    to: patch.to + offset,
-                    ..patch.clone()
-                }));
-            }
-            // The copies land in it, so it is this draw's alone.
-            let staged = if constant_patches.is_empty() {
-                self.stage_constants(usize::from(stage != ShaderStage::VertexB), &packed)
+            // Copies of what compute wrote land in it, so then it is this draw's alone.
+            let staged = if patches.iter().all(|patches| patches.is_empty()) {
+                self.stage_constants(usize::from(stage != ShaderStage::VertexB), &banks)
             } else {
                 None
             };
@@ -240,6 +230,16 @@ impl Gpu {
                 Some((offset, size)) => (self.constant_arena(), offset, size),
                 None => {
                     persistent = false;
+                    let (packed, offsets) = pack_banks_at(banks.into_iter());
+                    for (offset, patches) in offsets.into_iter().zip(patches) {
+                        let Some(offset) = offset else {
+                            continue;
+                        };
+                        constant_patches.extend(patches.iter().map(|patch| Patch {
+                            to: patch.to + offset,
+                            ..patch.clone()
+                        }));
+                    }
                     let buffer = self.buffer("constants", &packed, wgpu::BufferUsages::STORAGE);
                     let size = buffer.size();
                     if !constant_patches.is_empty() {

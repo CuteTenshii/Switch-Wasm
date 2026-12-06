@@ -1,6 +1,9 @@
 //! Backend tests.
 
+use crate::{Gpu, CONSTANT_TABLES_BYTES};
+use switch_core::gpu::engine::threed::ShaderStage;
 use switch_core::gpu::testing::Harness;
+use switch_core::gpu::upload::ConstantUpload;
 
 /// The one device every test shares, since opening one takes most of a test's time.
 static SHARED: std::sync::OnceLock<
@@ -3157,33 +3160,108 @@ fn a_draw_into_the_layer_set_rt_layer_picks_lands_there_on_the_device() {
     assert_eq!(ctx.read_u32(rt.addr).unwrap(), 0);
 }
 
-/// Constants placed before a submit are found again after it by their bytes, whichever stage
-/// places them, and bytes that differ anywhere are placed anew.
+/// A stage's banks of bytes, as a draw uploads them.
+fn banks(stage: ShaderStage, banks: &[(u32, &[u8])]) -> Vec<ConstantUpload> {
+    banks
+        .iter()
+        .map(|&(bank, bytes)| ConstantUpload {
+            stage,
+            bank,
+            bytes: bytes.to_vec(),
+        })
+        .collect()
+}
+
+/// What a shader bound at `offset` reads as `bank`'s word `word`, as `cbRead` does: the table
+/// at the binding's start gives each bank's start, counted from it, and length in words.
+fn read_staged(gpu: &Gpu, offset: u32, bank: u32, word: u32) -> u32 {
+    let arena: Vec<u8> = gpu
+        .constant_tables
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(
+            0,
+            CONSTANT_TABLES_BYTES as usize - gpu.constant_tables.len(),
+        ))
+        .chain(gpu.constant_banks.iter().copied())
+        .collect();
+    let at = |word: u32| {
+        let at = offset as usize + word as usize * 4;
+        u32::from_le_bytes(arena[at..at + 4].try_into().expect("four bytes"))
+    };
+    let (start, len) = (at(bank * 2), at(bank * 2 + 1));
+    if word < len {
+        at(start + word)
+    } else {
+        0
+    }
+}
+
+/// A shader reads each bank's words where its stage's table points, and nothing past a bank.
+#[test]
+fn a_table_points_each_bank_at_its_words() {
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let words = |from: u32, n: u32| {
+        (from..from + n)
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    let (low, high) = (words(100, 8), words(500, 4));
+    let uploads = banks(ShaderStage::Fragment, &[(0, &low), (3, &high)]);
+    let refs: Vec<_> = uploads.iter().collect();
+    let (offset, _) = gpu.stage_constants(1, &refs).expect("placed");
+    assert_eq!(read_staged(&gpu, offset, 0, 0), 100);
+    assert_eq!(read_staged(&gpu, offset, 0, 7), 107);
+    assert_eq!(read_staged(&gpu, offset, 0, 8), 0);
+    assert_eq!(read_staged(&gpu, offset, 3, 3), 503);
+    assert_eq!(read_staged(&gpu, offset, 1, 0), 0);
+}
+
+/// Banks placed before a submit are found again after it by their bytes, whichever stage
+/// places them; a changed bank is placed anew and the others are not.
 #[test]
 fn constants_placed_before_a_submit_are_found_again_after_it() {
     let Some((_serial, mut gpu)) = device() else {
         return;
     };
-    let first = vec![1u8; 512];
-    let second = vec![2u8; 512];
-    let (at_first, _) = gpu.stage_constants(0, &first).expect("placed");
-    let (at_second, _) = gpu.stage_constants(1, &second).expect("placed");
-    assert_ne!(at_first, at_second);
+    let (first, second) = (vec![1u8; 512], vec![2u8; 256]);
+    let vertex = banks(ShaderStage::VertexB, &[(0, &first), (1, &second)]);
+    let fragment = banks(ShaderStage::Fragment, &[(0, &second)]);
+    let (vertex, fragment): (Vec<_>, Vec<_>) = (vertex.iter().collect(), fragment.iter().collect());
+    let (at_vertex, _) = gpu.stage_constants(0, &vertex).expect("placed");
+    let (at_fragment, _) = gpu.stage_constants(1, &fragment).expect("placed");
+    assert_ne!(at_vertex, at_fragment);
     // Recorded and submitted, as a draw would be.
     gpu.constants_unrecorded = false;
     gpu.submit_batch();
+    let placed = gpu.constants_placed;
     assert_eq!(
-        gpu.stage_constants(0, &second).map(|(at, _)| at),
-        Some(at_second)
+        gpu.stage_constants(1, &vertex).map(|(at, _)| at),
+        Some(at_vertex)
     );
     assert_eq!(
-        gpu.stage_constants(1, &first).map(|(at, _)| at),
-        Some(at_first)
+        gpu.stage_constants(0, &fragment).map(|(at, _)| at),
+        Some(at_fragment)
     );
+    assert_eq!(gpu.constants_placed, placed);
+
     let mut changed = first.clone();
     changed[300] = 9;
+    let changed = banks(ShaderStage::VertexB, &[(0, &changed), (1, &second)]);
+    let changed: Vec<_> = changed.iter().collect();
     let (at_changed, _) = gpu.stage_constants(0, &changed).expect("placed");
-    assert!(at_changed != at_first && at_changed != at_second);
+    assert!(at_changed != at_vertex && at_changed != at_fragment);
+    assert_eq!(gpu.constants_placed, placed + first.len() as u64);
+    assert_eq!(
+        read_staged(&gpu, at_changed, 0, 75),
+        u32::from_le_bytes([9, 1, 1, 1])
+    );
+    assert_eq!(
+        read_staged(&gpu, at_changed, 1, 0),
+        u32::from_le_bytes([2; 4])
+    );
 }
 
 /// Copies made for unsubmitted draws are submitted and freed once they pass
