@@ -5,6 +5,7 @@ pub(crate) mod am;
 pub(crate) mod audio;
 pub(crate) mod audout;
 pub(crate) mod audren;
+pub(crate) mod dmnt;
 pub(crate) mod erpt;
 pub(crate) mod fonts;
 pub(crate) mod fs;

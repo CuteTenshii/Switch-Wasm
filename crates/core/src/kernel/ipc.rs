@@ -107,6 +107,7 @@ const SM_SERVICES: &[&str] = &[
     "clkrst",
     "clkrst:i",
     "csrng",
+    "dmnt:cht",
     "erpt:c",
     "erpt:r",
     "es",

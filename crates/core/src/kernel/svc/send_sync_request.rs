@@ -297,6 +297,7 @@ impl Cpu {
             }
             // pm, the process manager.
             "pm:shell" | "pm:dmnt" | "pm:info" | "pm:bm" => self.pm_request(tls, handle, cmd_id)?,
+            "dmnt:cht" => self.dmnt_cht_request(tls, cmd_id)?,
             _ => return self.other_service_request(tls, handle, cmd_id, name),
         }
         Ok(ControlFlow::Continue(()))
