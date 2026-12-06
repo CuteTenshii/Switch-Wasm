@@ -409,6 +409,8 @@ impl Cpu {
         // So the next title is told about what it asks for that nothing answers.
         self.unimplemented_ipc.clear();
         self.stubbed_ipc.clear();
+        // A process's services end with it.
+        self.guest_services.clear();
     }
 
     pub(crate) fn pids(&self) -> Vec<u64> {

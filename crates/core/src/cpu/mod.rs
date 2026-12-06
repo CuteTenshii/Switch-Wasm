@@ -241,6 +241,8 @@ pub struct Machine {
     pub(crate) unimplemented_ipc: HashSet<(String, Option<u32>)>,
     /// Stubbed `(interface, command)` pairs already warned about; see [`Cpu::warn_stub`].
     pub(crate) stubbed_ipc: HashSet<(String, Option<u32>)>,
+    /// Service names the guest took with `sm` `RegisterService`.
+    pub(crate) guest_services: HashSet<String>,
     /// Calls to service gaps since the host last asked; see [`Cpu::take_service_gaps`].
     pub(crate) gap_calls: BTreeMap<(GapKind, String, Option<u32>), u64>,
     /// Failed nvdrv ioctls since the host last asked; see [`Cpu::take_nv_errors`].
@@ -574,6 +576,7 @@ impl Cpu {
                 operation_mode: OperationMode::default(),
                 unimplemented_ipc: HashSet::new(),
                 stubbed_ipc: HashSet::new(),
+                guest_services: HashSet::new(),
                 gap_calls: BTreeMap::new(),
                 nv_errors: BTreeMap::new(),
                 fabricated_objects: HashMap::new(),

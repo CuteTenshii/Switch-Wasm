@@ -49,6 +49,14 @@ pub(crate) const DEFAULT_PROGRAM_ID: u64 = 0x0100_0000_0000_1000;
 
 /// A request's buffers, as `(address, length)` pairs in descriptor order.
 pub(crate) type Buffers = Vec<(u64, u32)>;
+
+/// `sm` module 21, description 4.
+const SM_ALREADY_REGISTERED: u32 = 21 | (4 << 9);
+/// `sm` module 21, description 7.
+const SM_NOT_REGISTERED: u32 = 21 | (7 << 9);
+/// `sm` module 21, description 8: the name belongs to another process.
+const SM_NOT_ALLOWED: u32 = 21 | (8 << 9);
+
 /// The `DeviceId` `spl:` reports.
 const SPL_DEVICE_ID: u64 = 0x0000_5357_4153_4D00;
 
@@ -1132,20 +1140,49 @@ impl Cpu {
                 self.record_handle(handle, &name);
                 self.write_ipc_response(tls, 0, &[handle], &[], &[])
             }
+            // RegisterService(name, is_light, max_sessions) -> port. Homebrew probes for a
+            // running service by trying to take its name, so a taken name must fail.
             Some(2) => {
+                let name = self.sm_request_name(tls);
+                if self.sm_has_service(&name) {
+                    return self.write_ipc_response(tls, SM_ALREADY_REGISTERED, &[], &[], &[]);
+                }
+                self.guest_services.insert(name);
                 let handle = self.alloc_handle();
                 self.write_ipc_response(tls, 0, &[handle], &[], &[])
             }
-            Some(3) => self.write_ipc_response(tls, 0, &[], &[], &[]),
+            // UnregisterService(name): only the guest's own registrations can go.
+            Some(3) => {
+                let name = self.sm_request_name(tls);
+                let result = if self.guest_services.remove(&name) {
+                    0
+                } else if SM_SERVICES.contains(&name.as_str()) {
+                    SM_NOT_ALLOWED
+                } else {
+                    SM_NOT_REGISTERED
+                };
+                self.write_ipc_response(tls, result, &[], &[], &[])
+            }
             // Atmosphère's HasService(name) -> bool.
             Some(65100) => {
-                let name_raw = self.mem.read_u64(self.ipc_request_data(tls)).unwrap_or(0);
-                let known = SM_SERVICES.contains(&self.u64_to_service_name(name_raw).as_str());
+                let name = self.sm_request_name(tls);
+                let known = self.sm_has_service(&name);
                 self.write_ipc_response(tls, 0, &[], &[u8::from(known)], &[])
             }
             _ if self.ipc_is_control_request(tls) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             _ => self.unimplemented_command(tls, "sm:", cmd_id),
         }
+    }
+
+    /// The service name an `sm` request carries in its first eight bytes.
+    fn sm_request_name(&self, tls: u64) -> String {
+        let name_raw = self.mem.read_u64(self.ipc_request_data(tls)).unwrap_or(0);
+        self.u64_to_service_name(name_raw)
+    }
+
+    /// Whether `name` is hosted, by this emulator or by a guest `RegisterService`.
+    fn sm_has_service(&self, name: &str) -> bool {
+        SM_SERVICES.contains(&name) || self.guest_services.contains(name)
     }
 
     /// `csrng`: pseudo-random bytes (splitmix64 seeded from the emulated clock).
@@ -1966,6 +2003,51 @@ pub(crate) mod testing {
             assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
             assert_eq!(cpu.mem.read_u8(TLS + 0x20).unwrap(), expected, "{name:?}");
         }
+    }
+
+    /// Send `sm` command `cmd` naming `name` on `cpu`, returning the result code.
+    fn sm_call(cpu: &mut Cpu, cmd: u32, name: &[u8; 8]) -> u32 {
+        marshal(cpu, false, cmd, name);
+        cpu.sm_request(TLS, Some(cmd), 0).unwrap();
+        cpu.mem.read_u32(TLS + 0x18).unwrap()
+    }
+
+    #[test]
+    fn sm_refuses_to_register_a_name_already_taken() {
+        let mut cpu = request(false, 0, &[]);
+        assert_eq!(
+            sm_call(&mut cpu, 2, b"dmnt:cht"),
+            super::SM_ALREADY_REGISTERED
+        );
+        assert_eq!(
+            sm_call(&mut cpu, 2, b"fsp-srv\0"),
+            super::SM_ALREADY_REGISTERED
+        );
+
+        // A free name can be taken once, then is hosted until given back.
+        assert_eq!(sm_call(&mut cpu, 2, b"myhb\0\0\0\0"), 0);
+        assert_eq!(
+            sm_call(&mut cpu, 2, b"myhb\0\0\0\0"),
+            super::SM_ALREADY_REGISTERED
+        );
+        assert_eq!(sm_call(&mut cpu, 65100, b"myhb\0\0\0\0"), 0);
+        assert_eq!(
+            cpu.mem.read_u8(TLS + 0x20).unwrap(),
+            1,
+            "listed by HasService"
+        );
+        assert_eq!(sm_call(&mut cpu, 3, b"myhb\0\0\0\0"), 0);
+        assert_eq!(sm_call(&mut cpu, 2, b"myhb\0\0\0\0"), 0, "free again");
+    }
+
+    #[test]
+    fn sm_unregisters_only_the_guests_own_names() {
+        let mut cpu = request(false, 0, &[]);
+        assert_eq!(sm_call(&mut cpu, 3, b"fsp-srv\0"), super::SM_NOT_ALLOWED);
+        assert_eq!(
+            sm_call(&mut cpu, 3, b"nobody\0\0"),
+            super::SM_NOT_REGISTERED
+        );
     }
 
     #[test]
