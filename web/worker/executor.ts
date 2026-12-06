@@ -103,7 +103,17 @@ async function serve(doorbell: number, generation: number): Promise<void> {
 function rung(bell: Int32Array, seen: number, ms: number): Promise<unknown> {
   if (!waitAsync) return new Promise((resolve) => setTimeout(resolve, DEVICE_POLL_MS));
   const wait = waitAsync(bell, 0, seen, ms);
-  return Promise.resolve(wait.value);
+  return wait.async ? wait.value : nextTask();
+}
+
+// A zero-delay task, not a microtask: the browser shows a painted frame and the device answers
+// only between tasks, and a `setTimeout` chain is clamped to 4 ms.
+const tick = new MessageChannel();
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    tick.port1.onmessage = () => resolve();
+    tick.port2.postMessage(null);
+  });
 }
 
 function paint(): void {

@@ -224,11 +224,14 @@ impl Executor {
         })
     }
 
-    /// Run what `queue` holds, in order, unless a submission parks waiting for the backend;
-    /// that one runs on first next time, so nothing overtakes it. Then present the frames that
-    /// have landed and publish what the driver reads. `true` while work waits on the device, so the caller
+    /// Run what `queue` held when called, in order, unless a submission parks waiting for the
+    /// backend; that one runs on first next time, so nothing overtakes it. What the driver
+    /// queues meanwhile waits for the next drain, so a title that queues faster than its work
+    /// runs cannot keep the caller from painting. Then present the frames that have landed and
+    /// publish what the driver reads. `true` while work waits on the device, so the caller
     /// drains again once the device has had time to answer.
     pub fn drain(&mut self, queue: &Queue) -> bool {
+        let mut budget = queue.len();
         loop {
             match self.resume_parked() {
                 Ok(true) => {}
@@ -238,9 +241,13 @@ impl Executor {
                     report_failure("a parked submission", &e);
                 }
             }
+            if budget == 0 {
+                break;
+            }
             let Some(command) = queue.pop() else {
                 break;
             };
+            budget -= 1;
             if let Err(e) = self.apply(command) {
                 report_failure("queued GPU work", &e);
             }
@@ -948,6 +955,7 @@ fn blend_over(src: u32, dst: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::engine::threed::Engine3D;
     use crate::gpu::{Crop, NV_LAYOUT_BLOCK_LINEAR};
 
     /// A frame the backend showed itself leaves a layer with dimensions and no pixels, and a
@@ -984,5 +992,65 @@ mod tests {
         exec.present(2, &mem, &buffer, 0x4000_0000).unwrap();
         assert_eq!(exec.framebuffer.pixels.len(), 16 * 8);
         assert!(exec.framebuffer.pixels.iter().all(|&p| p == RED));
+    }
+
+    /// A backend whose every frame shown makes the driver queue another, as a title does that
+    /// presents faster than its frames are shown.
+    #[derive(Debug)]
+    struct Requeues {
+        queue: Arc<Queue>,
+        shown: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl renderer::Renderer for Requeues {
+        fn draw(&mut self, _: &Engine3D, _: &mut ExecCtx) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_color(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: u32,
+            _: u32,
+            _: [bool; 4],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_depth_stencil(
+            &mut self,
+            _: &Engine3D,
+            _: &mut ExecCtx,
+            _: bool,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn show_pixels(&mut self, _: &Framebuffer) -> bool {
+            self.shown.fetch_add(1, Ordering::SeqCst);
+            self.queue.push(Command::ShowOnDevice);
+            true
+        }
+    }
+
+    #[test]
+    fn a_drain_leaves_what_is_queued_while_it_runs_to_the_next() {
+        let queue = Arc::new(Queue::default());
+        let shown = Arc::<std::sync::atomic::AtomicU32>::default();
+        let mut exec = Executor::serving(&queue);
+        exec.set_renderer(Box::new(Requeues {
+            queue: Arc::clone(&queue),
+            shown: Arc::clone(&shown),
+        }));
+        queue.push(Command::ShowOnDevice);
+
+        exec.drain(&queue);
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+        assert!(!queue.is_empty(), "the frame queued meanwhile ran too");
+
+        exec.drain(&queue);
+        assert_eq!(shown.load(Ordering::SeqCst), 2);
     }
 }

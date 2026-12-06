@@ -150,6 +150,10 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         lock(&self.commands).is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        lock(&self.commands).len()
+    }
 }
 
 #[cfg(test)]

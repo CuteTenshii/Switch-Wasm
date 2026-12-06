@@ -87,6 +87,7 @@ Section headings are paths under `crates/wasm/src/`; a heading that starts with 
 
 - The page starts the GPU worker (`executor.ts`) beside the system worker and joins them with a `MessageChannel` (`rpc.ts`). It is not the system worker's child: Firefox never shows the frames of a WebGPU canvas that a nested worker configures after its parent has started a title, and the screen is configured at a title's first frame. The GPU worker's log lines go to the page; everything else crosses the channel.
 - `gpuworker.ts` starts the core on the GPU worker, on the system worker's module and shared memory, before the page is told the worker is ready, and hands it the session's queue. If it does not start, or the page reports that it failed to load, the GPU runs on the system worker between slices as before, and `tryGpuHere`, `paint` and `clearScreen` act there; the page then ends the GPU worker and gives the canvas to the system worker.
+- A drain takes only the commands queued when it began, so the GPU worker paints between drains however fast the guest queues.
 - The GPU worker drains, paints, then waits for the doorbell to move past the value it read before draining, so a command queued mid-drain is never missed: 1 ms while work waits on the device, so a readback that lands is taken up promptly, and 100 ms when idle, so a lost device is still replaced. Without `Atomics.waitAsync` it polls every 1 ms.
 - Paint times come back as messages, and the next slice report carries the latest, so the page's canvas readout still works.
 
