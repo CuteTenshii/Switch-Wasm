@@ -1128,3 +1128,15 @@ fn the_home_menus_migration_and_sleep_requests_are_accepted() {
         assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "{iface} {cmd}");
     }
 }
+
+#[test]
+fn the_application_may_report_media_playback() {
+    let mut cpu = request(false, 60, &[1]);
+    cpu.register_service_handle(9, "am:application-functions");
+    cpu.applet_request(TLS, 9, Some(60)).unwrap();
+    assert_eq!(cpu.mem.read_u32(TLS + 0x18).unwrap(), 0, "result");
+    assert!(
+        cpu.take_service_gaps().is_empty(),
+        "the command was refused"
+    );
+}

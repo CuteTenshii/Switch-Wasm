@@ -565,6 +565,8 @@ impl Cpu {
                 let reason = self.am_terminate_result;
                 self.write_ipc_response(tls, 0, &[], &reason.to_le_bytes(), &[])
             }
+            // SetMediaPlaybackStateForApplication(bool): nothing here dims or sleeps.
+            Some(60) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             // InitializeGamePlayRecording / SetGamePlayRecordingState / SetDelayTimeToAbortOnGpuError.
             Some(66) | Some(67) | Some(131) => self.write_ipc_response(tls, 0, &[], &[], &[]),
             // Copyright frame buffer, image and visibility.
