@@ -1018,6 +1018,186 @@ mod tests {
         );
     }
 
+    /// A backend that runs no compute and holds `held`, counting its flushes and keeping the
+    /// ranges it is asked to sync, landing each sync the second time it is asked.
+    #[derive(Debug)]
+    struct Holding {
+        held: std::ops::Range<u64>,
+        flushes: std::rc::Rc<std::cell::Cell<u32>>,
+        synced: std::rc::Rc<std::cell::RefCell<Vec<SyncedRanges>>>,
+    }
+
+    type SyncedRanges = (Vec<std::ops::Range<u64>>, Vec<std::ops::Range<u64>>);
+
+    impl renderer::Renderer for Holding {
+        fn draw(
+            &mut self,
+            _engine: &crate::gpu::engine::threed::Engine3D,
+            _ctx: &mut ExecCtx,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_color(
+            &mut self,
+            _engine: &crate::gpu::engine::threed::Engine3D,
+            _ctx: &mut ExecCtx,
+            _target: u32,
+            _layer: u32,
+            _channels: [bool; 4],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_depth_stencil(
+            &mut self,
+            _engine: &crate::gpu::engine::threed::Engine3D,
+            _ctx: &mut ExecCtx,
+            _depth: bool,
+            _stencil: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn guest_memory_is_current(
+            &mut self,
+            ranges: &[std::ops::Range<u64>],
+            _ctx: &mut ExecCtx,
+        ) -> bool {
+            ranges
+                .iter()
+                .all(|r| r.end <= self.held.start || self.held.end <= r.start)
+        }
+
+        fn flush(&mut self, _ctx: &mut ExecCtx) -> Result<renderer::Flush> {
+            self.flushes.set(self.flushes.get() + 1);
+            Ok(renderer::Flush::Done)
+        }
+
+        fn sync_ranges(
+            &mut self,
+            read: &[std::ops::Range<u64>],
+            written: &[std::ops::Range<u64>],
+            _ctx: &mut ExecCtx,
+        ) -> Result<renderer::Flush> {
+            let mut synced = self.synced.borrow_mut();
+            synced.push((read.to_vec(), written.to_vec()));
+            Ok(if synced.len() % 2 == 1 {
+                renderer::Flush::Pending
+            } else {
+                renderer::Flush::Done
+            })
+        }
+    }
+
+    /// A launch the backend leaves to the software dispatch syncs only what it reads or stores
+    /// of the memory the backend holds, never flushing it whole, and stores the same either way.
+    #[test]
+    fn a_software_launch_syncs_only_what_it_touches_of_what_the_backend_holds() {
+        use crate::gpu::engine::compute::{SEND_PCAS_A, SEND_SIGNALING_PCAS_B, SET_PROGRAM_REGION};
+        use crate::gpu::engine::CLASS_COMPUTE;
+        use crate::gpu::testing::{indexed_store_program, store_bank, write_launch};
+        const LAUNCH_AT: u64 = 0x1000;
+        const OUTPUT_AT: u64 = 0x6000;
+        const CPU: u64 = 0x3000_0000;
+
+        let run = |held: std::ops::Range<u64>| {
+            let mut gpu = Gpu::new();
+            let mem = Memory::new();
+            mem.map_zero(CPU, 0x8000).unwrap();
+            let as_id = gpu.create_address_space();
+            let base = gpu
+                .address_space_mut(as_id)
+                .unwrap()
+                .map(CPU, 0x8000, 1, 0, SMALL_PAGE_SIZE, 0, 0)
+                .unwrap();
+            let (launch, output) = (base + LAUNCH_AT, base + OUTPUT_AT);
+            let program_region = {
+                let mut host1x = crate::gpu::syncpt::Host1x::new();
+                let mut stats = crate::gpu::exec::GpuStats::default();
+                let mut ctx = ExecCtx {
+                    mem: &mem,
+                    vmm: &gpu.address_spaces[&as_id],
+                    as_id,
+                    host1x: &mut host1x,
+                    stats: &mut stats,
+                    trace: false,
+                };
+                let engine = write_launch(
+                    &mut ctx,
+                    launch,
+                    &indexed_store_program(),
+                    [2, 1, 1],
+                    [4, 1, 1],
+                    &store_bank(output, 8),
+                );
+                engine.program_region()
+            };
+            let words = [
+                header(1, 1, 0, 0),
+                CLASS_COMPUTE,
+                header(1, 2, 0, SET_PROGRAM_REGION),
+                (program_region >> 32) as u32,
+                program_region as u32,
+                header(1, 1, 0, SEND_PCAS_A),
+                (launch >> 8) as u32,
+                header(1, 1, 0, SEND_SIGNALING_PCAS_B),
+                0,
+            ];
+            for (index, &word) in words.iter().enumerate() {
+                mem.write_u32(CPU + index as u64 * 4, word).unwrap();
+            }
+            let flushes = std::rc::Rc::new(std::cell::Cell::new(0));
+            let synced = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let shifted = base + held.start..base + held.end;
+            gpu.set_renderer(Box::new(Holding {
+                held: shifted,
+                flushes: flushes.clone(),
+                synced: synced.clone(),
+            }));
+            let id = gpu.create_channel(1).unwrap();
+            gpu.channel_mut(id).unwrap().as_id = Some(as_id);
+            let entry = base | ((words.len() as u64) << 42);
+            let mut fence = gpu.submit(id, &mem, &[entry], 1).unwrap();
+            let mut submits = 1;
+            while fence.is_none() {
+                submits += 1;
+                assert!(submits < 10, "the launch never ran");
+                fence = gpu.submit(id, &mem, &[entry], 1).unwrap();
+            }
+            let stored: Vec<u32> = (0..8)
+                .map(|word| mem.read_u32(CPU + OUTPUT_AT + word * 4).unwrap())
+                .collect();
+            let synced = synced.borrow().clone();
+            (flushes.get(), synced, stored, base + OUTPUT_AT)
+        };
+
+        let (flushes, synced, stored, _) = run(0x7000..0x8000);
+        assert_eq!(flushes, 0, "flushed for memory the launch never touched");
+        assert!(synced.is_empty(), "synced memory the backend does not hold");
+        assert!(
+            stored.iter().any(|&word| word != 0),
+            "the launch stored nothing"
+        );
+
+        let (flushes, synced, stored_over, output) = run(OUTPUT_AT..OUTPUT_AT + 0x100);
+        assert_eq!(flushes, 0, "flushed the backend whole");
+        let (_, written) = synced.last().expect("a sync of what it stores to");
+        assert!(
+            written
+                .iter()
+                .any(|range| range.start <= output && output + 32 <= range.end),
+            "{written:x?} does not cover the output at {output:#x}"
+        );
+        assert!(
+            written
+                .iter()
+                .all(|range| range.end - range.start <= 0x1000),
+            "synced more than the page it stores to: {written:x?}"
+        );
+        assert_eq!(stored, stored_over);
+    }
+
     /// One pushbuffer command word, the encoding [`channel::Command`] decodes.
     fn header(mode: u32, arg: u32, subchannel: u32, method: u32) -> u32 {
         (method & 0x1FFF) | ((subchannel & 7) << 13) | ((arg & 0x1FFF) << 16) | (mode << 29)

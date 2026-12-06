@@ -59,7 +59,7 @@ pub trait Renderer: std::fmt::Debug {
 
     /// Run the compute launch [`EngineCompute::last_dispatch`] names, release included.
     /// `Ok(false)` leaves it to the software dispatch, which reads guest memory, so the
-    /// engine flushes the backend first.
+    /// engine flushes the backend first unless nothing the launch touched is held here.
     fn dispatch(
         &mut self,
         _engine: &crate::gpu::engine::compute::EngineCompute,

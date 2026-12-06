@@ -10,6 +10,8 @@ use crate::gpu::shader::sources::{ConstCache, MemoryTextures};
 use crate::gpu::texture::{self, BlockCache, DescriptorCache, Texture};
 use crate::{Error, Result};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ops::Range;
 use switch_shader::compiled::Compiled;
 use switch_shader::interp::{
     resolve_warp, ConstantSource, Env, GlobalMemory, Halt, Invocation, Lod, SampleAt, ShaderResult,
@@ -46,6 +48,205 @@ pub fn read_launch(engine: &EngineCompute, ctx: &ExecCtx) -> Result<Launch> {
 }
 
 pub fn dispatch(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
+    let (qmd, _) = run(engine, ctx, None)?;
+    release(&qmd, ctx)
+}
+
+/// A launch run with its stores held back from guest memory, for a caller that has to learn
+/// first whether what it read there was current: see [`dispatch_aside`].
+pub struct SetAside {
+    qmd: Qmd,
+    stores: crate::IdMap<u64, StoredPage>,
+    touched: Vec<Range<u64>>,
+    written: Vec<Range<u64>>,
+    /// It stored to images, whose stores were dropped rather than held: it runs again.
+    rerun: bool,
+}
+
+impl SetAside {
+    /// Every GPU range the launch read or stored to, its constant banks included.
+    pub fn touched(&self) -> &[Range<u64>] {
+        &self.touched
+    }
+
+    /// The GPU ranges the launch stored to, whole pages of plain memory.
+    pub fn written(&self) -> &[Range<u64>] {
+        &self.written
+    }
+
+    /// Put what the launch stored in guest memory, then write its release semaphores.
+    pub fn commit(self, engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
+        if self.rerun {
+            return dispatch(engine, ctx);
+        }
+        let mut pages: Vec<(u64, StoredPage)> = self.stores.into_iter().collect();
+        pages.sort_unstable_by_key(|&(page, _)| page);
+        for (page, stored) in pages {
+            let base = page * STORED_PAGE_BYTES;
+            for word in 0..STORED_PAGE_BYTES / 4 {
+                let at = (word * 4) as usize;
+                let mask = (0..4).filter(|byte| stored.holds(at + byte)).count();
+                if mask == 4 {
+                    let bytes: [u8; 4] = stored.bytes[at..at + 4].try_into().expect("four bytes");
+                    ctx.write_u32(base + word * 4, u32::from_le_bytes(bytes))?;
+                } else if mask > 0 {
+                    for byte in (at..at + 4).filter(|&byte| stored.holds(byte)) {
+                        ctx.vmm_write_u8(base + byte as u64, stored.bytes[byte])?;
+                    }
+                }
+            }
+        }
+        release(&self.qmd, ctx)
+    }
+}
+
+/// Run a launch as [`dispatch`] does, but keep its stores aside and note what it touched, so a
+/// caller holding newer copies of some memory elsewhere can tell whether the result stands.
+/// Images count whole, every level. A launch that reads memory it stored to as an image, or
+/// as an image what it stored otherwise, is refused: the run would not see those stores.
+pub fn dispatch_aside(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<SetAside> {
+    let (qmd, aside) = run(engine, ctx, Some(Aside::default()))?;
+    let Aside {
+        stores,
+        granules,
+        images,
+        stored_images,
+        ..
+    } = aside.expect("run hands back what it was given");
+    let stored_images = stored_images.into_inner();
+    let rerun = !stored_images.is_empty();
+    let stores = stores.into_inner();
+    let written = joined(
+        stores
+            .keys()
+            .map(|&page| page * STORED_PAGE_BYTES..(page + 1) * STORED_PAGE_BYTES)
+            .chain(stored_images)
+            .collect(),
+    );
+    let spans: Vec<Range<u64>> = granules
+        .into_inner()
+        .into_iter()
+        .map(|granule| granule * GRANULE_BYTES..(granule + 1) * GRANULE_BYTES)
+        .chain(images.into_inner().into_values())
+        .collect();
+    Ok(SetAside {
+        qmd,
+        stores,
+        touched: joined(spans),
+        written,
+        rerun,
+    })
+}
+
+/// `spans` sorted, with those that overlap or meet joined.
+pub fn joined(mut spans: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    spans.retain(|span| !span.is_empty());
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for span in spans {
+        match out.last_mut() {
+            Some(last) if last.end >= span.start => last.end = last.end.max(span.end),
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+fn misses_stores() -> Error {
+    Error::Gpu("compute: a launch reading back what it stored cannot be set aside".into())
+}
+
+/// How finely [`SetAside::touched`] follows a launch's accesses.
+const GRANULE_BYTES: u64 = 256;
+const STORED_PAGE_BYTES: u64 = 4096;
+
+/// A page of a launch's stores, with which of its bytes were stored.
+struct StoredPage {
+    bytes: Box<[u8; STORED_PAGE_BYTES as usize]>,
+    stored: [u64; STORED_PAGE_BYTES as usize / 64],
+}
+
+impl StoredPage {
+    fn new() -> StoredPage {
+        StoredPage {
+            bytes: Box::new([0; STORED_PAGE_BYTES as usize]),
+            stored: [0; STORED_PAGE_BYTES as usize / 64],
+        }
+    }
+
+    fn holds(&self, at: usize) -> bool {
+        self.stored[at / 64] >> (at % 64) & 1 != 0
+    }
+
+    fn store(&mut self, at: usize, value: u8) {
+        self.bytes[at] = value;
+        self.stored[at / 64] |= 1 << (at % 64);
+    }
+}
+
+/// A launch's stores, held back, and what it touched: granules of plain memory, and images
+/// by the address of their descriptor.
+#[derive(Default)]
+struct Aside {
+    stores: RefCell<crate::IdMap<u64, StoredPage>>,
+    granules: RefCell<BTreeSet<u64>>,
+    images: RefCell<crate::IdMap<u64, Range<u64>>>,
+    /// Images stored to, whose stores are dropped.
+    stored_images: RefCell<Vec<Range<u64>>>,
+}
+
+impl Aside {
+    /// Whether a load from `span` could miss a store this run dropped or held back.
+    fn misses_stores(&self, span: &Range<u64>, as_image: bool) -> bool {
+        let dropped = self
+            .stored_images
+            .borrow()
+            .iter()
+            .any(|stored| stored.start < span.end && span.start < stored.end);
+        let held = as_image && {
+            let (first, last) = (
+                span.start / STORED_PAGE_BYTES,
+                (span.end - 1) / STORED_PAGE_BYTES,
+            );
+            self.stores
+                .borrow()
+                .keys()
+                .any(|page| (first..=last).contains(page))
+        };
+        dropped || held
+    }
+
+    fn touch(&self, addr: u64, len: u64) {
+        let mut granules = self.granules.borrow_mut();
+        for granule in addr / GRANULE_BYTES..=(addr + len - 1) / GRANULE_BYTES {
+            granules.insert(granule);
+        }
+    }
+
+    /// The byte at `addr` as the launch last stored it, if it did.
+    fn stored(&self, addr: u64) -> Option<u8> {
+        let stores = self.stores.borrow();
+        let page = stores.get(&(addr / STORED_PAGE_BYTES))?;
+        let at = (addr % STORED_PAGE_BYTES) as usize;
+        page.holds(at).then(|| page.bytes[at])
+    }
+
+    fn store(&self, addr: u64, value: u8) {
+        self.stores
+            .borrow_mut()
+            .entry(addr / STORED_PAGE_BYTES)
+            .or_insert_with(StoredPage::new)
+            .store((addr % STORED_PAGE_BYTES) as usize, value);
+    }
+}
+
+/// Run a launch's threads, leaving its release to the caller. With `aside`, stores go there
+/// rather than to guest memory, and it is handed back with what the launch touched.
+fn run(
+    engine: &EngineCompute,
+    ctx: &mut ExecCtx,
+    aside: Option<Aside>,
+) -> Result<(Qmd, Option<Aside>)> {
     let Launch { qmd, program_addr } = read_launch(engine, ctx)?;
     if ctx.trace {
         crate::traceln!(
@@ -58,7 +259,7 @@ pub fn dispatch(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
     }
 
     if qmd.is_empty() {
-        return release(&qmd, ctx);
+        return Ok((qmd, aside));
     }
     let threads = qmd.cta_count() * u64::from(qmd.threads_per_cta());
     if threads > MAX_DISPATCH_THREADS {
@@ -78,6 +279,7 @@ pub fn dispatch(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
         descriptors: RefCell::new(crate::IdMap::default()),
         blocks: RefCell::new(BlockCache::default()),
         surfaces: RefCell::new(crate::IdMap::default()),
+        aside,
     };
 
     let program = {
@@ -117,8 +319,7 @@ pub fn dispatch(engine: &EngineCompute, ctx: &mut ExecCtx) -> Result<()> {
         }
     }
 
-    let mut ctx = memory.ctx.borrow_mut();
-    release(&qmd, &mut ctx)
+    Ok((qmd, memory.aside))
 }
 
 /// `error` with the instruction a thread stopped at, so a refused launch names where.
@@ -242,6 +443,8 @@ struct DispatchMemory<'a, 'b> {
     blocks: RefCell<BlockCache>,
     /// Images for surface instructions, keyed by handle (TIC only, no sampler).
     surfaces: RefCell<crate::IdMap<u32, Option<Texture>>>,
+    /// Where stores go instead of guest memory, for [`dispatch_aside`].
+    aside: Option<Aside>,
 }
 
 impl DispatchMemory<'_, '_> {
@@ -272,7 +475,7 @@ impl ConstantSource for DispatchMemory<'_, '_> {
             ))
             .into());
         }
-        let value = self.ctx.borrow().read_u32(addr + u64::from(offset))?;
+        let value = GlobalMemory::read_u32(self, addr + u64::from(offset))?;
         self.consts.borrow_mut().insert(key, value);
         Ok(value)
     }
@@ -280,23 +483,101 @@ impl ConstantSource for DispatchMemory<'_, '_> {
 
 impl GlobalMemory for DispatchMemory<'_, '_> {
     fn read_u32(&self, addr: u64) -> ShaderResult<u32> {
-        Ok(self.ctx.borrow().read_u32(addr)?)
+        let Some(aside) = &self.aside else {
+            return Ok(self.ctx.borrow().read_u32(addr)?);
+        };
+        if aside.misses_stores(&(addr..addr + 4), false) {
+            return Err(misses_stores().into());
+        }
+        aside.touch(addr, 4);
+        if (0..4).all(|byte| aside.stored(addr + byte).is_none()) {
+            return Ok(self.ctx.borrow().read_u32(addr)?);
+        }
+        let mut bytes = [0u8; 4];
+        for (byte, out) in (0..).zip(&mut bytes) {
+            *out = self.read_u8(addr + byte)?;
+        }
+        Ok(u32::from_le_bytes(bytes))
     }
 
     fn read_u8(&self, addr: u64) -> ShaderResult<u8> {
+        if let Some(aside) = &self.aside {
+            if aside.misses_stores(&(addr..addr + 1), false) {
+                return Err(misses_stores().into());
+            }
+            aside.touch(addr, 1);
+            if let Some(value) = aside.stored(addr) {
+                return Ok(value);
+            }
+        }
         Ok(self.ctx.borrow().vmm_read_u8(addr)?)
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> ShaderResult<()> {
-        Ok(self.ctx.borrow_mut().write_u32(addr, value)?)
+        let Some(aside) = &self.aside else {
+            return Ok(self.ctx.borrow_mut().write_u32(addr, value)?);
+        };
+        for (byte, value) in (0..).zip(value.to_le_bytes()) {
+            self.write_u8(addr + byte, value)?;
+        }
+        aside.touch(addr, 4);
+        Ok(())
     }
 
     fn write_u8(&self, addr: u64, value: u8) -> ShaderResult<()> {
-        Ok(self.ctx.borrow_mut().vmm_write_u8(addr, value)?)
+        let Some(aside) = &self.aside else {
+            return Ok(self.ctx.borrow_mut().vmm_write_u8(addr, value)?);
+        };
+        // A store to unmapped memory fails here, as it would in place.
+        let ctx = self.ctx.borrow();
+        if ctx.vmm.translate(addr).is_none() {
+            return Err(ctx.vmm.unmapped(addr).into());
+        }
+        aside.touch(addr, 1);
+        aside.store(addr, value);
+        Ok(())
     }
 }
 
 impl DispatchMemory<'_, '_> {
+    /// Note the image `handle` names, and the sampler with it if `sampled`, as touched; with
+    /// `stored`, as stored to. Answers whether the run may go on without guest memory's copy.
+    fn note_image(&self, handle: u32, sampled: bool, stored: bool) -> ShaderResult<bool> {
+        let Some(aside) = &self.aside else {
+            return Ok(false);
+        };
+        let tic = self.tex_header_pool + u64::from(texture::image_id(handle)) * 32;
+        aside.touch(tic, 32);
+        if sampled {
+            aside.touch(
+                self.tex_sampler_pool + u64::from(texture::sampler_id(handle)) * 32,
+                32,
+            );
+        }
+        let known = aside.images.borrow().get(&tic).cloned();
+        let span = match known {
+            Some(span) => span,
+            None => {
+                let image = texture::read_bound_image(&self.ctx.borrow(), tic)?;
+                let span = match image {
+                    Some(image) => crate::gpu::upload::image_span(&image)?,
+                    None => tic..tic,
+                };
+                aside.images.borrow_mut().insert(tic, span.clone());
+                span
+            }
+        };
+        if span.is_empty() {
+            return Ok(true);
+        }
+        if stored {
+            aside.stored_images.borrow_mut().push(span);
+        } else if aside.misses_stores(&span, true) {
+            return Err(misses_stores().into());
+        }
+        Ok(true)
+    }
+
     /// `None` for a null image: loads read zero and stores are dropped.
     fn surface(&self, handle: u32) -> ShaderResult<Option<Texture>> {
         if let Some(image) = self.surfaces.borrow().get(&handle).copied() {
@@ -309,7 +590,12 @@ impl DispatchMemory<'_, '_> {
     }
 
     /// The draw path's texture source over this dispatch's borrow.
-    fn textures<R>(&self, read: impl FnOnce(&MemoryTextures) -> R) -> R {
+    fn textures<T>(
+        &self,
+        handle: u32,
+        read: impl FnOnce(&MemoryTextures) -> ShaderResult<T>,
+    ) -> ShaderResult<T> {
+        self.note_image(handle, true, false)?;
         let ctx = self.ctx.borrow();
         read(&MemoryTextures {
             ctx: &ctx,
@@ -324,23 +610,23 @@ impl DispatchMemory<'_, '_> {
 
 impl TextureSource for DispatchMemory<'_, '_> {
     fn sample(&self, handle: u32, u: f32, v: f32, layer: u32) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.sample(handle, u, v, layer))
+        self.textures(handle, |t| t.sample(handle, u, v, layer))
     }
 
     fn sample_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.sample_at(handle, at, lod))
+        self.textures(handle, |t| t.sample_at(handle, at, lod))
     }
 
     fn level_at(&self, handle: u32, at: SampleAt, lod: Lod) -> ShaderResult<[f32; 2]> {
-        self.textures(|t| t.level_at(handle, at, lod))
+        self.textures(handle, |t| t.level_at(handle, at, lod))
     }
 
     fn sample_3d(&self, handle: u32, u: f32, v: f32, w: f32) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.sample_3d(handle, u, v, w))
+        self.textures(handle, |t| t.sample_3d(handle, u, v, w))
     }
 
     fn sample_cube(&self, handle: u32, s: f32, t: f32, r: f32) -> ShaderResult<[f32; 4]> {
-        self.textures(|x| x.sample_cube(handle, s, t, r))
+        self.textures(handle, |x| x.sample_cube(handle, s, t, r))
     }
 
     fn sample_cube_array(
@@ -351,15 +637,15 @@ impl TextureSource for DispatchMemory<'_, '_> {
         r: f32,
         cube: u32,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|x| x.sample_cube_array(handle, s, t, r, cube))
+        self.textures(handle, |x| x.sample_cube_array(handle, s, t, r, cube))
     }
 
     fn texel_step(&self, handle: u32) -> ShaderResult<(f32, f32)> {
-        self.textures(|t| t.texel_step(handle))
+        self.textures(handle, |t| t.texel_step(handle))
     }
 
     fn dimensions(&self, handle: u32) -> ShaderResult<[u32; 4]> {
-        self.textures(|t| t.dimensions(handle))
+        self.textures(handle, |t| t.dimensions(handle))
     }
 
     fn gather(
@@ -370,7 +656,7 @@ impl TextureSource for DispatchMemory<'_, '_> {
         layer: u32,
         component: usize,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.gather(handle, u, v, layer, component))
+        self.textures(handle, |t| t.gather(handle, u, v, layer, component))
     }
 
     fn gather_cube(
@@ -380,7 +666,9 @@ impl TextureSource for DispatchMemory<'_, '_> {
         cube: u32,
         component: usize,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.gather_cube(handle, direction, cube, component))
+        self.textures(handle, |t| {
+            t.gather_cube(handle, direction, cube, component)
+        })
     }
 
     fn gather_compare_cube(
@@ -390,15 +678,17 @@ impl TextureSource for DispatchMemory<'_, '_> {
         cube: u32,
         reference: f32,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.gather_compare_cube(handle, direction, cube, reference))
+        self.textures(handle, |t| {
+            t.gather_compare_cube(handle, direction, cube, reference)
+        })
     }
 
     fn fetch(&self, handle: u32, at: [u32; 3]) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.fetch(handle, at))
+        self.textures(handle, |t| t.fetch(handle, at))
     }
 
     fn fetch_level(&self, handle: u32, at: [u32; 3], level: u32) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.fetch_level(handle, at, level))
+        self.textures(handle, |t| t.fetch_level(handle, at, level))
     }
 
     fn gather_compare(
@@ -409,7 +699,7 @@ impl TextureSource for DispatchMemory<'_, '_> {
         layer: u32,
         reference: f32,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.gather_compare(handle, u, v, layer, reference))
+        self.textures(handle, |t| t.gather_compare(handle, u, v, layer, reference))
     }
 
     fn sample_compare(
@@ -420,10 +710,11 @@ impl TextureSource for DispatchMemory<'_, '_> {
         layer: u32,
         reference: f32,
     ) -> ShaderResult<[f32; 4]> {
-        self.textures(|t| t.sample_compare(handle, u, v, layer, reference))
+        self.textures(handle, |t| t.sample_compare(handle, u, v, layer, reference))
     }
 
     fn surface_load(&self, handle: u32, at: [u32; 3], data: SurfaceData) -> ShaderResult<[u32; 4]> {
+        self.note_image(handle, false, false)?;
         let Some(image) = self.surface(handle)? else {
             return Ok([0; 4]);
         };
@@ -437,6 +728,9 @@ impl TextureSource for DispatchMemory<'_, '_> {
         data: SurfaceData,
         regs: [u32; 4],
     ) -> ShaderResult<()> {
+        if self.note_image(handle, false, true)? {
+            return Ok(());
+        }
         let Some(image) = self.surface(handle)? else {
             return Ok(());
         };
@@ -457,6 +751,9 @@ impl TextureSource for DispatchMemory<'_, '_> {
         ty: AtomType,
         value: u32,
     ) -> ShaderResult<()> {
+        if self.note_image(handle, false, true)? {
+            return Ok(());
+        }
         let Some(image) = self.surface(handle)? else {
             return Ok(());
         };
@@ -1195,6 +1492,125 @@ mod tests {
         };
         run(&mut h, &launch, &[exit()]).unwrap();
         assert_eq!(h.ctx().read_u32(at).unwrap(), 0x99);
+    }
+
+    /// Run `launch` set aside, check it left memory alone, commit it and answer what it touched.
+    fn run_aside(harness: &mut Harness, launch: &Launch, insns: &[u64]) -> Vec<Range<u64>> {
+        let words = launch.words();
+        harness.write_words(QMD_AT, &words);
+        harness.write_program(insns);
+        let before = harness.read_output(0x100);
+        let engine = harness.engine();
+        let aside = dispatch_aside(&engine, &mut harness.ctx()).unwrap();
+        assert_eq!(
+            harness.read_output(0x100),
+            before,
+            "stored before the commit"
+        );
+        let touched = aside.touched().to_vec();
+        aside.commit(&engine, &mut harness.ctx()).unwrap();
+        touched
+    }
+
+    #[test]
+    fn a_launch_set_aside_stores_what_it_would_have_stored_once_committed() {
+        use crate::gpu::testing::{indexed_store_program, ComputeHarness};
+        let mut direct = ComputeHarness::new(&indexed_store_program(), [2, 1, 1], [4, 1, 1], 8);
+        dispatch(&direct.engine(), &mut direct.ctx()).unwrap();
+
+        let mut h = ComputeHarness::new(&indexed_store_program(), [2, 1, 1], [4, 1, 1], 8);
+        let engine = h.engine();
+        let aside = dispatch_aside(&engine, &mut h.ctx()).unwrap();
+        assert_eq!(h.output(8), vec![0; 8], "stored before the commit");
+        let output = h.output_addr()..h.output_addr() + 32;
+        assert!(
+            aside
+                .touched()
+                .iter()
+                .any(|r| r.start <= output.start && output.end <= r.end),
+            "{:?} does not cover the output {output:?}",
+            aside.touched()
+        );
+        aside.commit(&engine, &mut h.ctx()).unwrap();
+        assert_eq!(h.output(8), direct.output(8));
+    }
+
+    #[test]
+    fn a_launch_set_aside_reads_back_what_it_stored() {
+        let program = |out: u64| {
+            [
+                mov32i(2, out as u32),
+                mov32i(3, (out >> 32) as u32),
+                mov32i(1, 1),
+                atom_add_u32(0, 2, 1),
+                exit(),
+            ]
+        };
+        let launch = Launch {
+            grid: [3, 2, 1],
+            block: [4, 1, 1],
+            ..Launch::default()
+        };
+        let mut direct = Harness::new();
+        let out = direct.base + OUTPUT_AT;
+        run(&mut direct, &launch, &program(out)).unwrap();
+
+        let mut h = Harness::new();
+        let out = h.base + OUTPUT_AT;
+        run_aside(&mut h, &launch, &program(out));
+        assert_eq!(h.read_output(1), direct.read_output(1));
+    }
+
+    #[test]
+    fn a_launch_set_aside_releases_its_semaphore_only_once_committed() {
+        let mut h = Harness::new();
+        let at = h.base + OUTPUT_AT + 0x100;
+        let launch = Launch {
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            release: Some((at, 0xABCD)),
+            ..Launch::default()
+        };
+        // `run_aside` checks the output, the semaphore's page included, is untouched until then.
+        run_aside(&mut h, &launch, &[exit()]);
+        assert_eq!(h.ctx().read_u32(at).unwrap(), 0xABCD);
+    }
+
+    /// A launch sampling one image and storing another touches both whole, stores neither
+    /// until committed, and then stores what it would have.
+    #[test]
+    fn a_launch_set_aside_touches_the_images_it_reaches() {
+        use crate::gpu::testing::{image_copy_program, ComputeHarness, IMAGE_COPY_SIZE};
+        let (width, height) = IMAGE_COPY_SIZE;
+        let mut direct =
+            ComputeHarness::new(&image_copy_program(), [1, 1, 1], [width, height, 1], 0);
+        let engine = direct.image_copy();
+        dispatch(&engine, &mut direct.ctx()).unwrap();
+        let stored = direct.image();
+        assert!(
+            stored.iter().any(|&texel| texel != 0),
+            "the launch stored nothing"
+        );
+
+        let mut h = ComputeHarness::new(&image_copy_program(), [1, 1, 1], [width, height, 1], 0);
+        let engine = h.image_copy();
+        let aside = dispatch_aside(&engine, &mut h.ctx()).unwrap();
+        assert!(
+            h.image().iter().all(|&texel| texel == 0),
+            "stored before the commit"
+        );
+        let image = h.image_copy_addr();
+        let bytes = u64::from(width * height * 4);
+        assert!(
+            aside
+                .touched()
+                .iter()
+                .any(|r| r.start <= image && image + bytes <= r.end),
+            "{:?} does not cover the image at {image:#x}",
+            aside.touched()
+        );
+        aside.commit(&engine, &mut h.ctx()).unwrap();
+        assert_eq!(h.image(), stored);
     }
 
     #[test]

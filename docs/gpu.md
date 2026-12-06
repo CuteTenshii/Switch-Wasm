@@ -22,7 +22,7 @@ Section headings are paths under `crates/core/src/gpu/`; a heading that starts w
 - A channel's pushbuffers are one continuous stream: a method group may run past the end of one pushbuffer and finish in the next (a 64-word inline upload split across two GPFIFO entries used to fault).
 - nvhost pre-binds `MAXWELL_CHANNEL_GPFIFO_A` to subchannel 6; deko3d writes syncpoint increments there without `SetObject` (otherwise hbmenu's fence never signalled).
 - Methods below 0x40 are host methods on every subchannel.
-- The 2D blit launch (`Engine2D::LAUNCHES_BLIT`), copy `LAUNCH_DMA` and compute `SEND_SIGNALING_PCAS_B` flush the renderer first, since the wgpu backend keeps render targets on the device until flushed (Just Dance 2019 resolves its MSAA target with a 2D blit every frame). The exceptions (`Renderer::blit`, `Renderer::guest_memory_is_current`) are in [gpu-backend.md](gpu-backend.md).
+- The 2D blit launch (`Engine2D::LAUNCHES_BLIT`), copy `LAUNCH_DMA` and compute `SEND_SIGNALING_PCAS_B` flush the renderer first, since the wgpu backend keeps render targets on the device until flushed (Just Dance 2019 resolves its MSAA target with a 2D blit every frame). The exceptions (`Renderer::blit`, `Renderer::guest_memory_is_current`, a compute launch run aside) are in [gpu-backend.md](gpu-backend.md).
 - Semaphore acquires count as satisfied because a submission runs to completion before the ioctl returns.
 
 ## `vmm.rs`
@@ -73,7 +73,8 @@ Section headings are paths under `crates/core/src/gpu/`; a heading that starts w
 - A compute launch is the QMD address (>> 8) written to `SEND_PCAS_A`, then `SEND_SIGNALING_PCAS_B`; the QMD holds everything about the grid. The program region and texture pools sit at the 3D class's methods, so `gpu::texture` serves both.
 - Compute class inline upload (0x60..0x6D) is needed: Zelda: Echoes of Wisdom uploads every QMD this way.
 - Refused dispatches are counted, not propagated, as refused draws are.
-- `write` only records a launch; the channel offers it to the renderer (`Renderer::dispatch`) and runs it in software, after a flush, when the renderer declines. Both routes write the QMD's release semaphores (`compute::release`).
+- `write` only records a launch; the channel offers it to the renderer (`Renderer::dispatch`) and runs it in software when the renderer declines. Both routes write the QMD's release semaphores (`compute::release`).
+- A software launch runs aside first (`compute::dispatch_aside`): its plain stores go to a page overlay that its loads read through, image stores are dropped, and every 256-byte granule it reads or stores is noted, with each image it reaches whole (`upload::image_span`, every level; a pitch image ends at its last byte). If guest memory is current over all of that, the overlay is written and the release with it, or the launch runs again in place if it stored images. Otherwise the channel syncs only those ranges (`Renderer::sync_ranges`; the pages it stores to as written) and runs it aside again, since loads of stale bytes may have led it elsewhere; once everything it touches lies in what was synced, the result stands. A launch that loads what it stored as an image, or as an image what it stored as plain memory, would not see its own stores; it, and one the software dispatch refuses, runs after a full flush as before.
 
 ## `compute.rs`
 

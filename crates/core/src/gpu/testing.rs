@@ -1244,12 +1244,7 @@ impl ComputeHarness {
             program,
             grid,
             block,
-            &[
-                (COMPUTE_DESCRIPTOR, output as u32),
-                (COMPUTE_DESCRIPTOR + 4, (output >> 32) as u32),
-                (COMPUTE_DESCRIPTOR + 8, output_words * 4),
-                (COMPUTE_ADDEND, 7),
-            ],
+            &store_bank(output, output_words),
         );
         harness
     }
@@ -1466,6 +1461,17 @@ pub fn write_launch(
     engine.regs.set(0x583, program_at as u32);
     engine.last_dispatch = Some(crate::gpu::engine::compute::Dispatch { qmd_addr: at });
     engine
+}
+
+/// Bank 0's words for [`write_launch`]: the descriptor of an output of `output_words` at
+/// `output`, and the constant [`indexed_store_program`] adds.
+pub fn store_bank(output: u64, output_words: u32) -> [(u32, u32); 4] {
+    [
+        (COMPUTE_DESCRIPTOR, output as u32),
+        (COMPUTE_DESCRIPTOR + 4, (output >> 32) as u32),
+        (COMPUTE_DESCRIPTOR + 8, output_words * 4),
+        (COMPUTE_ADDEND, 7),
+    ]
 }
 
 /// A program's words as memory holds them: a scheduling word before every three.

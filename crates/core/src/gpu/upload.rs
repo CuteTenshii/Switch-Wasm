@@ -1034,22 +1034,7 @@ fn describe_texture(
         srgb: image.srgb,
         levels: 1 + chain.len() as u32,
     };
-    // How far the read reaches: the last row's last byte plus a GOB, or the
-    // dense size, whichever is larger, over the base and every level after it.
-    let reach = |level: &Texture| {
-        let (_, row_bytes, rows) = copy.shape(level);
-        let source_row_bytes = copy.source_row_bytes(row_bytes);
-        let layers = level.layers.max(1);
-        let dense = u64::from(source_row_bytes) * u64::from(rows) * u64::from(layers);
-        let last = u64::from(level.layout.offset(
-            source_row_bytes.saturating_sub(1),
-            rows.saturating_sub(1),
-            source_row_bytes,
-        ));
-        let strided =
-            last + GOB_BYTES + u64::from(level.layer_stride) * u64::from(layers.saturating_sub(1));
-        level.addr - image.addr + dense.max(strided)
-    };
+    let reach = |level: &Texture| level_reach(copy, image.addr, level);
     let source_len = chain.iter().map(reach).fold(reach(&image), u64::max);
 
     let mips: Vec<MipShape> = chain
@@ -1413,6 +1398,45 @@ impl Copy {
             Copy::Expand565 => (Format::Rgba8Unorm, image.width * 4, image.height),
         }
     }
+}
+
+/// How far past `base` reading `level` reaches: its last row's last byte plus a GOB, or its
+/// dense size, whichever is larger.
+fn level_reach(copy: Copy, base: u64, level: &Texture) -> u64 {
+    let (_, row_bytes, rows) = copy.shape(level);
+    let source_row_bytes = copy.source_row_bytes(row_bytes);
+    let layers = level.layers.max(1);
+    let dense = u64::from(source_row_bytes) * u64::from(rows) * u64::from(layers);
+    let last = u64::from(level.layout.offset(
+        source_row_bytes.saturating_sub(1),
+        rows.saturating_sub(1),
+        source_row_bytes,
+    ));
+    let strided =
+        last + GOB_BYTES + u64::from(level.layer_stride) * u64::from(layers.saturating_sub(1));
+    level.addr - base + dense.max(strided)
+}
+
+/// The GPU range `image` and every level of its chain can be read from. A pitch image ends at
+/// its last row's last byte, so the next one can start right after it.
+pub fn image_span(image: &Texture) -> Result<std::ops::Range<u64>> {
+    let copy = image_copy(image)?;
+    if let crate::gpu::surface::Layout::Pitch { .. } = image.layout {
+        let (_, row_bytes, rows) = copy.shape(image);
+        let source_row_bytes = copy.source_row_bytes(row_bytes);
+        let last = u64::from(image.layout.offset(
+            source_row_bytes.saturating_sub(1),
+            rows.saturating_sub(1),
+            source_row_bytes,
+        ));
+        let layers = u64::from(image.layers.max(1) - 1);
+        return Ok(image.addr..image.addr + last + 1 + u64::from(image.layer_stride) * layers);
+    }
+    let reach = (1..image.levels)
+        .filter_map(|level| image.level(level))
+        .map(|level| level_reach(copy, image.addr, &level))
+        .fold(level_reach(copy, image.addr, image), u64::max);
+    Ok(image.addr..image.addr + reach)
 }
 
 fn image_copy(image: &Texture) -> Result<Copy> {

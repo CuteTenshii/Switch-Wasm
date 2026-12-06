@@ -2,6 +2,7 @@
 //! each method to the class bound to its subchannel. A channel's pushbuffers form
 //! one continuous stream.
 
+use crate::gpu::compute::joined;
 use crate::gpu::engine::compute::EngineCompute;
 use crate::gpu::engine::copy::EngineCopy;
 use crate::gpu::engine::threed::Engine3D;
@@ -14,6 +15,7 @@ use crate::gpu::macro_engine::MACRO_METHODS_START;
 use crate::gpu::renderer::{BlitRoute, Flush};
 use crate::gpu::syncpt::NvFence;
 use crate::{Error, Result};
+use std::ops::Range;
 
 /// Method 0 of every class binds that class to the header's subchannel.
 const SET_OBJECT: u32 = 0x000;
@@ -160,6 +162,9 @@ pub struct Channel {
     resume: Option<Resume>,
     /// Set by the pushbuffer that stopped: its words and the one after the method.
     stopped_at: Option<(Vec<u32>, usize)>,
+    /// What the software launch waiting on [`Resume::SyncedCompute`] has had synced: the
+    /// ranges it reads and those it stores to.
+    compute_synced: (Vec<Range<u64>>, Vec<Range<u64>>),
 }
 
 /// Where a submission stopped, and what it had left to run.
@@ -182,8 +187,10 @@ enum Resume {
         arg: u32,
         last_call: bool,
     },
-    /// The software dispatch of the compute launch already recorded.
+    /// The software dispatch of the compute launch already recorded, after a flush.
     SoftwareCompute,
+    /// The same once [`Channel::compute_synced`] is synced.
+    SyncedCompute,
     /// A GPFIFO entry whose words the device still held, read again once they are back.
     Entry(u64),
 }
@@ -216,6 +223,7 @@ impl Channel {
             parked: None,
             resume: None,
             stopped_at: None,
+            compute_synced: (Vec::new(), Vec::new()),
         }
     }
 
@@ -243,7 +251,8 @@ impl Channel {
                 arg,
                 last_call,
             } => self.method(subchannel, method, arg, last_call, ctx),
-            Resume::SoftwareCompute => self.software_compute(ctx),
+            Resume::SoftwareCompute => self.flushed_software_compute(ctx),
+            Resume::SyncedCompute => self.synced_software_compute(ctx),
             Resume::Entry(entry) => self.run_gpfifo_entry(entry, ctx),
         };
         match first {
@@ -571,8 +580,54 @@ impl Channel {
         }
     }
 
-    /// Device-resident memory goes back before the CPU reads guest memory for a launch.
+    /// Run a launch set aside first, so only what it touches has to be synced: a flush waits
+    /// on every readback in flight, seconds in a browser even for one 32-thread launch.
     fn software_compute(&mut self, ctx: &mut ExecCtx) -> Result<()> {
+        self.compute_synced = (Vec::new(), Vec::new());
+        self.scouted_software_compute(ctx)
+    }
+
+    /// Commit the launch set aside once all it touched is current or synced, syncing what
+    /// it touched past that and running it aside again: what it read before might have been
+    /// stale, and led it elsewhere. What is synced only grows, so this ends.
+    fn scouted_software_compute(&mut self, ctx: &mut ExecCtx) -> Result<()> {
+        loop {
+            let Some(aside) = self.compute.set_aside(ctx) else {
+                return self.flushed_software_compute(ctx);
+            };
+            let (read, written) = &self.compute_synced;
+            let either = joined(read.iter().chain(written).cloned().collect());
+            let synced = covers(&either, aside.touched()) && covers(written, aside.written());
+            if synced || self.three_d.guest_memory_is_current(aside.touched(), ctx) {
+                self.compute.commit(aside, ctx);
+                return Ok(());
+            }
+            let (read, written) = &mut self.compute_synced;
+            *read = joined(read.iter().chain(aside.touched()).cloned().collect());
+            *written = joined(written.iter().chain(aside.written()).cloned().collect());
+            if self.sync_compute(ctx)? == Flush::Pending {
+                self.resume = Some(Resume::SyncedCompute);
+                return Err(Error::GpuSyncPending);
+            }
+        }
+    }
+
+    /// Wait for [`Channel::compute_synced`], then run the launch aside again.
+    fn synced_software_compute(&mut self, ctx: &mut ExecCtx) -> Result<()> {
+        if self.sync_compute(ctx)? == Flush::Pending {
+            self.resume = Some(Resume::SyncedCompute);
+            return Err(Error::GpuSyncPending);
+        }
+        self.scouted_software_compute(ctx)
+    }
+
+    fn sync_compute(&mut self, ctx: &mut ExecCtx) -> Result<Flush> {
+        let (read, written) = &self.compute_synced;
+        self.three_d.sync_renderer_ranges(read, written, ctx)
+    }
+
+    /// Device-resident memory goes back before the CPU reads guest memory for a launch.
+    fn flushed_software_compute(&mut self, ctx: &mut ExecCtx) -> Result<()> {
         if self.three_d.flush_renderer(ctx)? == Flush::Pending {
             self.resume = Some(Resume::SoftwareCompute);
             return Err(Error::GpuSyncPending);
@@ -655,6 +710,16 @@ impl Channel {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether every one of `inner` lies inside one of `outer`, which are merged.
+fn covers(outer: &[Range<u64>], inner: &[Range<u64>]) -> bool {
+    inner.iter().all(|range| {
+        range.is_empty()
+            || outer
+                .iter()
+                .any(|out| out.start <= range.start && range.end <= out.end)
+    })
 }
 
 #[cfg(test)]

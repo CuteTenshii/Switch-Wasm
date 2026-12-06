@@ -6,14 +6,15 @@ use crate::gpu::engine::Registers;
 use crate::gpu::exec::ExecCtx;
 use crate::Result;
 
-const SEND_PCAS_A: u32 = 0x0AD;
+/// The QMD's address, shifted right by 8.
+pub const SEND_PCAS_A: u32 = 0x0AD;
 
-/// The launch trigger; the channel flushes the 3D backend before it.
+/// The launch trigger.
 pub const SEND_SIGNALING_PCAS_B: u32 = 0x0AF;
 
 const SET_TEX_SAMPLER_POOL: u32 = 0x557;
 const SET_TEX_HEADER_POOL: u32 = 0x55D;
-const SET_PROGRAM_REGION: u32 = 0x582;
+pub const SET_PROGRAM_REGION: u32 = 0x582;
 const SET_BINDLESS_TEXTURE: u32 = 0x982;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,13 +86,30 @@ impl EngineCompute {
     /// Run the launch on the CPU, or count the refusal instead of failing the pushbuffer.
     pub fn run_software(&mut self, ctx: &mut ExecCtx) {
         if let Err(e) = crate::gpu::compute::dispatch(self, ctx) {
-            ctx.stats.dispatches_skipped += 1;
-            if ctx.trace {
-                crate::traceln!("[gpu] compute: {e}");
-            }
-            self.activity
-                .refuse(crate::gpu::activity::Kind::Dispatch, e.to_string());
+            self.skip(e, ctx);
         }
+    }
+
+    /// Run the launch on the CPU with its stores held back; `None` if it cannot be, and must
+    /// [`EngineCompute::run_software`] once guest memory is current.
+    pub fn set_aside(&mut self, ctx: &mut ExecCtx) -> Option<crate::gpu::compute::SetAside> {
+        crate::gpu::compute::dispatch_aside(self, ctx).ok()
+    }
+
+    /// Put a launch set aside in guest memory, or count the refusal.
+    pub fn commit(&mut self, aside: crate::gpu::compute::SetAside, ctx: &mut ExecCtx) {
+        if let Err(e) = aside.commit(self, ctx) {
+            self.skip(e, ctx);
+        }
+    }
+
+    fn skip(&mut self, e: crate::Error, ctx: &mut ExecCtx) {
+        ctx.stats.dispatches_skipped += 1;
+        if ctx.trace {
+            crate::traceln!("[gpu] compute: {e}");
+        }
+        self.activity
+            .refuse(crate::gpu::activity::Kind::Dispatch, e.to_string());
     }
 }
 
