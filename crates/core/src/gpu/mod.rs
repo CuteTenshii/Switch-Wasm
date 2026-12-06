@@ -615,6 +615,14 @@ impl Gpu {
         self.send_or_log(Command::RemoveLayer(layer));
     }
 
+    /// Presents handed to an executor on another worker that it has not taken yet.
+    pub fn presents_queued(&self) -> usize {
+        match &self.link {
+            Link::Inline(_) => 0,
+            Link::Queued { queue, .. } => queue.presents(),
+        }
+    }
+
     /// Frames presented since the title started.
     pub fn frames(&self) -> u64 {
         self.published.frames.load(Ordering::Acquire)
@@ -1339,7 +1347,10 @@ mod tests {
         assert_eq!(gpu.frames(), 0, "counted before it was drained");
         assert!(gpu.framebuffer().is_empty());
 
+        assert_eq!(gpu.presents_queued(), 1);
+
         gpu.catch_up();
+        assert_eq!(gpu.presents_queued(), 0);
         assert_eq!(gpu.frames(), 1);
         let shown = gpu.framebuffer();
         assert_eq!((shown.width, shown.height), (16, 8));

@@ -44,6 +44,10 @@ pub(crate) const LAST_CORE: u8 = 3;
 /// all threads share one host core.
 pub(crate) const STARVE_DECISIONS: u32 = 8;
 
+/// A present waits while this many earlier ones are still queued for the GPU worker; past that
+/// the guest outruns the screen, each frame shown later than the one before.
+pub(crate) const MAX_QUEUED_PRESENTS: usize = 1;
+
 impl Cpu {
     /// Park the presenting thread until the next 60 Hz refresh, as a swapchain would.
     /// Takes effect after the reply is written; see [`Cpu::pending_sleep`].
@@ -60,6 +64,16 @@ impl Cpu {
         if cycles < tick {
             self.pending_sleep = Some(tick);
         }
+    }
+
+    /// Whether a present must wait for the GPU worker, which has fallen behind: if so, the call
+    /// is set to run again later, and the caller returns without answering it.
+    pub(crate) fn hold_present(&mut self) -> bool {
+        if self.machine.nv.gpu.presents_queued() < MAX_QUEUED_PRESENTS {
+            return false;
+        }
+        self.retry_after(crate::gpu::nvdrv::ASK_AGAIN_NS);
+        true
     }
 
     /// Present `buffer` now, or once the surfaces its frame drew into have come back from
@@ -523,5 +537,50 @@ mod tests {
 
         cpu.set_main_thread_priority(20);
         assert_eq!(cpu.thread_priority(MAIN_THREAD_HANDLE), Some(20));
+    }
+
+    #[test]
+    fn a_present_waits_while_the_gpu_worker_is_behind() {
+        use crate::gpu::{Crop, DisplayBuffer, NV_LAYOUT_PITCH};
+        let mut cpu = Cpu::new();
+        cpu.bootstrap();
+        cpu.machine.nv.gpu.queue_work();
+        cpu.mem.map_zero(0x4000_0000, 0x1000).unwrap();
+        let gpu = &mut cpu.machine.nv.gpu;
+        let handle = gpu.nvmap.create(0x1000);
+        gpu.nvmap
+            .alloc(handle, 0, 1, 0x1000, 0, 0x4000_0000)
+            .unwrap();
+        let buffer = DisplayBuffer {
+            nvmap_id: gpu.nvmap.get(handle).unwrap().id,
+            offset: 0,
+            width: 16,
+            height: 8,
+            pitch: 64,
+            layout: NV_LAYOUT_PITCH,
+            block_height_log2: 0,
+            color_format: 0x0100_5321_20,
+            transform: 0,
+            crop: Crop::ALL,
+        };
+
+        assert!(!cpu.hold_present(), "held with nothing queued");
+        let mut presented = 0;
+        while !cpu.hold_present() {
+            assert!(
+                presented < 100,
+                "never held a guest outrunning the GPU worker"
+            );
+            cpu.present_when_landed(buffer).unwrap();
+            presented += 1;
+        }
+        assert!(cpu.pending_retry.take().is_some(), "held without a retry");
+
+        cpu.machine.nv.gpu.catch_up();
+        assert!(
+            !cpu.hold_present(),
+            "still held once the GPU worker caught up"
+        );
+        assert!(cpu.pending_retry.is_none());
     }
 }

@@ -10,7 +10,7 @@ use super::vmm::AddressSpace;
 use super::{DisplayBuffer, Framebuffer};
 use crate::mem::AddressSpace as GuestMemory;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// One piece of work, or a change to what work runs against.
@@ -89,6 +89,8 @@ pub struct Queue {
     closed: AtomicBool,
     /// Set by an executor about to wait on the doorbell, taken by the next command.
     waiting: AtomicBool,
+    /// How many of the commands are presents.
+    presents: AtomicUsize,
     waker: OnceLock<fn(&AtomicU32)>,
     /// The counters the executor raises as work finishes.
     pub points: Arc<Syncpoints>,
@@ -102,6 +104,7 @@ impl Queue {
             doorbell: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            presents: AtomicUsize::new(0),
             waker: OnceLock::new(),
             points,
             published,
@@ -109,7 +112,12 @@ impl Queue {
     }
 
     pub fn push(&self, command: Command) {
-        lock(&self.commands).push_back(command);
+        let mut commands = lock(&self.commands);
+        if matches!(command, Command::Present { .. }) {
+            self.presents.fetch_add(1, Ordering::AcqRel);
+        }
+        commands.push_back(command);
+        drop(commands);
         self.ring();
     }
 
@@ -144,7 +152,16 @@ impl Queue {
     }
 
     pub fn pop(&self) -> Option<Command> {
-        lock(&self.commands).pop_front()
+        let command = lock(&self.commands).pop_front();
+        if matches!(command, Some(Command::Present { .. })) {
+            self.presents.fetch_sub(1, Ordering::AcqRel);
+        }
+        command
+    }
+
+    /// Presents queued that the executor has not taken yet.
+    pub fn presents(&self) -> usize {
+        self.presents.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {

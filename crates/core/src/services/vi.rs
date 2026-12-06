@@ -296,6 +296,9 @@ impl Cpu {
             // s32 swap interval, u64 layer_id, s64 slot). The fence is 36 bytes,
             // so the crop is at 0x24 and the transform at 0x34.
             8255 => {
+                if self.hold_present() {
+                    return Ok(());
+                }
                 let data = self.ipc_request_data(tls);
                 let word = |at: u32| {
                     self.mem
@@ -416,6 +419,9 @@ impl Cpu {
             None => Vec::new(),
         };
 
+        if code == crate::display::buffer_queue::QUEUE_BUFFER && self.hold_present() {
+            return Ok(());
+        }
         let (reply, action) = self.display.transact(code, &request);
         if crate::trace::enabled(crate::trace::Trace::Nv) {
             crate::traceln!(
