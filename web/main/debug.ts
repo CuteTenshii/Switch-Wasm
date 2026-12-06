@@ -321,6 +321,9 @@ async function updateRenderDebug(): Promise<void> {
   for (const kind of ['textures', 'vertex', 'constants', 'index'] as const) {
     $(`render-read-${kind}`).textContent = formatBytes(r?.[kind] ?? 0);
   }
+  if (g.constantsPlaced !== undefined) {
+    $('render-read-constants').textContent += `, ${formatBytes(g.constantsPlaced)} uploaded`;
+  }
   const frames = Math.max(g.frames ?? 0, 1);
   for (const phase of RENDER_PHASES) {
     const total = g.times?.[phase];

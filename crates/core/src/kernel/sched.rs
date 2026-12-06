@@ -2,7 +2,6 @@
 
 use crate::cpu::*;
 use crate::kernel::cores::Handback;
-use crate::trace::Level;
 
 /// Instructions per 60 Hz display refresh at 1.02 GHz; vsync fires even without a present.
 pub const VSYNC_PERIOD_CYCLES: u64 = 1_020_000_000 / 60;
@@ -69,86 +68,10 @@ impl Cpu {
         &mut self,
         buffer: crate::gpu::DisplayBuffer,
     ) -> crate::Result<()> {
-        use crate::gpu::renderer::Submit;
-        self.complete_pending_present();
-        // A layer over one the device showed needs that one's pixels: bring its frame back first.
-        for (pid, shown) in self.machine.nv.gpu.take_device_shown_below(self.pid) {
-            let Some(mem) = self.machine.processes.get(&pid).map(|p| p.mem.clone()) else {
-                continue;
-            };
-            match self.machine.nv.gpu.submit_frame(pid, &mem, &shown)? {
-                Submit::Done => self.machine.nv.gpu.present(pid, &mem, &shown)?,
-                Submit::Queued(generation) => {
-                    self.pending_present.push_back((pid, shown, generation));
-                }
-                Submit::Full => {}
-            }
-        }
-        if self.pending_present.is_empty()
-            && self
-                .machine
-                .nv
-                .gpu
-                .present_on_device(self.pid, &self.mem, &buffer)?
-        {
-            if crate::trace::enabled(crate::trace::Trace::Nv) {
-                crate::traceln!("[vi] presented frame {} on the device", self.nv.gpu.frames);
-            }
-            return Ok(());
-        }
-        match self
-            .machine
+        self.machine
             .nv
             .gpu
-            .submit_frame(self.pid, &self.mem, &buffer)?
-        {
-            Submit::Done => {
-                self.machine.nv.gpu.present(self.pid, &self.mem, &buffer)?;
-                if crate::trace::enabled(crate::trace::Trace::Nv) {
-                    crate::traceln!("[vi] presented frame {}", self.nv.gpu.frames);
-                }
-            }
-            Submit::Queued(generation) => {
-                let pid = self.pid;
-                self.pending_present.push_back((pid, buffer, generation));
-            }
-            Submit::Full => {}
-        }
-        Ok(())
-    }
-
-    /// Present the queued frames whose surfaces have come back, oldest first.
-    pub(crate) fn complete_pending_present(&mut self) {
-        while let Some(&(pid, buffer, generation)) = self.pending_present.front() {
-            let Some(mem) = self.machine.processes.get(&pid).map(|p| p.mem.clone()) else {
-                self.pending_present.pop_front();
-                continue;
-            };
-            match self.machine.nv.gpu.frames_landed(pid, &mem) {
-                Ok(landed) if landed >= generation => {
-                    self.pending_present.pop_front();
-                    // The guest freed the buffer while its frame was in flight.
-                    if self.machine.nv.gpu.nvmap.by_id(buffer.nvmap_id).is_none() {
-                        continue;
-                    }
-                    if let Err(e) = self.machine.nv.gpu.present(pid, &mem, &buffer) {
-                        self.log(
-                            Level::Error,
-                            &format!("[vi] the deferred present failed: {e}"),
-                        );
-                    }
-                }
-                Ok(_) => return,
-                Err(e) => {
-                    // Drop the frame rather than stall the display.
-                    self.pending_present.pop_front();
-                    self.log(
-                        Level::Error,
-                        &format!("[vi] the deferred readback failed: {e}"),
-                    );
-                }
-            }
-        }
+            .present_when_landed(self.pid, &self.mem, &buffer)
     }
 
     /// Leave the request in the caller's buffer, unanswered, and have the call run again after

@@ -41,9 +41,9 @@ fn sample_frame(cpu: &mut switch_core::cpu::Cpu, frame: u64) -> Option<(HashMap<
     common::reach_frame(cpu, frame, u64::MAX)?;
 
     let mut seen: HashMap<u32, u64> = HashMap::new();
-    let start = cpu.nv.gpu.frames;
+    let start = cpu.nv.gpu.frames();
     let run = common::drive(cpu, Pace::Instructions, u64::MAX, |cpu, _| {
-        if cpu.nv.gpu.frames != start {
+        if cpu.nv.gpu.frames() != start {
             return Flow::Stop;
         }
         if let Ok(insn) = cpu.mem.fetch(cpu.get_pc()) {

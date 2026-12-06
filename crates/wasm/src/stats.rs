@@ -41,26 +41,27 @@ pub fn switch_jit_stats_json() -> String {
 pub fn switch_gpu_report_json() -> String {
     let s = session();
     // The frame count comes from the core; the backend only sees clears and draws.
-    let gpu = &s.cpu.nv.gpu;
+    let gpu = &mut s.cpu.nv.gpu;
     json::object(|o| {
         gpu.write_renderer_report(o);
-        o.field("frames", gpu.frames);
+        o.field("frames", gpu.frames());
     })
 }
 
 /// Whether the installed backend's loss has been logged; a newly installed one clears it.
 pub(crate) static GPU_LOSS_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the GPU backend has lost its device, logging why the first time. Cheap; polled
-/// every slice.
+/// Whether the backend of the executor on this thread has lost its device, logging why the
+/// first time. Cheap; polled after every slice or drain.
 #[wasm_bindgen]
 pub fn switch_gpu_lost() -> bool {
-    let s = session();
-    let Some(why) = s.cpu.nv.gpu.renderer_lost().map(str::to_owned) else {
+    let Some(why) =
+        crate::gpuworker::with_executor(|exec| exec.renderer_lost().map(str::to_owned)).flatten()
+    else {
         return false;
     };
     if !GPU_LOSS_LOGGED.swap(true, Ordering::Relaxed) {
-        s.cpu.log(Level::Error, &format!("[gpu] {why}"));
+        switch_core::trace::emit_at(Level::Error, &format!("[gpu] {why}"));
     }
     true
 }

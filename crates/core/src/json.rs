@@ -54,6 +54,23 @@ impl Object<'_> {
         self.out.push(':');
     }
 
+    /// The members of `object`, a JSON object as [`object`] writes it, as members of this one.
+    pub fn fields_of(&mut self, object: &str) -> &mut Self {
+        let members = object
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or_default();
+        if members.is_empty() {
+            return self;
+        }
+        if !self.empty {
+            self.out.push(',');
+        }
+        self.empty = false;
+        self.out.push_str(members);
+        self
+    }
+
     pub fn field(&mut self, key: &str, value: impl Value) -> &mut Self {
         self.key(key);
         value.write_json(self.out);

@@ -50,6 +50,9 @@ export interface GpuReport {
   pending?: number;
   // Bytes lifted from guest memory by `Uploads::of`, by category.
   read?: { textures: number; vertex: number; constants: number; index: number };
+  // Constant bank bytes uploaded to the device, and those a draw found there already.
+  constantsPlaced?: number;
+  constantsReused?: number;
   // Deswizzled texture bytes kept in the WebAssembly heap, and texture bytes on the device.
   textureCacheBytes?: number;
   deviceTextureBytes?: number;
@@ -586,8 +589,17 @@ export interface CallRequest {
   args: unknown[];
 }
 
-// What the page sends the worker: calls, and once at startup the canvas it paints.
-export type PageMessage = CallRequest | { type: 'screen'; canvas: OffscreenCanvas };
+// What the page sends the worker: calls; once at startup the port to the GPU worker the page
+// started, or why there is none; and the canvas, when the GPU runs on this worker.
+export type PageMessage =
+  | CallRequest
+  | { type: 'gpu'; port: MessagePort }
+  | { type: 'gpu'; error: string }
+  | { type: 'screen'; canvas: OffscreenCanvas };
+
+// What the page sends the GPU worker: once at startup the port to the emulator worker, then the
+// canvas, when the GPU runs there.
+export type GpuPageMessage = { port: MessagePort } | { canvas: OffscreenCanvas };
 
 // A log line's severity; the console shows those at or above its chosen level.
 export type LogLevel = 'error' | 'warn' | 'info' | 'log' | 'debug' | 'trace';
@@ -621,7 +633,8 @@ export interface SliceReport {
 export type WorkerMessage =
   | { type: 'reply'; id: number; ok: true; result: unknown }
   | { type: 'reply'; id: number; ok: false; error: string }
-  | { type: 'ready'; error?: string }
+  // `gpuWorker`: the GPU worker runs the GPU, so the canvas goes to it.
+  | { type: 'ready'; error?: string; gpuWorker?: boolean }
   | { type: 'log'; text: string; level: LogLevel }
   | { type: 'slice'; report: SliceReport }
   | { type: 'loop_failed'; error: string }

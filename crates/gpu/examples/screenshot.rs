@@ -235,7 +235,7 @@ fn main() {
         pace,
         cli.max_steps.unwrap_or(default_steps),
         |cpu, done| {
-            if cpu.nv.gpu.frames >= want {
+            if cpu.nv.gpu.frames() >= want {
                 return Flow::Stop;
             }
             debug.tick(cpu, done);
@@ -332,12 +332,12 @@ fn main() {
         dump_surface(&cpu, spec, out);
     }
 
-    let fb = &cpu.nv.gpu.framebuffer;
+    let fb = cpu.nv.gpu.framebuffer();
     if fb.is_empty() {
         println!("no frame");
         return;
     }
-    common::write_ppm(out, fb);
+    common::write_ppm(out, &fb);
 }
 
 /// The GPU backend configured from `device`, or the rasterizer when asked for or when no adapter opens.

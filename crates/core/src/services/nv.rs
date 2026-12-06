@@ -4,9 +4,6 @@ use crate::cpu::Cpu;
 use crate::trace::Level;
 use crate::Result;
 
-/// How long a submission waiting for the backend's readbacks sleeps before it is asked again.
-const GPU_WAIT_NS: i64 = 1_000_000;
-
 impl Cpu {
     /// `INvDrvServices`; command ids follow libnx's `services/nv.c`.
     pub(crate) fn nvdrv_request(
@@ -88,9 +85,12 @@ impl Cpu {
                     &inline_in,
                     &mut inline_out,
                 )?;
+                for handle in self.machine.nv.take_events_to_clear() {
+                    self.clear_event(handle);
+                }
                 // Unanswered, so the request is still in the buffer for the call to run again.
                 if std::mem::take(&mut self.machine.nv.ask_again) {
-                    self.retry_after(GPU_WAIT_NS);
+                    self.retry_after(crate::gpu::nvdrv::ASK_AGAIN_NS);
                     return Ok(());
                 }
                 if error != 0 {
@@ -174,6 +174,7 @@ impl Cpu {
                 let handle = self.alloc_event(node, fault);
                 if !fault {
                     self.signal_event(handle);
+                    self.machine.nv.set_event_handle(fd, event_id, handle);
                 }
                 self.write_ipc_reply(tls, 0, &[handle], &[], &error.to_le_bytes(), &[])
             }

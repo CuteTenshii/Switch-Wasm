@@ -765,15 +765,16 @@ impl Cpu {
         // Presents drive vsync.
         let refreshed =
             self.cycles.wrapping_sub(self.last_vsync_cycles) >= crate::cpu::VSYNC_PERIOD_CYCLES;
-        if self.nv.gpu.frames != self.last_vsync_frame || refreshed {
-            self.last_vsync_frame = self.nv.gpu.frames;
+        if self.nv.gpu.frames() != self.last_vsync_frame || refreshed {
+            self.last_vsync_frame = self.nv.gpu.frames();
             self.last_vsync_cycles = self.cycles;
             for vsync in self.vsync_events.clone() {
                 self.signal_event(vsync);
             }
         }
-        // `hid` ticks for the same reason.
+        // `hid` ticks for the same reason, and GPU fences may have passed.
         self.hid_tick();
+        self.signal_gpu_events();
         // Audio buffer events fire here; see `Cpu::audio_tick`.
         let next_buffer = self.audio_tick(&handles);
         // First ready handle; unmodelled handles count as ready.
@@ -803,6 +804,15 @@ impl Cpu {
         {
             self.pc = self.pc.wrapping_sub(4);
             self.park_on_events(self.next_display_tick());
+            return Ok(());
+        }
+        // A GPU fence passes when the work before it finishes, which nothing signals: look
+        // again shortly.
+        if self.nv.waits_on_gpu(&handles) {
+            self.pc = self.pc.wrapping_sub(4);
+            if let Some(again) = self.wait_deadline(crate::gpu::nvdrv::ASK_AGAIN_NS) {
+                self.sleep_until(again);
+            }
             return Ok(());
         }
         // Same for an audio buffer event: park until the buffer finishes.

@@ -66,7 +66,7 @@ fn main() {
     common::start_play(&mut cpu);
 
     if let Some(frame) = cli.from_frame {
-        common::run_to(&mut cpu, u64::MAX, |cpu| cpu.nv.gpu.frames >= frame);
+        common::run_to(&mut cpu, u64::MAX, |cpu| cpu.nv.gpu.frames() >= frame);
     }
     // Sample the pc once per slice to get branch targets, not mid-block addresses.
     let mut seen: BTreeSet<u32> = BTreeSet::new();

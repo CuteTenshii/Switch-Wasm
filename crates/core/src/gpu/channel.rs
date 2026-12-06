@@ -154,7 +154,6 @@ pub struct Channel {
     pub compute: EngineCompute,
     /// MAXWELL_CHANNEL_GPFIFO_A's own register file.
     pub gpfifo_regs: Registers,
-    pub gpfifo_entries: u32,
     pfifo: Pfifo,
     /// A submission stopped at a method waiting for the backend; see [`Channel::resume`].
     parked: Option<Parked>,
@@ -218,7 +217,6 @@ impl Channel {
             copy: EngineCopy::new(),
             compute: EngineCompute::new(),
             gpfifo_regs: Registers::new(),
-            gpfifo_entries: 0,
             pfifo: Pfifo::default(),
             parked: None,
             resume: None,

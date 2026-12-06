@@ -99,8 +99,8 @@ fn main() {
         if let Some(gate) = draw_gate.as_mut() {
             gate.tick(cpu);
         }
-        if cpu.nv.gpu.frames != frames_seen {
-            frames_seen = cpu.nv.gpu.frames;
+        if cpu.nv.gpu.frames() != frames_seen {
+            frames_seen = cpu.nv.gpu.frames();
             println!(
                 "frame {frames_seen} at {:.2}s, {} steps, {} on core 0",
                 started.elapsed().as_secs_f64(),
@@ -139,8 +139,8 @@ fn main() {
     }
 
     if let Some(out) = &cli.shot {
-        if !cpu.nv.gpu.framebuffer.is_empty() {
-            common::write_ppm(out, &cpu.nv.gpu.framebuffer);
+        if !cpu.nv.gpu.framebuffer().is_empty() {
+            common::write_ppm(out, &cpu.nv.gpu.framebuffer());
         }
     }
     profile.report();

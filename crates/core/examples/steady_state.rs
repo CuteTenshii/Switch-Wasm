@@ -61,7 +61,7 @@ fn main() {
         "frame {want_frame} at step {}; sampling the next {steps} instructions",
         boot.steps
     );
-    let before = cpu.nv.gpu.stats;
+    let before = cpu.nv.gpu.stats();
 
     let mut profile = Profile::new(INTERVAL, STACK_EVERY);
     let run = common::drive(&mut cpu, Pace::Instructions, steps, |cpu, done| {
@@ -75,8 +75,8 @@ fn main() {
     );
     profile.report();
 
-    let after = &cpu.nv.gpu.stats;
-    let frames = cpu.nv.gpu.frames - want_frame;
+    let after = &cpu.nv.gpu.stats();
+    let frames = cpu.nv.gpu.frames() - want_frame;
     println!(
         "window: frames +{frames}, draws +{}, clears +{}, copies +{}",
         after.draws - before.draws,

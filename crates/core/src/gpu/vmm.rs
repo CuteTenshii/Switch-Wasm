@@ -58,7 +58,7 @@ const TRANSLATION_WAYS: usize = 8;
 const RELEASES_KEPT: usize = 32;
 
 /// One `/dev/nvhost-as-gpu` fd.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AddressSpace {
     /// Negotiated by `INITIALIZE_EX`; 0 until then.
     pub big_page_size: u64,

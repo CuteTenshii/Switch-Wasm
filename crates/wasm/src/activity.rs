@@ -35,17 +35,18 @@ struct Counters {
 impl Counters {
     fn read(cpu: &Cpu) -> Counters {
         let gpu = &cpu.nv.gpu;
+        let stats = gpu.stats();
         Counters {
-            frames: gpu.frames,
-            draws: gpu.stats.draws,
-            draws_skipped: gpu.stats.draws_skipped,
-            clears: gpu.stats.clears,
-            clears_elided: gpu.stats.clears_elided,
-            copies: gpu.stats.copies,
-            dispatches: gpu.stats.dispatches,
-            pushbuffer_syncs: gpu.stats.pushbuffer_syncs,
-            parks: gpu.stats.parks,
-            indirect_draws: gpu.stats.indirect_draws,
+            frames: gpu.frames(),
+            draws: stats.draws,
+            draws_skipped: stats.draws_skipped,
+            clears: stats.clears,
+            clears_elided: stats.clears_elided,
+            copies: stats.copies,
+            dispatches: stats.dispatches,
+            pushbuffer_syncs: stats.pushbuffer_syncs,
+            parks: stats.parks,
+            indirect_draws: stats.indirect_draws,
             fs_failures: cpu.fs_activity.failures,
             audio: cpu.audio_activity(),
             input: cpu.npad_styles(),

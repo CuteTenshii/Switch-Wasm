@@ -96,7 +96,7 @@ impl Latch {
 
     /// Start or restart the wait; restarting extends it for earlier presses too.
     fn arm(&mut self, cpu: &Cpu) {
-        self.armed_at = cpu.nv.gpu.frames;
+        self.armed_at = cpu.nv.gpu.frames();
         self.slices = 0;
     }
 
@@ -162,7 +162,7 @@ impl Latch {
             return;
         }
         self.slices += 1;
-        let seen = cpu.nv.gpu.frames.wrapping_sub(self.armed_at) >= LATCH_FRAMES;
+        let seen = cpu.nv.gpu.frames().wrapping_sub(self.armed_at) >= LATCH_FRAMES;
         if !seen && self.slices < MAX_LATCH_SLICES {
             return;
         }

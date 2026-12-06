@@ -57,7 +57,7 @@ fn measure(layout: Layout, buffer: &DisplayBuffer, mem: &Memory, gpu: &mut Gpu) 
         unsampled_bytes: sampled.iter().filter(|seen| !**seen).count() as u32,
         lookups,
         pixels: u64::from(out_width) * u64::from(out_height),
-        checksum: gpu.framebuffer.pixels.iter().map(|&p| u64::from(p)).sum(),
+        checksum: gpu.framebuffer().pixels.iter().map(|&p| u64::from(p)).sum(),
     }
 }
 

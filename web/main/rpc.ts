@@ -1,11 +1,16 @@
 // Promise-based RPC to the emulator worker over postMessage.
 
-import type { CallRequest, Commands, PageMessage, WorkerMessage } from '../shared/protocol';
+import type { CallRequest, Commands, GpuPageMessage, PageMessage, WorkerMessage } from '../shared/protocol';
 import { spawnWorker } from '../shared/spawn';
+import executorUrl from '../worker/executor.ts?worker&url';
 import workerUrl from '../worker/index.ts?worker&url';
 import { log } from './log';
 
 let worker: Worker | null = null;
+// The GPU worker, until the emulator worker reports that the GPU runs on it instead.
+let gpuWorker: Worker | null = null;
+// Whether the emulator worker has reported which worker runs the GPU.
+let gpuDecided = false;
 let startResolve!: () => void;
 let startReject!: (err: Error) => void;
 const started = new Promise<void>((resolve, reject) => {
@@ -92,6 +97,8 @@ export function initWorker(): void {
         log(d.text, d.level);
         break;
       case 'ready':
+        gpuDecided = true;
+        if (!d.gpuWorker) dropGpuWorker();
         // A core that failed to load still reports ready, with the error.
         if (d.error) {
           failStart(`The WebAssembly core did not load (${d.error})`);
@@ -104,6 +111,32 @@ export function initWorker(): void {
         for (const handler of (listeners[d.type] ?? []) as ((message: WorkerMessage) => void)[]) handler(d);
     }
   };
+  startGpuWorker(worker);
+}
+
+// Start the GPU worker beside the emulator worker, joined to it by a channel. A child of the
+// page, not of the emulator worker: Firefox never shows the frames of a WebGPU canvas a nested
+// worker configures after its parent has started a title.
+function startGpuWorker(emulator: Worker): void {
+  const channel = new MessageChannel();
+  gpuWorker = spawnWorker(executorUrl, 'GPU', (why) => {
+    if (gpuDecided) {
+      log(`[gpu] ${why}`, 'error');
+      return;
+    }
+    emulator.postMessage({ type: 'gpu', error: why } satisfies PageMessage);
+  });
+  // It talks to the emulator worker over the channel; only its log lines come here.
+  gpuWorker.onmessage = (e: MessageEvent<WorkerMessage>) => {
+    if (e.data.type === 'log') log(e.data.text, e.data.level);
+  };
+  gpuWorker.postMessage({ port: channel.port2 } satisfies GpuPageMessage, [channel.port2]);
+  emulator.postMessage({ type: 'gpu', port: channel.port1 } satisfies PageMessage, [channel.port1]);
+}
+
+function dropGpuWorker(): void {
+  gpuWorker?.terminate();
+  gpuWorker = null;
 }
 
 // A worker that never started answers nothing, so its calls fail now rather than hang.
@@ -111,12 +144,15 @@ function failStart(why: string): void {
   startFailure = why;
   worker?.terminate();
   worker = null;
+  dropGpuWorker();
   for (const p of pending.values()) p.reject(new Error(why));
   pending.clear();
   startReject(new Error(why));
 }
 
-// Give the worker the canvas; it paints every frame from then on.
+// Give the canvas to the worker that runs the GPU, once the emulator worker has said which; it
+// paints every frame from then on.
 export function attachScreen(canvas: OffscreenCanvas): void {
-  worker?.postMessage({ type: 'screen', canvas } satisfies PageMessage, [canvas]);
+  if (gpuWorker) gpuWorker.postMessage({ canvas } satisfies GpuPageMessage, [canvas]);
+  else worker?.postMessage({ type: 'screen', canvas } satisfies PageMessage, [canvas]);
 }

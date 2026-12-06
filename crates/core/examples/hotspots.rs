@@ -79,9 +79,9 @@ fn main() {
     let mut by_page: HashMap<u32, u64> = HashMap::new();
     let mut by_top = [0u64; 256];
     let mut by_group: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let stop = cpu.nv.gpu.frames + cli.frames;
+    let stop = cpu.nv.gpu.frames() + cli.frames;
     let run = common::drive(&mut cpu, Pace::Instructions, u64::MAX, |cpu, _| {
-        if cpu.nv.gpu.frames >= stop {
+        if cpu.nv.gpu.frames() >= stop {
             return Flow::Stop;
         }
         let pc = cpu.get_pc();

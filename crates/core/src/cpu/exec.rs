@@ -131,7 +131,7 @@ impl Cpu {
     }
 
     pub(crate) fn run_engine(&mut self, max_steps: u64) -> Result<RunReport> {
-        self.complete_pending_present();
+        self.machine.nv.gpu.catch_up();
         if self.jit_enabled && !self.trace_enabled {
             return self.run_translated(max_steps);
         }

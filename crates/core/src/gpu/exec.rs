@@ -1,6 +1,6 @@
 //! Execution context handed to the engines while a channel's pushbuffer runs.
 
-use crate::gpu::syncpt::Host1x;
+use crate::gpu::syncpt::Syncpoints;
 use crate::gpu::vmm::AddressSpace;
 use crate::mem::Memory;
 use crate::{Error, Result};
@@ -44,7 +44,7 @@ pub struct ExecCtx<'a> {
     pub vmm: &'a AddressSpace,
     /// Which address space `vmm` is, for backends that keep state per address space.
     pub as_id: u32,
-    pub host1x: &'a mut Host1x,
+    pub host1x: &'a Syncpoints,
     pub stats: &'a mut GpuStats,
     /// Emit a per-method trace to stderr (`TRACE_GPU`).
     pub trace: bool,

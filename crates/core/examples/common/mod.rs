@@ -37,6 +37,10 @@ pub struct Shared {
     /// Present as fast as the guest asks instead of pacing to 60 Hz.
     #[arg(long)]
     no_vsync_throttle: bool,
+    /// Queue GPU work and run it between slices, behind the guest, as the browser's GPU
+    /// worker does, instead of inside the submit call.
+    #[arg(long)]
+    queue_gpu: bool,
     /// Write everything the tool prints, its output and its errors, to this file as it prints it.
     #[arg(long, value_name = "FILE")]
     log: Option<std::path::PathBuf>,
@@ -298,7 +302,7 @@ fn trace_from_frame(flags: &Flags) -> Option<u64> {
 /// The POSIX time a host tool's console starts at: fixed, so runs repeat step for step.
 const UNIX_TIME: i64 = 1_790_000_000;
 
-/// A machine with the `--no-jit` and `--no-vsync-throttle` flags applied.
+/// A machine with the `--no-jit`, `--no-vsync-throttle` and `--queue-gpu` flags applied.
 pub fn new_cpu() -> Cpu {
     let jit = !flags().shared.no_jit;
     if jit && !switch_jit::has_jit_host() {
@@ -313,6 +317,9 @@ pub fn new_cpu() -> Cpu {
     let mut cpu = Cpu::new();
     cpu.set_jit_enabled(jit);
     cpu.set_vsync_throttle(!flags().shared.no_vsync_throttle);
+    if flags().shared.queue_gpu {
+        cpu.nv.gpu.queue_work();
+    }
     cpu.set_unix_time(UNIX_TIME);
     cpu
 }
@@ -494,7 +501,7 @@ fn apply_docked(cpu: &mut Cpu) {
 /// `--docked=FRAME`: dock once that frame is presented; call once per tick of a run loop.
 pub fn dock_when_due(cpu: &mut Cpu) {
     if let Some(Some(at)) = flags().boot.docked {
-        if cpu.nv.gpu.frames >= at {
+        if cpu.nv.gpu.frames() >= at {
             cpu.set_operation_mode(switch_core::cpu::OperationMode::Docked);
         }
     }
@@ -813,7 +820,7 @@ impl DrawGate {
     }
 
     pub fn tick(&mut self, cpu: &mut Cpu) {
-        if cpu.nv.gpu.frames >= self.from {
+        if cpu.nv.gpu.frames() >= self.from {
             if let Some(real) = self.real.take() {
                 cpu.nv.gpu.set_renderer(real);
             }
@@ -847,10 +854,10 @@ pub fn shoot(cpu: &Cpu, out: &str, last: &mut u64) {
     let Some(every) = flags().shots.shots_every else {
         return;
     };
-    let frame = cpu.nv.gpu.frames;
-    if frame != *last && frame.is_multiple_of(every) && !cpu.nv.gpu.framebuffer.is_empty() {
+    let frame = cpu.nv.gpu.frames();
+    if frame != *last && frame.is_multiple_of(every) && !cpu.nv.gpu.framebuffer().is_empty() {
         *last = frame;
-        write_ppm(format!("{out}.{frame}.ppm"), &cpu.nv.gpu.framebuffer);
+        write_ppm(format!("{out}.{frame}.ppm"), &cpu.nv.gpu.framebuffer());
     }
 }
 
@@ -997,23 +1004,23 @@ impl FrameTimes {
     fn new(cpu: &Cpu) -> FrameTimes {
         FrameTimes {
             on: flags().report.frame_times,
-            last_count: cpu.nv.gpu.frames,
+            last_count: cpu.nv.gpu.frames(),
             last_at: Instant::now(),
             deltas: Vec::new(),
         }
     }
 
     fn sample(&mut self, cpu: &Cpu) {
-        if !self.on || cpu.nv.gpu.frames == self.last_count {
+        if !self.on || cpu.nv.gpu.frames() == self.last_count {
             return;
         }
         let now = Instant::now();
         // Share a multi-present slice's time out evenly.
-        let presented = cpu.nv.gpu.frames - self.last_count;
+        let presented = cpu.nv.gpu.frames() - self.last_count;
         let each = now.duration_since(self.last_at).as_secs_f64() / presented as f64;
         self.deltas
             .extend(std::iter::repeat_n(each, presented as usize));
-        self.last_count = cpu.nv.gpu.frames;
+        self.last_count = cpu.nv.gpu.frames();
         self.last_at = now;
     }
 
@@ -1050,7 +1057,7 @@ pub fn drive(
     let mut trace_from = trace_from_frame(flags());
     while run.steps < budget && !cpu.halted {
         frames.sample(cpu);
-        if trace_from.is_some_and(|from| cpu.nv.gpu.frames >= from) {
+        if trace_from.is_some_and(|from| cpu.nv.gpu.frames() >= from) {
             trace_from = None;
             switch_core::trace::set_mask(&channels(flags()));
         }
@@ -1107,13 +1114,14 @@ pub fn run_to(cpu: &mut Cpu, budget: u64, mut until: impl FnMut(&Cpu) -> bool) -
 
 /// Run until frame `frame` is presented; `None`, after saying why, if it never is.
 pub fn reach_frame(cpu: &mut Cpu, frame: u64, budget: u64) -> Option<Run> {
-    let run = run_to(cpu, budget, |cpu| cpu.nv.gpu.frames >= frame);
-    if cpu.nv.gpu.frames >= frame {
+    let run = run_to(cpu, budget, |cpu| cpu.nv.gpu.frames() >= frame);
+    if cpu.nv.gpu.frames() >= frame {
         return Some(run);
     }
     println!(
         "never reached frame {frame}: stopped at {} after {} steps",
-        cpu.nv.gpu.frames, run.steps
+        cpu.nv.gpu.frames(),
+        run.steps
     );
     report(cpu, &run);
     None
@@ -1169,7 +1177,9 @@ pub fn report(cpu: &mut Cpu, run: &Run) {
     }
     println!(
         "steps={} frames={} stats={:?}",
-        run.steps, cpu.nv.gpu.frames, cpu.nv.gpu.stats
+        run.steps,
+        cpu.nv.gpu.frames(),
+        cpu.nv.gpu.stats()
     );
     // What the engines refused and why, as the page's activity report lists it.
     for (kind, why, times) in cpu.nv.gpu.take_activity().take_refusals() {

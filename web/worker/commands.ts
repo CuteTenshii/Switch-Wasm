@@ -5,11 +5,11 @@ import type {
   NetConnection, NetStatus, OpenedContainer, PeekedTitle, ThreadReading,
 } from '../shared/protocol';
 import { noteRegistered, reportActivity } from './activity';
-import { tryGpu } from './gpu';
+import { clearScreen, paint, tryGpuHere } from './gpuworker';
 import { setInstalled } from './games';
 import { flushLog } from './log';
 import {
-  switch_audio_json, switch_clear_screen, switch_console_settings_json, switch_set_console_settings,
+  switch_audio_json, switch_console_settings_json, switch_set_console_settings,
   switch_control_icon, switch_control_json, switch_end_title, switch_flush_storage, switch_force_software, switch_get_reg,
   switch_get_steps, switch_gpu_report_json, switch_guest_fatal, switch_guest_ram, switch_halted,
   switch_jit_stats_json, switch_keyboard_answer, switch_last_error, switch_load_control,
@@ -24,7 +24,7 @@ import {
   switch_set_trace, switch_set_trace_channels, switch_store_profile_edits, switch_thread_dump,
   switch_user_stage, switch_users_commit,
 } from '@core/switch_wasm.js';
-import { paint, pauseLoop, startLoop, stopLoop } from './loop';
+import { pauseLoop, startLoop, stopLoop } from './loop';
 import { STORAGE } from './storage';
 import { core, parseOr } from './wasm';
 
@@ -121,7 +121,7 @@ export const CMD = {
   run(budget) {
     const steps = switch_run(budget);
     paint();
-    tryGpu();
+    tryGpuHere();
     reportActivity(steps < budget);
     return steps;
   },
@@ -129,7 +129,7 @@ export const CMD = {
   pauseLoop,
   restoreStorage: switch_restore_storage,
   flushStorage: switch_flush_storage,
-  clearScreen: switch_clear_screen,
+  clearScreen,
   halted: switch_halted,
   guestFatal: switch_guest_fatal,
   flushLog: flushLog,

@@ -64,7 +64,7 @@ fn checksum(bytes: impl IntoIterator<Item = u8>) -> u64 {
 
 /// One fact per line, so a disagreement prints as the differing lines.
 fn state(cpu: &Cpu) -> Vec<String> {
-    let fb = &cpu.nv.gpu.framebuffer;
+    let fb = cpu.nv.gpu.framebuffer();
     let mut lines = vec![
         format!(
             "steps={} cycles={} halted={}",
@@ -83,7 +83,7 @@ fn state(cpu: &Cpu) -> Vec<String> {
         ),
         format!(
             "frames={} framebuffer {}x{} checksum {:#x}",
-            cpu.nv.gpu.frames,
+            cpu.nv.gpu.frames(),
             fb.width,
             fb.height,
             checksum(fb.pixels.iter().flat_map(|p| p.to_le_bytes()))

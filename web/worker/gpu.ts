@@ -1,10 +1,11 @@
-// Installing the WebGPU backend between run slices, and replacing a lost device.
+// Installing the WebGPU backend on the worker that runs the GPU executor, and replacing a lost
+// device.
 
 import { switch_gpu_lost, switch_gpu_open } from '@core/switch_wasm.js';
 import { workerLog } from './log';
 
-// GPU install state. Installed as the loop starts, between slices: opening a device
-// needs promises a slice cannot await.
+// GPU install state. Opening a device needs promises, so it is asked for between slices or
+// drains and installs once they resolve.
 let gpu: 'no' | 'trying' | 'done' | 'never' = 'no';
 
 const INSTALLED = 'installed';
@@ -38,6 +39,12 @@ if (typeof GPUAdapter !== 'undefined') {
 // Lost-device replacements before the rasterizer keeps the session.
 const GPU_REOPENS = 3;
 let gpuReopens = 0;
+
+// A new executor has no device: open one for it, with every reopen still to spend.
+export function resetGpu(): void {
+  gpu = 'no';
+  gpuReopens = 0;
+}
 
 export function tryGpu(): void {
   if (!GPU_BACKEND_READY) {

@@ -3,13 +3,13 @@
 //! `nvidia/ioctl` sources.
 
 use crate::gpu::multimedia::{Engine, Submitted, Video};
-use crate::gpu::syncpt::NvFence;
+use crate::gpu::syncpt::{NvFence, EVENT_COUNT};
 use crate::gpu::vmm::{
     BIG_REGION_END, FLAG_FIXED_OFFSET, FLAG_REMAP_SUB_RANGE, SMALL_PAGE_SIZE, SMALL_REGION_BASE,
     SMALL_REGION_END,
 };
 use crate::gpu::Gpu;
-use crate::mem::Memory;
+use crate::mem::{AddressSpace as GuestMemory, Memory};
 use crate::Result;
 use std::collections::HashMap;
 
@@ -116,6 +116,21 @@ impl ZbcTable {
     }
 }
 
+/// How long a call that cannot answer yet waits before it is asked again; a wait for a
+/// syncpoint counts its time out in these.
+pub const ASK_AGAIN_NS: i64 = 1_000_000;
+
+/// Where a wait for a fence stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Reached,
+    /// No work handed out will raise the syncpoint that far, so nothing will.
+    Unreserved,
+    TimedOut,
+    /// Work handed out will reach it: ask again.
+    Waiting,
+}
+
 #[derive(Debug)]
 pub struct NvDrv {
     pub gpu: Gpu,
@@ -132,6 +147,15 @@ pub struct NvDrv {
     pub video: Video,
     /// Set by an ioctl that cannot answer yet, to be asked again; see [`Gpu::submit`].
     pub ask_again: bool,
+    /// How long each fence waited for has been waited for, in [`ASK_AGAIN_NS`] steps.
+    waited: HashMap<NvFence, u32>,
+    /// The kernel event `nvQueryEvent` gave for each `/dev/nvhost-ctrl` event slot.
+    event_handles: [Option<u64>; EVENT_COUNT],
+    /// Slots `EventWaitAsync` left waiting for their fence, whose kernel events are cleared
+    /// until it passes.
+    waiting_slots: Vec<usize>,
+    /// Kernel events of slots just left waiting, for the caller to clear.
+    to_clear: Vec<u64>,
 }
 
 impl Default for NvDrv {
@@ -145,6 +169,10 @@ impl NvDrv {
         NvDrv {
             gpu: Gpu::new(),
             ask_again: false,
+            waited: HashMap::new(),
+            event_handles: [None; EVENT_COUNT],
+            waiting_slots: Vec::new(),
+            to_clear: Vec::new(),
             files: HashMap::new(),
             next_fd: 1,
             transfer_mem_size: 0,
@@ -226,9 +254,7 @@ impl NvDrv {
                 NV_OK
             }
             Some(NvFile::Channel { channel_id }) => {
-                if let Some(chan) = self.gpu.channels.remove(&channel_id) {
-                    self.gpu.host1x.release(chan.syncpt);
-                }
+                self.gpu.close_channel(channel_id);
                 NV_OK
             }
             Some(NvFile::Multimedia { channel_id, .. }) => {
@@ -259,7 +285,7 @@ impl NvDrv {
     pub fn ioctl(
         &mut self,
         owner: u64,
-        mem: &Memory,
+        mem: &GuestMemory,
         fd: u32,
         request: u32,
         data: &mut [u8],
@@ -327,6 +353,68 @@ impl NvDrv {
         }
     }
 
+    /// Remember the kernel event `nvQueryEvent` made for `event_id` on a `/dev/nvhost-ctrl`
+    /// fd, so the slot can signal it once a fence it waits for passes.
+    pub fn set_event_handle(&mut self, fd: u32, event_id: u32, handle: u64) {
+        if matches!(self.file(fd), Some(NvFile::NvHostCtrl)) {
+            self.event_handles[event_id.min(63) as usize] = Some(handle);
+        }
+    }
+
+    /// Kernel events of slots just left waiting for a fence, which must read unsignalled.
+    pub fn take_events_to_clear(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.to_clear)
+    }
+
+    /// Kernel events of the waiting slots whose fences have passed, now signalled.
+    pub fn take_reached_events(&mut self) -> Vec<u64> {
+        if self.waiting_slots.is_empty() {
+            return Vec::new();
+        }
+        let host1x = &mut self.gpu.host1x;
+        let mut reached = Vec::new();
+        self.waiting_slots.retain(|&slot| {
+            let fence = host1x.events[slot].fence;
+            let passed = host1x.is_expired(fence.id, fence.value).unwrap_or(true);
+            if passed {
+                host1x.events[slot].signalled = true;
+                reached.extend(self.event_handles[slot]);
+            }
+            !passed
+        });
+        reached
+    }
+
+    /// Whether any of `handles` is the kernel event of a slot still waiting for its fence.
+    pub fn waits_on_gpu(&self, handles: &[u64]) -> bool {
+        self.waiting_slots
+            .iter()
+            .any(|&slot| self.event_handles[slot].is_some_and(|h| handles.contains(&h)))
+    }
+
+    /// Where a wait of at most `timeout_ms` (`u32::MAX`: no limit) for `fence` stands, asking
+    /// for the call again while work handed out has yet to reach it.
+    fn wait_for(&mut self, fence: NvFence, timeout_ms: u32) -> Result<Wait> {
+        let host1x = &self.gpu.host1x;
+        if host1x.is_expired(fence.id, fence.value)? {
+            self.waited.remove(&fence);
+            return Ok(Wait::Reached);
+        }
+        if !host1x.is_outstanding(fence.id, fence.value)? {
+            self.waited.remove(&fence);
+            return Ok(Wait::Unreserved);
+        }
+        let waited = self.waited.entry(fence).or_insert(0);
+        let step_ms = (ASK_AGAIN_NS / 1_000_000) as u32;
+        if timeout_ms != u32::MAX && *waited >= timeout_ms {
+            self.waited.remove(&fence);
+            return Ok(Wait::TimedOut);
+        }
+        *waited = waited.saturating_add(step_ms);
+        self.ask_again = true;
+        Ok(Wait::Waiting)
+    }
+
     // -- /dev/nvmap ------------------------------------------------------
 
     fn nvmap_ioctl(&mut self, nr: u32, data: &mut [u8]) -> Result<u32> {
@@ -375,6 +463,9 @@ impl NvDrv {
                 let handle = read_u32(data, 0);
                 match self.gpu.nvmap.free(handle) {
                     Some(h) => {
+                        if h.refcount == 0 {
+                            self.gpu.forget_buffer(h.id);
+                        }
                         write_u64(data, 8, h.refcount as u64);
                         write_u32(data, 0x10, h.size);
                         write_u32(data, 0x14, if h.refcount > 0 { 1 } else { 0 });
@@ -425,15 +516,16 @@ impl NvDrv {
                 self.gpu.host1x.increment(read_u32(data, 0))?;
                 Ok(NV_OK)
             }
-            // SyncptWait / SyncptWaitEx: submissions retire inside their ioctl.
+            // SyncptWait / SyncptWaitEx { in id, threshold, timeout_ms }: waits while work
+            // handed out has yet to reach the threshold; nothing else can advance it.
             0x16 | 0x19 => {
-                let id = read_u32(data, 0);
-                let threshold = read_u32(data, 4);
-                if self.gpu.host1x.is_expired(id, threshold)? {
-                    Ok(NV_OK)
-                } else {
-                    // Nothing else can advance it, so report the timeout.
-                    Ok(NV_INVALID_STATE)
+                let fence = NvFence {
+                    id: read_u32(data, 0),
+                    value: read_u32(data, 4),
+                };
+                match self.wait_for(fence, read_u32(data, 8))? {
+                    Wait::Reached | Wait::Waiting => Ok(NV_OK),
+                    Wait::Unreserved | Wait::TimedOut => Ok(NV_INVALID_STATE),
                 }
             }
             // SyncptReadMax { in id; out value }
@@ -464,10 +556,20 @@ impl NvDrv {
                     .unregister_event(read_u32(data, 0).min(63))?;
                 Ok(NV_OK)
             }
-            // EventWait { in syncpt_id, threshold, timeout; inout value }
+            // EventWait { in syncpt_id, threshold, timeout; inout value }: waits while work
+            // handed out has yet to reach the threshold.
             0x1D => {
                 let id = read_u32(data, 0);
                 let threshold = read_u32(data, 4);
+                let fence = NvFence {
+                    id,
+                    value: threshold,
+                };
+                match self.wait_for(fence, read_u32(data, 8))? {
+                    Wait::Waiting => return Ok(NV_OK),
+                    Wait::TimedOut => return Ok(NV_INVALID_STATE),
+                    Wait::Reached | Wait::Unreserved => {}
+                }
                 let slot = read_u32(data, 0x0C);
                 if let Some(event) = self.gpu.host1x.events.get_mut(slot.min(63) as usize) {
                     event.fence = NvFence {
@@ -491,23 +593,29 @@ impl NvDrv {
                 }
                 Ok(NV_CONFIG_VAR_NOT_FOUND)
             }
-            // EventWaitAsync { in syncpt_id, threshold, timeout, event_id }: the fence has
-            // already passed, so the slot is signalled on arrival.
+            // EventWaitAsync { in syncpt_id, threshold, timeout, event_id }: the slot is
+            // signalled once the fence passes, at once when it has or nothing will raise it.
             0x1E => {
-                let id = read_u32(data, 0);
-                let threshold = read_u32(data, 4);
+                let fence = NvFence {
+                    id: read_u32(data, 0),
+                    value: read_u32(data, 4),
+                };
                 let slot = read_u32(data, 0x0C) as usize;
-                match self.gpu.host1x.events.get_mut(slot) {
-                    Some(event) => {
-                        event.fence = NvFence {
-                            id,
-                            value: threshold,
-                        };
-                        event.signalled = true;
-                        Ok(NV_OK)
-                    }
-                    None => Ok(NV_BAD_PARAMETER),
+                if slot >= EVENT_COUNT {
+                    return Ok(NV_BAD_PARAMETER);
                 }
+                // A slot no kernel event is known for is signalled at once, as nothing could
+                // wake a wait on it later.
+                let waits = self.event_handles[slot].is_some()
+                    && self.gpu.host1x.is_outstanding(fence.id, fence.value)?;
+                let event = &mut self.gpu.host1x.events[slot];
+                event.fence = fence;
+                event.signalled = !waits;
+                if waits && !self.waiting_slots.contains(&slot) {
+                    self.waiting_slots.push(slot);
+                    self.to_clear.extend(self.event_handles[slot]);
+                }
+                Ok(NV_OK)
             }
             _ => Ok(NV_NOT_IMPLEMENTED),
         }
@@ -618,7 +726,7 @@ impl NvDrv {
             }
             // GetGpuTime { out u64 timestamp, u64 reserved }
             0x1C => {
-                write_u64(data, 0, self.gpu.stats.submissions * 1_000_000);
+                write_u64(data, 0, self.gpu.stats().submissions * 1_000_000);
                 write_u64(data, 8, 0);
                 Ok(NV_OK)
             }
@@ -654,7 +762,7 @@ impl NvDrv {
                 match self.file(channel_fd) {
                     Some(NvFile::Channel { channel_id }) => {
                         let channel_id = *channel_id;
-                        self.gpu.channel_mut(channel_id)?.as_id = Some(as_id);
+                        self.gpu.bind_channel(channel_id, as_id)?;
                         Ok(NV_OK)
                     }
                     _ => Ok(NV_BAD_PARAMETER),
@@ -777,9 +885,9 @@ impl NvDrv {
                     ),
                     (
                         SMALL_REGION_END,
-                        self.gpu.address_space_mut(as_id)?.big_page_size,
+                        self.gpu.address_space(as_id)?.big_page_size,
                         (BIG_REGION_END - SMALL_REGION_END)
-                            / self.gpu.address_spaces[&as_id].big_page_size.max(1),
+                            / self.gpu.address_space(as_id)?.big_page_size.max(1),
                     ),
                 ];
                 for (i, (offset, page_size, pages)) in regions.iter().enumerate() {
@@ -921,7 +1029,7 @@ impl NvDrv {
 
     fn channel_ioctl(
         &mut self,
-        mem: &Memory,
+        mem: &GuestMemory,
         channel_id: u32,
         ioc_type: u32,
         nr: u32,
@@ -985,9 +1093,8 @@ impl NvDrv {
             // AllocGpfifoEx2 { num_entries; flags; unk0; out fence; unk1..3 }
             (TYPE_CHANNEL, 0x1A) => {
                 let num_entries = read_u32(data, 0);
-                let chan = self.gpu.channel_mut(channel_id)?;
-                chan.gpfifo_entries = num_entries;
-                let syncpt = chan.syncpt;
+                self.gpu.set_gpfifo_entries(channel_id, num_entries)?;
+                let syncpt = self.gpu.channel(channel_id)?.syncpt;
                 let value = self.gpu.host1x.read(syncpt)?;
                 write_u32(data, 0x0C, syncpt);
                 write_u32(data, 0x10, value);
@@ -1007,7 +1114,7 @@ impl NvDrv {
 
             // GetSyncpt { in module id; out syncpt }
             (TYPE_NVHOST, 0x02) => {
-                let syncpt = self.gpu.channel_mut(channel_id)?.syncpt;
+                let syncpt = self.gpu.channel(channel_id)?.syncpt;
                 write_u32(data, 4, syncpt);
                 Ok(NV_OK)
             }
@@ -1145,7 +1252,14 @@ mod tests {
 
     const IOWR: u32 = 3;
 
-    fn ioctl(drv: &mut NvDrv, mem: &Memory, fd: u32, ty: u32, nr: u32, data: &mut [u8]) -> u32 {
+    fn ioctl(
+        drv: &mut NvDrv,
+        mem: &GuestMemory,
+        fd: u32,
+        ty: u32,
+        nr: u32,
+        data: &mut [u8],
+    ) -> u32 {
         let mut inline_out = Vec::new();
         let request = make_ioctl(IOWR, ty, nr, data.len() as u32);
         drv.ioctl(1, mem, fd, request, data, &[], &mut inline_out)
@@ -1181,7 +1295,7 @@ mod tests {
     fn a_file_answers_only_the_process_that_opened_it_and_goes_with_it() {
         const OTHER: u64 = 2;
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvmap").unwrap();
         let mut create = [0u8; 8];
         write_u32(&mut create, 0, 0x2000);
@@ -1216,7 +1330,7 @@ mod tests {
     #[test]
     fn nvmap_create_alloc_and_param() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvmap").unwrap();
 
         let mut create = [0u8; 8];
@@ -1251,7 +1365,7 @@ mod tests {
     /// [`ioctl`], also returning the out-of-line reply.
     fn ioctl_out(
         drv: &mut NvDrv,
-        mem: &Memory,
+        mem: &GuestMemory,
         fd: u32,
         ty: u32,
         nr: u32,
@@ -1269,7 +1383,7 @@ mod tests {
     fn the_virtual_sm_map_names_a_gpc_and_a_tpc_for_every_shader_unit() {
         // The VsmsMapping buffer is sized from `GetCharacteristics`' TPC count.
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl-gpu").unwrap();
         let mut arg = [0u8; 8];
         let (code, map) = ioctl_out(&mut drv, &mem, fd, TYPE_CTRL_GPU, 0x13, &mut arg);
@@ -1299,7 +1413,7 @@ mod tests {
     #[test]
     fn the_zbc_table_hands_back_the_clear_values_it_was_given() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl-gpu").unwrap();
 
         // ZbcSetTable { color_ds[4], color_l2[4], depth, format, type }.
@@ -1362,7 +1476,7 @@ mod tests {
     #[test]
     fn a_full_zbc_table_is_refused_rather_than_silently_dropping_entries() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl-gpu").unwrap();
         let mut set = [0u8; 0x2C];
         write_u32(&mut set, 0x28, ZBC_TYPE_DEPTH);
@@ -1385,7 +1499,7 @@ mod tests {
     #[test]
     fn get_config_refuses_every_key() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl").unwrap();
 
         // domain[0x41], key[0x41], value[0x101].
@@ -1405,7 +1519,7 @@ mod tests {
     #[test]
     fn an_event_is_signalled_by_the_ioctls_that_say_so() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl").unwrap();
 
         let mut arg = [0u8; 0x10];
@@ -1442,11 +1556,111 @@ mod tests {
         assert!(drv.gpu.host1x.events[7].signalled);
     }
 
+    /// A `/dev/nvhost-ctrl` fd and a syncpoint with one increment handed out and not done.
+    fn outstanding_fence(drv: &mut NvDrv) -> (u32, NvFence) {
+        let (fd, _) = drv.open(1, "/dev/nvhost-ctrl").unwrap();
+        let id = drv.gpu.host1x.allocate().unwrap();
+        let value = drv.gpu.host1x.incr_max(id, 1).unwrap();
+        (fd, NvFence { id, value })
+    }
+
+    fn wait_args(fence: NvFence, timeout_ms: u32, slot: u32) -> [u8; 0x10] {
+        let mut arg = [0u8; 0x10];
+        write_u32(&mut arg, 0, fence.id);
+        write_u32(&mut arg, 4, fence.value);
+        write_u32(&mut arg, 8, timeout_ms);
+        write_u32(&mut arg, 0x0C, slot);
+        arg
+    }
+
+    #[test]
+    fn a_syncpoint_wait_is_asked_again_until_the_work_before_it_finishes() {
+        let mut drv = NvDrv::new();
+        let mem = GuestMemory::new();
+        let (fd, fence) = outstanding_fence(&mut drv);
+        for nr in [0x16, 0x1D] {
+            let mut arg = wait_args(fence, u32::MAX, 2);
+            assert_eq!(ioctl(&mut drv, &mem, fd, TYPE_NVHOST, nr, &mut arg), NV_OK);
+            assert!(std::mem::take(&mut drv.ask_again), "{nr:#x} answered early");
+        }
+        drv.gpu.host1x.points().set(fence.id, fence.value).unwrap();
+        for nr in [0x16, 0x1D] {
+            let mut arg = wait_args(fence, u32::MAX, 2);
+            assert_eq!(ioctl(&mut drv, &mem, fd, TYPE_NVHOST, nr, &mut arg), NV_OK);
+            assert!(!drv.ask_again, "{nr:#x} still waits");
+        }
+        assert!(drv.gpu.host1x.events[2].signalled);
+    }
+
+    #[test]
+    fn a_syncpoint_wait_times_out_once_its_timeout_has_gone() {
+        let mut drv = NvDrv::new();
+        let mem = GuestMemory::new();
+        let (fd, fence) = outstanding_fence(&mut drv);
+        let timeout_ms = 3;
+        let mut asked = 0;
+        let answer = loop {
+            let mut arg = wait_args(fence, timeout_ms, 0);
+            let answer = ioctl(&mut drv, &mem, fd, TYPE_NVHOST, 0x16, &mut arg);
+            if !std::mem::take(&mut drv.ask_again) {
+                break answer;
+            }
+            asked += 1;
+            assert!(asked <= timeout_ms, "the wait outlived its timeout");
+        };
+        assert_eq!(answer, NV_INVALID_STATE);
+        assert_eq!(u64::from(asked) * ASK_AGAIN_NS as u64, 3_000_000);
+    }
+
+    /// Nothing handed out will raise the syncpoint that far, so waiting would only time out.
+    #[test]
+    fn a_wait_past_every_reserved_increment_answers_at_once() {
+        let mut drv = NvDrv::new();
+        let mem = GuestMemory::new();
+        let (fd, fence) = outstanding_fence(&mut drv);
+        let beyond = NvFence {
+            value: fence.value + 1,
+            ..fence
+        };
+        let mut arg = wait_args(beyond, u32::MAX, 0);
+        assert_eq!(
+            ioctl(&mut drv, &mem, fd, TYPE_NVHOST, 0x16, &mut arg),
+            NV_INVALID_STATE
+        );
+        assert!(!drv.ask_again);
+    }
+
+    #[test]
+    fn an_async_wait_holds_its_event_until_the_fence_passes() {
+        let mut drv = NvDrv::new();
+        let mem = GuestMemory::new();
+        let (fd, fence) = outstanding_fence(&mut drv);
+        const SLOT: u32 = 4;
+        const HANDLE: u64 = 0x77;
+        drv.query_event(fd, SLOT);
+        drv.set_event_handle(fd, SLOT, HANDLE);
+        let mut arg = wait_args(fence, u32::MAX, SLOT);
+        assert_eq!(
+            ioctl(&mut drv, &mem, fd, TYPE_NVHOST, 0x1E, &mut arg),
+            NV_OK
+        );
+        assert!(!drv.ask_again, "an async wait does not block");
+        assert!(!drv.gpu.host1x.events[SLOT as usize].signalled);
+        assert_eq!(drv.take_events_to_clear(), vec![HANDLE]);
+        assert!(drv.waits_on_gpu(&[HANDLE]));
+        assert!(drv.take_reached_events().is_empty());
+
+        drv.gpu.host1x.points().increment(fence.id).unwrap();
+        assert_eq!(drv.take_reached_events(), vec![HANDLE]);
+        assert!(drv.gpu.host1x.events[SLOT as usize].signalled);
+        assert!(!drv.waits_on_gpu(&[HANDLE]));
+    }
+
     #[test]
     fn remap_fills_a_reserved_range_and_a_zero_handle_clears_it() {
         // `REMAP` names the GPU VA outright and counts in big pages.
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x2_0000).unwrap();
         let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
         let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
@@ -1498,7 +1712,7 @@ mod tests {
     fn map_buffer_ex_remaps_a_sub_range_without_an_nvmap_handle() {
         // deko3d re-maps block-linear ranges with `MODIFY`, the existing offset and handle 0.
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x4000).unwrap();
         let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
         let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
@@ -1537,7 +1751,7 @@ mod tests {
         let NvFile::AddressSpace { as_id } = *drv.file(as_fd).unwrap() else {
             panic!("expected an address-space fd");
         };
-        let space = &drv.gpu.address_spaces[&as_id];
+        let space = drv.gpu.address_space(as_id).unwrap();
         // The backing memory does not move across the split boundaries.
         for offset in [0u64, 0xFFF, 0x1000, 0x1FFF, 0x2000, 0x3FFF] {
             assert_eq!(
@@ -1568,7 +1782,7 @@ mod tests {
     #[test]
     fn get_characteristics_reports_the_gm20b() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvhost-ctrl-gpu").unwrap();
         let mut data = [0u8; 0x10 + 0xA0];
         assert_eq!(
@@ -1583,7 +1797,7 @@ mod tests {
     #[test]
     fn bind_channel_links_the_address_space() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         drv.open(1, "/dev/nvhost-as-gpu").unwrap();
         let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
         let (chan_fd, _) = drv.open(1, "/dev/nvhost-gpu").unwrap();
@@ -1602,7 +1816,7 @@ mod tests {
             panic!("expected an address-space fd");
         };
         assert_eq!(
-            drv.gpu.channel_mut(channel_id).unwrap().as_id,
+            drv.gpu.channel(channel_id).unwrap().as_id,
             Some(as_id),
             "the second of two address spaces"
         );
@@ -1618,7 +1832,7 @@ mod tests {
             method | (subchannel << 13) | (arg << 16) | (mode << 29)
         };
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x3000).unwrap();
         let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
         let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
@@ -1684,10 +1898,154 @@ mod tests {
         assert!(!drv.ask_again, "the unmap waited with nothing parked");
     }
 
+    /// The executor keeps its own copy of each address space, so a mapping the guest moves
+    /// between two submissions has to reach it before the second one runs.
+    #[test]
+    fn a_mapping_moved_between_submissions_is_what_the_next_one_reads() {
+        let mut drv = NvDrv::new();
+        let mem = GuestMemory::new();
+        mem.map_zero(0x3000_0000, 0x2000).unwrap();
+        let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
+        let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
+        let (chan_fd, _) = drv.open(1, "/dev/nvhost-gpu").unwrap();
+        let mut bind = [0u8; 4];
+        write_u32(&mut bind, 0, chan_fd);
+        ioctl(&mut drv, &mem, as_fd, TYPE_AS_GPU, 0x01, &mut bind);
+
+        // Two pushbuffers that write different clear-colour words, each in its own object.
+        let handles: Vec<u32> = [(0x3000_0000u64, 0x55u32), (0x3000_1000, 0x66)]
+            .into_iter()
+            .map(|(cpu, value)| {
+                let mut create = [0u8; 8];
+                write_u32(&mut create, 0, 0x1000);
+                ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x01, &mut create);
+                let handle = read_u32(&create, 4);
+                let mut alloc = [0u8; 0x20];
+                write_u32(&mut alloc, 0, handle);
+                write_u64(&mut alloc, 0x18, cpu);
+                ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x04, &mut alloc);
+                let words = [
+                    (1 << 16) | (3 << 29), // NonIncreasing SetObject
+                    0xB197u32,
+                    0x360 | (value << 16) | (4 << 29), // Inline write
+                ];
+                for (i, word) in words.iter().enumerate() {
+                    mem.write_u32(cpu + (i * 4) as u64, *word).unwrap();
+                }
+                handle
+            })
+            .collect();
+        let map_at = |drv: &mut NvDrv, handle: u32, gpu_va: u64| {
+            let mut map = [0u8; 0x28];
+            write_u32(&mut map, 0, FLAG_FIXED_OFFSET);
+            write_u32(&mut map, 8, handle);
+            write_u64(&mut map, 0x18, 0x1000);
+            write_u64(&mut map, 0x20, gpu_va);
+            assert_eq!(ioctl(drv, &mem, as_fd, TYPE_AS_GPU, 0x06, &mut map), NV_OK);
+            read_u64(&map, 0x20)
+        };
+        let gpu_va = map_at(&mut drv, handles[0], 0x10_0000);
+        let NvFile::Channel { channel_id } = *drv.file(chan_fd).unwrap() else {
+            panic!("expected a channel fd");
+        };
+        let mut submit = vec![0u8; 0x18 + 8];
+        write_u32(&mut submit, 8, 1);
+        write_u64(&mut submit, 0x18, gpu_va | (3 << 42));
+        let clear_word = |drv: &NvDrv| {
+            drv.gpu
+                .executor()
+                .channel(channel_id)
+                .unwrap()
+                .three_d
+                .regs
+                .get(0x360)
+        };
+
+        ioctl(&mut drv, &mem, chan_fd, TYPE_CHANNEL, 0x08, &mut submit);
+        assert_eq!(clear_word(&drv), 0x55);
+        let mut unmap = [0u8; 8];
+        write_u64(&mut unmap, 0, gpu_va);
+        ioctl(&mut drv, &mem, as_fd, TYPE_AS_GPU, 0x05, &mut unmap);
+        assert_eq!(map_at(&mut drv, handles[1], gpu_va), gpu_va);
+        ioctl(&mut drv, &mem, chan_fd, TYPE_CHANNEL, 0x08, &mut submit);
+        assert_eq!(clear_word(&drv), 0x66, "the submission ran the old mapping");
+    }
+
+    #[test]
+    fn a_queued_submission_reads_the_mapping_it_was_submitted_under() {
+        let mut drv = NvDrv::new();
+        drv.gpu.queue_work();
+        let mem = GuestMemory::new();
+        mem.map_zero(0x3000_0000, 0x2000).unwrap();
+        let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
+        let (as_fd, _) = drv.open(1, "/dev/nvhost-as-gpu").unwrap();
+        let (chan_fd, _) = drv.open(1, "/dev/nvhost-gpu").unwrap();
+        let mut bind = [0u8; 4];
+        write_u32(&mut bind, 0, chan_fd);
+        ioctl(&mut drv, &mem, as_fd, TYPE_AS_GPU, 0x01, &mut bind);
+
+        // Two pushbuffers that write different clear-colour words, each in its own object.
+        let handles: Vec<u32> = [(0x3000_0000u64, 0x55u32), (0x3000_1000, 0x66)]
+            .into_iter()
+            .map(|(cpu, value)| {
+                let mut create = [0u8; 8];
+                write_u32(&mut create, 0, 0x1000);
+                ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x01, &mut create);
+                let handle = read_u32(&create, 4);
+                let mut alloc = [0u8; 0x20];
+                write_u32(&mut alloc, 0, handle);
+                write_u64(&mut alloc, 0x18, cpu);
+                ioctl(&mut drv, &mem, map_fd, TYPE_NVMAP, 0x04, &mut alloc);
+                let words = [
+                    (1 << 16) | (3 << 29), // NonIncreasing SetObject
+                    0xB197u32,
+                    0x360 | (value << 16) | (4 << 29), // Inline write
+                ];
+                for (i, word) in words.iter().enumerate() {
+                    mem.write_u32(cpu + (i * 4) as u64, *word).unwrap();
+                }
+                handle
+            })
+            .collect();
+        let map_at = |drv: &mut NvDrv, handle: u32, gpu_va: u64| {
+            let mut map = [0u8; 0x28];
+            write_u32(&mut map, 0, FLAG_FIXED_OFFSET);
+            write_u32(&mut map, 8, handle);
+            write_u64(&mut map, 0x18, 0x1000);
+            write_u64(&mut map, 0x20, gpu_va);
+            assert_eq!(ioctl(drv, &mem, as_fd, TYPE_AS_GPU, 0x06, &mut map), NV_OK);
+            read_u64(&map, 0x20)
+        };
+        let gpu_va = map_at(&mut drv, handles[0], 0x10_0000);
+        let NvFile::Channel { channel_id } = *drv.file(chan_fd).unwrap() else {
+            panic!("expected a channel fd");
+        };
+        let mut submit = vec![0u8; 0x18 + 8];
+        write_u32(&mut submit, 8, 1);
+        write_u64(&mut submit, 0x18, gpu_va | (3 << 42));
+
+        ioctl(&mut drv, &mem, chan_fd, TYPE_CHANNEL, 0x08, &mut submit);
+        let mut unmap = [0u8; 8];
+        write_u64(&mut unmap, 0, gpu_va);
+        ioctl(&mut drv, &mem, as_fd, TYPE_AS_GPU, 0x05, &mut unmap);
+        assert_eq!(map_at(&mut drv, handles[1], gpu_va), gpu_va);
+        drv.gpu.catch_up();
+
+        let clear_word = drv
+            .gpu
+            .executor()
+            .channel(channel_id)
+            .unwrap()
+            .three_d
+            .regs
+            .get(0x360);
+        assert_eq!(clear_word, 0x55, "the submission ran a later mapping");
+    }
+
     #[test]
     fn submit_gpfifo_runs_the_pushbuffer_and_returns_a_fence() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x1000).unwrap();
 
         let (map_fd, _) = drv.open(1, "/dev/nvmap").unwrap();
@@ -1741,7 +2099,8 @@ mod tests {
         };
         assert_eq!(
             drv.gpu
-                .channel_mut(channel_id)
+                .executor()
+                .channel(channel_id)
                 .unwrap()
                 .three_d
                 .regs
@@ -1753,7 +2112,7 @@ mod tests {
     #[test]
     fn syncpt_read_reflects_submissions() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (ctrl_fd, _) = drv.open(1, "/dev/nvhost-ctrl").unwrap();
         drv.gpu.host1x.set(9, 3).unwrap();
         let mut data = [0u8; 8];
@@ -1768,7 +2127,7 @@ mod tests {
     #[test]
     fn unknown_ioctl_is_reported_not_implemented() {
         let mut drv = NvDrv::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let (fd, _) = drv.open(1, "/dev/nvmap").unwrap();
         let mut data = [0u8; 8];
         assert_eq!(

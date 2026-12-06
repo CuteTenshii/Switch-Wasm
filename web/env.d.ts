@@ -42,7 +42,14 @@ declare module '@core/switch_wasm.js' {
   // `crates/wasm/src/gpu.rs`: what it renders on, or why it cannot.
   export function switch_gpu_open(
     deviceMsaa: boolean, interleave: boolean): Promise<string>;
-  // `crates/wasm/src/screen.rs`; the first throws when the canvas has no 2d context.
+  // `crates/wasm/src/gpuworker.rs`: the system worker hands the session's GPU work over, and the
+  // GPU worker serves it (returning its doorbell's address) and drains it (-1 once it is gone,
+  // 1 while work waits on the device, else 0).
+  export function switch_gpu_hand_off(): number;
+  export function switch_gpu_serve(slot: number): number;
+  export function switch_gpu_drain(): number;
+  // `crates/wasm/src/screen.rs`, on whichever worker runs the executor; the first throws when
+  // the canvas has no 2d context.
   export function switch_attach_screen(canvas: OffscreenCanvas): void;
   export function switch_present(): boolean;
   export function switch_clear_screen(): void;

@@ -10,8 +10,8 @@ use switch_core::{FB_HEIGHT, FB_WIDTH};
 #[wasm_bindgen]
 pub fn switch_fb_size() -> Vec<u32> {
     let s = session();
-    if s.cpu.nv.gpu.frames > 0 {
-        let fb = &s.cpu.nv.gpu.framebuffer;
+    if s.cpu.nv.gpu.frames() > 0 {
+        let fb = s.cpu.nv.gpu.framebuffer();
         vec![fb.width, fb.height]
     } else {
         vec![FB_WIDTH, FB_HEIGHT]
@@ -21,5 +21,5 @@ pub fn switch_fb_size() -> Vec<u32> {
 /// Number of frames the guest has presented.
 #[wasm_bindgen]
 pub fn switch_frame_count() -> u32 {
-    session().cpu.nv.gpu.frames as u32
+    session().cpu.nv.gpu.frames() as u32
 }

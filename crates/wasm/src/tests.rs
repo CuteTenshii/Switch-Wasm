@@ -771,7 +771,7 @@ fn published_buttons() -> u32 {
 }
 
 fn advance_frames(n: u64) {
-    session().cpu.nv.gpu.frames += n;
+    session().cpu.nv.gpu.count_frames(n);
     crate::input::release_if_seen(&mut session().cpu);
 }
 

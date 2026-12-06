@@ -10,12 +10,14 @@ pub mod channel;
 pub mod compute;
 pub mod engine;
 pub mod exec;
+pub mod executor;
 pub mod macro_engine;
 pub mod multimedia;
 pub mod nvdrv;
 pub mod nvmap;
 pub mod pipeline;
 pub mod qmd;
+pub mod queue;
 pub mod raster;
 pub mod renderer;
 pub mod shader;
@@ -26,12 +28,15 @@ pub mod texture;
 pub mod upload;
 pub mod vmm;
 
-use crate::mem::Memory;
+use crate::mem::{AddressSpace as GuestMemory, Memory};
 use crate::{Error, Result};
-use channel::Channel;
-use exec::{ExecCtx, GpuStats};
+use exec::GpuStats;
+pub use executor::Executor;
 use nvmap::NvMap;
+use queue::{lock, Command, Published, Queue};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use surface::{ColorFormat, Layout};
 use syncpt::{Host1x, NvFence};
 use vmm::AddressSpace;
@@ -119,37 +124,45 @@ pub const TRANSFORM_ROT_90: u32 = 0x04;
 pub const NV_LAYOUT_PITCH: u32 = 1;
 pub const NV_LAYOUT_BLOCK_LINEAR: u32 = 3;
 
+/// What the driver keeps of a channel; its engines are the [`Executor`]'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelInfo {
+    /// The process that opened it, whose memory its address space maps.
+    pub owner: u64,
+    /// The address space bound with `NVGPU_AS_IOCTL_BIND_CHANNEL`.
+    pub as_id: Option<u32>,
+    pub syncpt: u32,
+    pub gpfifo_entries: u32,
+}
+
+/// Where the driver's work goes.
+#[derive(Debug)]
+enum Link {
+    /// Run as it is handed over.
+    Inline(Box<Executor>),
+    /// Queued, for an executor that runs behind the driver; `local` is that executor when this
+    /// thread drains the queue itself, between slices.
+    Queued {
+        queue: Arc<Queue>,
+        local: Option<Box<Executor>>,
+    },
+}
+
+/// The driver's side of the GPU: memory objects, syncpoints, address spaces and channels as
+/// the guest sees them. The work itself goes to the [`Executor`], which is handed every
+/// address space that changed before it runs anything.
 #[derive(Debug)]
 pub struct Gpu {
-    activity: activity::GpuActivity,
     pub nvmap: NvMap,
     pub host1x: Host1x,
-    pub address_spaces: HashMap<u32, AddressSpace>,
-    pub channels: HashMap<u32, Channel>,
-    /// The session's one backend, lent to whichever channel is executing.
-    renderer: Box<dyn renderer::Renderer>,
-    /// Handed to each renderer installed, so a replaced device keeps measuring.
-    device_timing: renderer::DeviceTiming,
-    /// Handed to each renderer installed, so a replaced device keeps filtering.
-    post_filter: renderer::PostFilter,
-    /// The channel the backend was last lent to, whose address space a flush uses.
-    last_channel: Option<u32>,
-    pub stats: GpuStats,
-    /// The screen: every layer composited bottom to top.
-    pub framebuffer: Framebuffer,
-    /// Each presenting process's last frame by layer, lowest first. A layer alone on
-    /// screen keeps its pixels in `framebuffer` and an empty entry here.
-    layers: std::collections::BTreeMap<u64, Framebuffer>,
-    /// The buffer each layer's last frame was shown from, for layers whose frame the backend
-    /// showed straight from the device and so has no pixels on the CPU.
-    device_shown: HashMap<u64, DisplayBuffer>,
-    /// Reused between frames to avoid a per-frame allocation.
-    scan_out: Vec<u8>,
-    pub frames: u64,
+    address_spaces: HashMap<u32, AddressSpace>,
+    /// Address spaces changed since the executor was last handed them.
+    changed_spaces: Vec<u32>,
+    channels: HashMap<u32, ChannelInfo>,
     next_as_id: u32,
     next_channel_id: u32,
-    /// The submission a channel parked, by channel and entries, and the fence it retires to.
-    parked: Option<(u32, Vec<u64>, NvFence)>,
+    published: Arc<Published>,
+    link: Link,
 }
 
 impl Default for Gpu {
@@ -158,27 +171,160 @@ impl Default for Gpu {
     }
 }
 
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if let Link::Queued { queue, .. } = &self.link {
+            queue.close();
+        }
+    }
+}
+
 impl Gpu {
     pub fn new() -> Gpu {
+        let host1x = Host1x::new();
+        let published = Arc::<Published>::default();
+        let exec = Executor::new(host1x.points(), Arc::clone(&published));
         Gpu {
-            activity: activity::GpuActivity::default(),
             nvmap: NvMap::new(),
-            host1x: Host1x::new(),
+            host1x,
             address_spaces: HashMap::new(),
+            changed_spaces: Vec::new(),
             channels: HashMap::new(),
-            renderer: Box::new(renderer::Software),
-            device_timing: renderer::DeviceTiming::Off,
-            post_filter: renderer::PostFilter::Off,
-            last_channel: None,
-            stats: GpuStats::default(),
-            framebuffer: Framebuffer::default(),
-            layers: std::collections::BTreeMap::new(),
-            device_shown: HashMap::new(),
-            scan_out: Vec::new(),
-            frames: 0,
             next_as_id: 1,
             next_channel_id: 1,
-            parked: None,
+            published,
+            link: Link::Inline(Box::new(exec)),
+        }
+    }
+
+    /// Queue the work from now on, for the executor to run between slices as the browser's
+    /// GPU worker runs it beside the guest: fences come back unpassed, and frames present
+    /// late. Work already handed over has run.
+    pub fn queue_work(&mut self) {
+        if let Link::Inline(exec) = &mut self.link {
+            let exec = std::mem::replace(
+                exec,
+                Box::new(Executor::new(
+                    self.host1x.points(),
+                    Arc::clone(&self.published),
+                )),
+            );
+            self.link = Link::Queued {
+                queue: self.new_queue(),
+                local: Some(exec),
+            };
+        }
+    }
+
+    /// Queue the work from now on for an executor on another worker, built there with
+    /// [`Executor::serving`] the queue returned. The executor on this thread is dropped,
+    /// with its renderer, so call this before any work is handed over.
+    pub fn hand_off(&mut self) -> Arc<Queue> {
+        if let Link::Queued { queue, local } = &mut self.link {
+            *local = None;
+            return Arc::clone(queue);
+        }
+        let queue = self.new_queue();
+        self.link = Link::Queued {
+            queue: Arc::clone(&queue),
+            local: None,
+        };
+        queue
+    }
+
+    fn new_queue(&self) -> Arc<Queue> {
+        Arc::new(Queue::new(
+            self.host1x.points(),
+            Arc::clone(&self.published),
+        ))
+    }
+
+    /// Whether the executor runs on another worker.
+    pub fn is_handed_off(&self) -> bool {
+        matches!(self.link, Link::Queued { local: None, .. })
+    }
+
+    /// Hand `command` over, after every address space that changed: run now, or queued.
+    fn send(&mut self, command: Command) -> Result<()> {
+        self.send_spaces();
+        match &mut self.link {
+            Link::Inline(exec) => exec.apply(command),
+            Link::Queued { queue, .. } => {
+                queue.push(command);
+                Ok(())
+            }
+        }
+    }
+
+    /// Hand the executor every address space changed since it was last handed them.
+    fn send_spaces(&mut self) {
+        let mut changed = std::mem::take(&mut self.changed_spaces);
+        changed.sort_unstable();
+        changed.dedup();
+        for as_id in changed {
+            let Some(space) = self.address_spaces.get(&as_id) else {
+                continue;
+            };
+            let space = space.clone();
+            match &mut self.link {
+                Link::Inline(exec) => exec.set_space(as_id, space),
+                Link::Queued { queue, .. } => queue.push(Command::SetSpace {
+                    as_id,
+                    space: Box::new(space),
+                }),
+            }
+        }
+    }
+
+    /// The executor when it runs on this thread, once it has everything handed over so far.
+    fn local(&mut self) -> Option<&mut Executor> {
+        self.send_spaces();
+        match &mut self.link {
+            Link::Inline(exec) => Some(exec),
+            Link::Queued { queue, local } => {
+                let exec = local.as_mut()?;
+                exec.drain(queue);
+                Some(exec)
+            }
+        }
+    }
+
+    /// The executor when it runs on this thread, once it has everything handed over so far.
+    pub fn executor_here(&mut self) -> Option<&mut Executor> {
+        self.local()
+    }
+
+    /// The executor when it runs inline, for what only works answered on the spot.
+    fn inline(&mut self) -> Result<&mut Executor> {
+        self.send_spaces();
+        match &mut self.link {
+            Link::Inline(exec) => Ok(exec),
+            Link::Queued { .. } => Err(Error::Gpu(
+                "gpu: the executor runs behind the driver, so this has no answer now".into(),
+            )),
+        }
+    }
+
+    /// Run the work queued since the last call when this thread runs the executor, and
+    /// present the frames whose surfaces have come back from the device.
+    pub fn catch_up(&mut self) {
+        match &mut self.link {
+            Link::Inline(exec) => exec.complete_pending_present(),
+            Link::Queued { queue, local } => {
+                if let Some(exec) = local {
+                    exec.drain(queue);
+                }
+            }
+        }
+    }
+
+    /// Log a command the executor could not carry out; the guest is not waiting on it.
+    fn send_or_log(&mut self, command: Command) {
+        if let Err(e) = self.send(command) {
+            crate::trace::emit_at(
+                crate::trace::Level::Error,
+                &format!("[gpu] GPU work failed: {e}"),
+            );
         }
     }
 
@@ -186,271 +332,187 @@ impl Gpu {
         let id = self.next_as_id;
         self.next_as_id += 1;
         self.address_spaces.insert(id, AddressSpace::new());
+        self.changed_spaces.push(id);
         id
     }
 
-    pub fn address_space_mut(&mut self, id: u32) -> Result<&mut AddressSpace> {
+    pub fn address_space(&self, id: u32) -> Result<&AddressSpace> {
         self.address_spaces
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| Error::Gpu(format!("gpu: no address space {}", id)))
     }
 
-    /// Create a channel with its own host1x syncpoint.
+    /// The address space to change; the executor is handed it before it next runs.
+    pub fn address_space_mut(&mut self, id: u32) -> Result<&mut AddressSpace> {
+        let space = self
+            .address_spaces
+            .get_mut(&id)
+            .ok_or_else(|| Error::Gpu(format!("gpu: no address space {}", id)))?;
+        self.changed_spaces.push(id);
+        Ok(space)
+    }
+
     /// Drop an address space and whatever the backend holds for it.
     pub fn close_address_space(&mut self, as_id: u32) {
         self.address_spaces.remove(&as_id);
-        self.renderer.address_space_closed(as_id);
+        self.send_or_log(Command::CloseSpace(as_id));
     }
 
-    /// A channel for process `owner`.
+    /// A channel for process `owner`, with its own host1x syncpoint.
     pub fn create_channel(&mut self, owner: u64) -> Result<u32> {
         let id = self.next_channel_id;
         self.next_channel_id += 1;
         let syncpt = self.host1x.allocate()?;
-        let mut channel = Channel::new(id, syncpt);
-        channel.owner = owner;
-        self.channels.insert(id, channel);
+        self.channels.insert(
+            id,
+            ChannelInfo {
+                owner,
+                as_id: None,
+                syncpt,
+                gpfifo_entries: 0,
+            },
+        );
+        self.send(Command::OpenChannel { id, owner, syncpt })?;
         Ok(id)
     }
 
-    pub fn channel_mut(&mut self, id: u32) -> Result<&mut Channel> {
+    pub fn channel(&self, id: u32) -> Result<&ChannelInfo> {
         self.channels
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| Error::Gpu(format!("gpu: no channel {}", id)))
     }
 
-    /// Runs the GPFIFO submission to completion, so the returned fence is already expired.
+    /// Record the GPFIFO size `AllocGpfifoEx2` asked channel `id` for.
+    pub fn set_gpfifo_entries(&mut self, id: u32, entries: u32) -> Result<()> {
+        self.channels
+            .get_mut(&id)
+            .ok_or_else(|| Error::Gpu(format!("gpu: no channel {}", id)))?
+            .gpfifo_entries = entries;
+        Ok(())
+    }
+
+    /// Bind channel `id` to address space `as_id`.
+    pub fn bind_channel(&mut self, id: u32, as_id: u32) -> Result<()> {
+        self.channels
+            .get_mut(&id)
+            .ok_or_else(|| Error::Gpu(format!("gpu: no channel {}", id)))?
+            .as_id = Some(as_id);
+        self.send(Command::BindChannel { id, as_id })
+    }
+
+    /// Close channel `id` and give back its syncpoint.
+    pub fn close_channel(&mut self, id: u32) {
+        if let Some(channel) = self.channels.remove(&id) {
+            self.host1x.release(channel.syncpt);
+            self.send_or_log(Command::CloseChannel(id));
+        }
+    }
+
     /// Run a submission, answering its fence; `None` when it has to be asked again later, a
     /// parked submission not yet finished or another submission in its way. The same call
     /// asked again runs on from where it parked, so nothing runs twice and nothing overtakes.
+    /// Queued, the fence comes back at once and passes when the executor has run the work.
     pub fn submit(
         &mut self,
         channel_id: u32,
-        mem: &Memory,
+        mem: &GuestMemory,
         entries: &[u64],
         increments: u32,
     ) -> Result<Option<NvFence>> {
-        if let Some((parked_on, parked_entries, fence)) = self.parked.clone() {
-            let alive = self
-                .channels
-                .get(&parked_on)
-                .is_some_and(|chan| chan.is_parked());
-            if !alive {
-                self.parked = None;
-            } else if parked_on == channel_id && parked_entries == entries {
-                let done = self.on_channel(channel_id, mem, |chan, ctx| chan.resume(ctx))?;
-                if done == channel::Submitted::Parked {
-                    return Ok(None);
-                }
-                self.parked = None;
-                return Ok(Some(fence));
-            } else {
-                return Ok(None);
+        if let Link::Inline(exec) = &mut self.link {
+            if let Some(answer) = exec.resume(channel_id, entries)? {
+                return Ok(answer);
             }
         }
-        let syncpt = {
-            let chan = self.channels.get(&channel_id).ok_or_else(|| {
-                Error::Gpu(format!("gpu: submit on unknown channel {}", channel_id))
-            })?;
-            chan.syncpt
-        };
+        let syncpt = self
+            .channels
+            .get(&channel_id)
+            .ok_or_else(|| Error::Gpu(format!("gpu: submit on unknown channel {}", channel_id)))?
+            .syncpt;
         let value = self.host1x.incr_max(syncpt, increments.max(1))?;
         let fence = NvFence { id: syncpt, value };
-        let submitted = self.on_channel(channel_id, mem, |chan, ctx| {
-            chan.submit(entries, fence, ctx)
-        })?;
-        if submitted == channel::Submitted::Parked {
-            self.parked = Some((channel_id, entries.to_vec(), fence));
-            return Ok(None);
+        self.send_spaces();
+        match &mut self.link {
+            Link::Inline(exec) => exec.submit(channel_id, mem, entries, fence),
+            Link::Queued { queue, .. } => {
+                queue.push(Command::Submit {
+                    channel: channel_id,
+                    mem: mem.clone(),
+                    entries: entries.to_vec(),
+                    fence,
+                });
+                Ok(Some(fence))
+            }
         }
-        Ok(Some(fence))
     }
 
-    /// Whether a submission is parked on a channel in address space `as_id`.
+    /// Whether a submission is parked on a channel in address space `as_id`. Queued, work
+    /// runs in the order it was handed over, so a mapping change never overtakes it.
     pub fn parked_in(&self, as_id: u32) -> bool {
-        self.parked.as_ref().is_some_and(|(channel_id, _, _)| {
-            self.channels
-                .get(channel_id)
-                .is_some_and(|chan| chan.is_parked() && chan.as_id == Some(as_id))
-        })
-    }
-
-    /// Run `f` on a channel with the backend lent to it, in the channel's address space.
-    fn on_channel<T>(
-        &mut self,
-        channel_id: u32,
-        mem: &Memory,
-        f: impl FnOnce(&mut Channel, &mut ExecCtx) -> Result<T>,
-    ) -> Result<T> {
-        let chan = self
-            .channels
-            .get_mut(&channel_id)
-            .ok_or_else(|| Error::Gpu(format!("gpu: submit on unknown channel {}", channel_id)))?;
-        let as_id = chan.as_id.ok_or_else(|| {
-            Error::Gpu(format!("gpu: channel {} has no address space", channel_id))
-        })?;
-        let vmm = self.address_spaces.get(&as_id).ok_or_else(|| {
-            Error::Gpu(format!(
-                "gpu: channel {} bound to missing address space {}",
-                channel_id, as_id
-            ))
-        })?;
-        let mut ctx = ExecCtx {
-            mem,
-            vmm,
-            as_id,
-            host1x: &mut self.host1x,
-            stats: &mut self.stats,
-            trace: crate::trace::enabled(crate::trace::Trace::Gpu),
-        };
-        // Lent for the submission and taken back even on a fault.
-        chan.three_d.swap_renderer(&mut self.renderer);
-        let result = f(chan, &mut ctx);
-        chan.three_d.swap_renderer(&mut self.renderer);
-        self.last_channel = Some(channel_id);
-        result
+        match &self.link {
+            Link::Inline(exec) => exec.parked_in(as_id),
+            Link::Queued { .. } => false,
+        }
     }
 
     /// Everything drawn, cleared, copied, presented and refused since the last call.
     pub fn take_activity(&mut self) -> activity::GpuActivity {
-        let mut all = std::mem::take(&mut self.activity);
-        for channel in self.channels.values_mut() {
-            all.absorb(&mut channel.three_d.activity);
-            all.absorb(&mut channel.three_d.inline.activity);
-            all.absorb(&mut channel.two_d.activity);
-            all.absorb(&mut channel.copy.activity);
-            all.absorb(&mut channel.compute.activity);
-            all.absorb(&mut channel.compute.inline.activity);
+        if let Link::Inline(exec) = &mut self.link {
+            exec.publish();
         }
-        all
+        std::mem::take(&mut *lock(&self.published.activity))
     }
 
-    /// Replaces the default [`renderer::Software`].
+    /// Replaces the default [`renderer::Software`]. Queued, only an executor on this thread
+    /// can take one; another worker's executor installs its own.
     pub fn set_renderer(&mut self, renderer: Box<dyn renderer::Renderer>) {
-        self.renderer = renderer;
-        self.renderer.set_device_timing(self.device_timing);
-        self.renderer.set_post_filter(self.post_filter);
+        match self.local() {
+            Some(exec) => exec.set_renderer(renderer),
+            None => crate::trace::emit_at(
+                crate::trace::Level::Error,
+                "[gpu] a renderer installed on the driver's side of a GPU worker is dropped",
+            ),
+        }
     }
 
     /// See [`renderer::Renderer::force_software`].
     pub fn force_software(&mut self, on: bool) {
-        self.renderer.force_software(on);
+        self.send_or_log(Command::ForceSoftware(on));
     }
 
     /// See [`renderer::Renderer::set_device_timing`].
     pub fn set_device_timing(&mut self, timing: renderer::DeviceTiming) {
-        self.device_timing = timing;
-        self.renderer.set_device_timing(timing);
+        self.send_or_log(Command::DeviceTiming(timing));
     }
 
     /// See [`renderer::Renderer::set_post_filter`].
     pub fn set_post_filter(&mut self, filter: renderer::PostFilter) {
-        self.post_filter = filter;
-        self.renderer.set_post_filter(filter);
+        self.send_or_log(Command::PostFilter(filter));
     }
 
-    /// See [`renderer::Renderer::report`].
-    pub fn renderer_report(&self) -> String {
-        crate::json::object(|o| self.renderer.report(o))
+    /// See [`renderer::Renderer::report`]. Queued, it is as of the last report the executor
+    /// reached, and the next one is asked for.
+    pub fn renderer_report(&mut self) -> String {
+        self.send_or_log(Command::Report);
+        lock(&self.published.report).clone()
     }
 
     /// The renderer's report fields, into an object the caller adds to.
-    pub fn write_renderer_report(&self, out: &mut crate::json::Object) {
-        self.renderer.report(out);
+    pub fn write_renderer_report(&mut self, out: &mut crate::json::Object) {
+        let report = self.renderer_report();
+        out.fields_of(&report);
     }
 
     /// Why the renderer's device was lost, once it has been.
-    pub fn renderer_lost(&self) -> Option<&str> {
-        self.renderer.lost()
-    }
-
-    /// Process `owner`'s channel that last submitted, or any of its channels still holding
-    /// an address space.
-    fn flush_channel(&self, owner: u64) -> Option<u32> {
-        let usable = |id: u32| {
-            self.channels.get(&id).is_some_and(|channel| {
-                channel.owner == owner
-                    && channel
-                        .as_id
-                        .is_some_and(|as_id| self.address_spaces.contains_key(&as_id))
-            })
-        };
-        if self.last_channel.is_some_and(usable) {
-            return self.last_channel;
+    pub fn renderer_lost(&mut self) -> Option<String> {
+        if let Link::Inline(exec) = &mut self.link {
+            return exec.renderer_lost().map(str::to_owned);
         }
-        self.channels.keys().copied().find(|&id| usable(id))
+        lock(&self.published.lost).clone()
     }
 
-    /// Writes back what the backend holds for process `owner`, whose memory is `mem`, so
-    /// the next reader of a render target sees it.
-    pub fn flush_renderers(&mut self, owner: u64, mem: &Memory) -> Result<renderer::Flush> {
-        self.on_flush_channel(owner, mem, renderer::Flush::Done, |three_d, ctx| {
-            three_d.flush_renderer(ctx)
-        })
-    }
-
-    /// Starts getting the frame process `owner` presented back from the backend.
-    pub fn submit_frame(
-        &mut self,
-        owner: u64,
-        mem: &Memory,
-        buffer: &DisplayBuffer,
-    ) -> Result<renderer::Submit> {
-        let scanout = self
-            .nvmap
-            .by_id(buffer.nvmap_id)
-            .filter(|handle| handle.allocated)
-            .map(|handle| handle.cpu_addr.wrapping_add(u64::from(buffer.offset)));
-        self.on_flush_channel(owner, mem, renderer::Submit::Done, |three_d, ctx| {
-            three_d.submit_frame(ctx, scanout)
-        })
-    }
-
-    /// The newest generation of [`Gpu::submit_frame`] whose surfaces are in `mem`.
-    pub fn frames_landed(&mut self, owner: u64, mem: &Memory) -> Result<u64> {
-        self.on_flush_channel(owner, mem, u64::MAX, |three_d, ctx| {
-            three_d.frames_landed(ctx)
-        })
-    }
-
-    /// Runs `f` on the 3D engine of `owner`'s flush channel, or answers `none` without one.
-    fn on_flush_channel<T>(
-        &mut self,
-        owner: u64,
-        mem: &Memory,
-        none: T,
-        f: impl FnOnce(&mut engine::threed::Engine3D, &mut ExecCtx) -> Result<T>,
-    ) -> Result<T> {
-        let Some(channel_id) = self.flush_channel(owner) else {
-            return Ok(none);
-        };
-        let channel = self
-            .channels
-            .get_mut(&channel_id)
-            .expect("flush_channel returns a channel that exists");
-        let as_id = channel
-            .as_id
-            .expect("flush_channel checks the address space");
-        let vmm = self
-            .address_spaces
-            .get(&as_id)
-            .expect("flush_channel checks the address space");
-        channel.three_d.swap_renderer(&mut self.renderer);
-        let mut ctx = ExecCtx {
-            mem,
-            vmm,
-            as_id,
-            host1x: &mut self.host1x,
-            stats: &mut self.stats,
-            trace: crate::trace::enabled(crate::trace::Trace::Gpu),
-        };
-        let out = f(&mut channel.three_d, &mut ctx);
-        channel.three_d.swap_renderer(&mut self.renderer);
-        out
-    }
-
-    /// Scan-out: convert a display surface on `layer` to RGBA8888 and composite the screen.
-    pub fn present(&mut self, layer: u64, mem: &Memory, buffer: &DisplayBuffer) -> Result<()> {
+    /// Where `buffer`'s plane is in its process's memory.
+    fn plane_of(&self, buffer: &DisplayBuffer) -> Result<u64> {
         let handle = self.nvmap.by_id(buffer.nvmap_id).ok_or_else(|| {
             Error::Gpu(format!(
                 "present: no nvmap object with id {}",
@@ -463,346 +525,133 @@ impl Gpu {
                 buffer.nvmap_id
             )));
         }
-        let base = handle.cpu_addr.wrapping_add(u64::from(buffer.offset));
-        self.activity.note(
-            activity::Kind::Present,
-            base,
-            u64::from(buffer.nvmap_id),
-            1,
-            false,
-            || {
-                format!(
-                    "nvmap {} at cpu {base:#x} {}x{} fmt {:#x} layout {} pitch {}",
-                    buffer.nvmap_id,
-                    buffer.width,
-                    buffer.height,
-                    buffer.color_format,
-                    buffer.layout,
-                    buffer.pitch
-                )
-            },
-        );
-        if crate::trace::enabled(crate::trace::Trace::Gpu)
-            || crate::trace::enabled(crate::trace::Trace::Present)
-        {
-            crate::traceln!(
-                "[gpu] present frame={} nvmap={} offset={:#x} -> cpu {:#x} {}x{} fmt={:#x} \
-                 layout={} pitch={} crop={:?} transform={:#x}",
-                self.frames,
-                buffer.nvmap_id,
-                buffer.offset,
-                base,
-                buffer.width,
-                buffer.height,
-                buffer.color_format,
-                buffer.layout,
-                buffer.pitch,
-                buffer.crop,
-                buffer.transform
-            );
-        }
-        let format = display_color_format(buffer.color_format)?;
-        let layout = buffer_layout(buffer)?;
-        let bpp = format.bytes_per_pixel;
-        let width_bytes = match layout {
-            Layout::Pitch { pitch } => pitch,
-            Layout::BlockLinear { .. } => buffer.width * bpp,
-        };
+        Ok(handle.cpu_addr.wrapping_add(u64::from(buffer.offset)))
+    }
 
-        let srgb = format.is_srgb();
-        let shuffle = format.host_shuffle();
-        let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-
-        // The whole surface in one page-table walk, into a buffer reused between frames.
-        let swizzled = layout.layer_stride(width_bytes, buffer.height) as usize;
-        let mut raw_bytes = std::mem::take(&mut self.scan_out);
-        raw_bytes.resize(swizzled, 0);
-        let held = mem.read_into(base, &mut raw_bytes[..swizzled]).is_ok();
-
-        let flip_v = buffer.transform & TRANSFORM_FLIP_V != 0;
-        let flip_h = buffer.transform & TRANSFORM_FLIP_H != 0;
-        if buffer.transform & TRANSFORM_ROT_90 != 0 {
-            return Err(Error::Gpu(format!(
-                "present: no rotation for queue transform {:#x}",
-                buffer.transform
-            )));
-        }
-
-        // Only the window the producer queued.
-        let (crop_x, crop_y, out_width, out_height) =
-            buffer.crop.window(buffer.width, buffer.height);
-
-        let mut pixels = Vec::with_capacity((out_width * out_height) as usize);
-        // The surface row each image row comes from.
-        let surface_row = |row: u32| crop_y + if flip_v { out_height - 1 - row } else { row };
-
-        // Fast path for 32-bit shuffle formats: row and column swizzle halves are computed once.
-        let mut scanned = false;
-        if let Some(shuffle) = shuffle.filter(|_| held && bpp == 4) {
-            let columns: Vec<u32> = (0..out_width)
-                .map(|x| layout.column_offset((crop_x + x) * bpp))
-                .collect();
-            let rows: Vec<u32> = (0..out_height)
-                .map(|row| layout.row_offset(surface_row(row), width_bytes))
-                .collect();
-            let furthest = u64::from(rows.iter().copied().max().unwrap_or(0))
-                + u64::from(columns.iter().copied().max().unwrap_or(0))
-                + u64::from(bpp);
-            if furthest <= swizzled as u64 && swizzled >= 4 {
-                // `furthest` bounds every offset; the slice lets the compiler drop per-read checks.
-                let scan = &raw_bytes[..swizzled];
-                let last = scan.len() - 4;
-                for &row_offset in &rows {
-                    let row_start = pixels.len();
-                    pixels.extend(columns.iter().map(|&column| {
-                        let at = ((row_offset + column) as usize).min(last);
-                        shuffle.apply(u32::from_le_bytes(
-                            scan[at..at + 4].try_into().expect("four bytes"),
-                        ))
-                    }));
-                    if flip_h {
-                        pixels[row_start..].reverse();
-                    }
-                }
-                scanned = true;
-            }
-        }
-
-        let rows_left = if scanned { 0 } else { out_height };
-        for row in 0..rows_left {
-            let y = surface_row(row);
-            let row_start = pixels.len();
-            // Swizzled once per contiguous run rather than per pixel.
-            let mut x = 0;
-            while x < out_width {
-                let (offset, run) = layout.run_at((crop_x + x) * bpp, y, width_bytes);
-                let addr = base.wrapping_add(u64::from(offset));
-                let count = (run / bpp).clamp(1, out_width - x);
-                let run_bytes = offset as usize..(offset + count * bpp) as usize;
-                if let Some(shuffle) = shuffle.filter(|_| held && run_bytes.end <= swizzled) {
-                    // A shuffle is always 8 bits per channel.
-                    pixels.extend(
-                        raw_bytes[run_bytes]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|b| shuffle.apply(u32::from_le_bytes(*b))),
-                    );
-                    x += count;
-                    continue;
-                }
-                for i in 0..count {
-                    let at = (offset + i * bpp) as usize;
-                    let raw = match (held, at + bpp as usize <= swizzled) {
-                        (true, true) if bpp == 4 => u128::from(u32::from_le_bytes(
-                            raw_bytes[at..at + 4].try_into().expect("four bytes"),
-                        )),
-                        (true, true) if bpp == 2 => u128::from(u16::from_le_bytes(
-                            raw_bytes[at..at + 2].try_into().expect("two bytes"),
-                        )),
-                        _ => mem.read_le(addr.wrapping_add(u64::from(i * bpp)), bpp)?,
-                    };
-                    // Shuffle formats are already the canvas word; others decode through linear light.
-                    if let Some(shuffle) = shuffle {
-                        pixels.push(shuffle.apply(raw as u32));
-                        continue;
-                    }
-                    let mut rgba = format.decode(raw)?;
-                    if srgb {
-                        for c in rgba.iter_mut().take(3) {
-                            *c = surface::linear_to_srgb(*c);
-                        }
-                    }
-                    pixels.push(
-                        to8(rgba[0])
-                            | (to8(rgba[1]) << 8)
-                            | (to8(rgba[2]) << 16)
-                            | (to8(rgba[3]) << 24),
-                    );
-                }
-                x += count;
-            }
-            if flip_h {
-                pixels[row_start..].reverse();
-            }
-        }
-        self.scan_out = raw_bytes;
-        self.device_shown.remove(&layer);
-        self.show(
-            layer,
-            Framebuffer {
-                width: out_width,
-                height: out_height,
-                pixels,
-            },
-        );
-        self.frames += 1;
-        Ok(())
+    /// Scan-out: convert a display surface on `layer` to RGBA8888 and composite the screen,
+    /// with the executor inline.
+    pub fn present(&mut self, layer: u64, mem: &Memory, buffer: &DisplayBuffer) -> Result<()> {
+        let base = self.plane_of(buffer)?;
+        self.inline()?.present(layer, mem, buffer, base)
     }
 
     /// Present `buffer` straight from the backend when it owns the screen and holds the surface,
     /// so the frame never goes through guest memory. `false`: it has to be read from there.
+    #[cfg(test)]
     pub fn present_on_device(
         &mut self,
         layer: u64,
         mem: &Memory,
         buffer: &DisplayBuffer,
     ) -> Result<bool> {
-        if !self.renderer.has_screen()
-            || !self.layers.keys().all(|&other| other == layer)
-            || buffer.transform & TRANSFORM_ROT_90 != 0
-        {
-            return Ok(false);
-        }
-        let Some(handle) = self.nvmap.by_id(buffer.nvmap_id).filter(|h| h.allocated) else {
+        let Ok(base) = self.plane_of(buffer) else {
             return Ok(false);
         };
-        let (Ok(color), Ok(layout)) = (
-            display_color_format(buffer.color_format),
-            buffer_layout(buffer),
-        ) else {
-            return Ok(false);
-        };
-        let Ok(format) = pipeline::color_format(color) else {
-            return Ok(false);
-        };
-        let crop = buffer.crop.window(buffer.width, buffer.height);
-        let shot = renderer::ScanOut {
-            addr: handle.cpu_addr.wrapping_add(u64::from(buffer.offset)),
-            format,
-            layout,
-            width: buffer.width,
-            height: buffer.height,
-            crop,
-            flip_h: buffer.transform & TRANSFORM_FLIP_H != 0,
-            flip_v: buffer.transform & TRANSFORM_FLIP_V != 0,
-        };
-        if !self.on_flush_channel(layer, mem, false, |three_d, ctx| {
-            three_d.scan_out(ctx, &shot)
-        })? {
-            return Ok(false);
-        }
-        self.layers.insert(layer, Framebuffer::default());
-        self.device_shown.insert(layer, *buffer);
-        self.framebuffer = Framebuffer {
-            width: crop.2,
-            height: crop.3,
-            pixels: Vec::new(),
-        };
-        self.frames += 1;
-        Ok(true)
+        self.inline()?.present_on_device(layer, mem, buffer, base)
     }
 
     /// Takes the layers other than `layer` whose last frame only the device has, with the
     /// buffer each was shown from: a layer drawn over them has to blend with their pixels.
+    #[cfg(test)]
     pub fn take_device_shown_below(&mut self, layer: u64) -> Vec<(u64, DisplayBuffer)> {
-        let below: Vec<u64> = self
-            .device_shown
-            .keys()
-            .copied()
-            .filter(|other| *other != layer)
-            .collect();
-        below
+        self.inline()
+            .expect("an inline executor")
+            .take_device_shown_below(layer)
             .into_iter()
-            .filter_map(|other| Some((other, self.device_shown.remove(&other)?)))
+            .map(|(other, buffer, _)| (other, buffer))
             .collect()
+    }
+
+    /// Present `buffer` on `layer`, the process whose memory is `mem`, now or once the
+    /// surfaces its frame drew into have come back from the device.
+    pub fn present_when_landed(
+        &mut self,
+        layer: u64,
+        mem: &GuestMemory,
+        buffer: &DisplayBuffer,
+    ) -> Result<()> {
+        let base = self.plane_of(buffer)?;
+        self.send(Command::Present {
+            layer,
+            mem: mem.clone(),
+            buffer: *buffer,
+            base,
+        })
+    }
+
+    /// The guest freed nvmap object `nvmap_id`: frames waiting to show it are dropped.
+    pub fn forget_buffer(&mut self, nvmap_id: u32) {
+        self.send_or_log(Command::ForgetBuffer(nvmap_id));
     }
 
     /// Show the composited frame on the backend's screen, when it has one.
     pub fn show_on_device(&mut self) -> bool {
-        self.renderer.show_pixels(&self.framebuffer)
+        if let Link::Inline(exec) = &mut self.link {
+            return exec.show_on_device();
+        }
+        self.send_or_log(Command::ShowOnDevice);
+        self.device_has_screen()
     }
 
     /// Blank the backend's screen, when it has one.
     pub fn blank_device_screen(&mut self) -> bool {
-        self.renderer.show_pixels(&Framebuffer {
-            width: 1,
-            height: 1,
-            pixels: vec![0xFF00_0000],
-        })
+        if let Link::Inline(exec) = &mut self.link {
+            return exec.blank_device_screen();
+        }
+        self.send_or_log(Command::BlankDeviceScreen);
+        self.device_has_screen()
     }
 
     /// Whether the backend owns the screen.
     pub fn device_has_screen(&self) -> bool {
-        self.renderer.has_screen()
-    }
-
-    /// Put `frame` on `layer` and composite the screen.
-    fn show(&mut self, layer: u64, frame: Framebuffer) {
-        if self.layers.keys().all(|&other| other == layer) {
-            self.layers.insert(layer, Framebuffer::default());
-            self.framebuffer = frame;
-            return;
+        match &self.link {
+            Link::Inline(exec) => exec.device_has_screen(),
+            Link::Queued { .. } => self.published.has_screen.load(Ordering::Relaxed),
         }
-        if let Some(alone) = self
-            .layers
-            .values_mut()
-            .find(|other| other.pixels.is_empty())
-        {
-            let mut below = std::mem::take(&mut self.framebuffer);
-            // A frame the backend showed from the device has no pixels here to blend over.
-            below
-                .pixels
-                .resize((below.width * below.height) as usize, 0xFF00_0000);
-            *alone = below;
-        }
-        self.layers.insert(layer, frame);
-        self.composite();
     }
 
     /// Take `layer` off the screen, as when its process ends.
     pub fn remove_layer(&mut self, layer: u64) {
-        self.device_shown.remove(&layer);
-        if self.layers.remove(&layer).is_none() {
-            return;
-        }
-        match self.layers.len() {
-            0 => {}
-            1 => {
-                let alone = self.layers.values_mut().next().expect("one layer");
-                self.framebuffer = std::mem::take(alone);
-            }
-            _ => self.composite(),
-        }
-        self.frames += 1;
+        self.send_or_log(Command::RemoveLayer(layer));
     }
 
-    /// Blend every layer, lowest first, over the largest one's extent.
-    fn composite(&mut self) {
-        let width = self.layers.values().map(|l| l.width).max().unwrap_or(0);
-        let height = self.layers.values().map(|l| l.height).max().unwrap_or(0);
-        let mut pixels = vec![0u32; (width * height) as usize];
-        for layer in self.layers.values() {
-            for y in 0..layer.height {
-                let src = &layer.pixels[(y * layer.width) as usize..][..layer.width as usize];
-                let dst = &mut pixels[(y * width) as usize..][..layer.width as usize];
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d = blend_over(s, *d);
-                }
-            }
-        }
-        self.framebuffer = Framebuffer {
-            width,
-            height,
-            pixels,
-        };
+    /// Frames presented since the title started.
+    pub fn frames(&self) -> u64 {
+        self.published.frames.load(Ordering::Acquire)
     }
-}
 
-/// `src` over `dst`, RGBA8888 with red in the low byte.
-fn blend_over(src: u32, dst: u32) -> u32 {
-    let alpha = src >> 24;
-    match alpha {
-        255 => src,
-        0 => dst,
-        _ => {
-            let channel = |shift: u32| {
-                let s = (src >> shift) & 0xFF;
-                let d = (dst >> shift) & 0xFF;
-                ((s * alpha + d * (255 - alpha) + 127) / 255) << shift
-            };
-            let out_alpha = alpha + (dst >> 24) * (255 - alpha) / 255;
-            channel(0) | channel(8) | channel(16) | (out_alpha << 24)
+    /// Count `n` more frames as presented, for tests of what waits on frames.
+    #[doc(hidden)]
+    pub fn count_frames(&mut self, n: u64) {
+        self.published.frames.fetch_add(n, Ordering::AcqRel);
+    }
+
+    /// Count frames from zero again, for a new title.
+    pub fn restart_frames(&mut self) {
+        self.published.frames.store(0, Ordering::Release);
+    }
+
+    /// The screen as last composited.
+    pub fn framebuffer(&self) -> Arc<Framebuffer> {
+        match &self.link {
+            Link::Inline(exec) => Arc::clone(exec.framebuffer()),
+            Link::Queued { .. } => Arc::clone(&lock(&self.published.framebuffer)),
+        }
+    }
+
+    /// Counters of what the GPU has done.
+    pub fn stats(&self) -> GpuStats {
+        match &self.link {
+            Link::Inline(exec) => *exec.stats(),
+            Link::Queued { .. } => *lock(&self.published.stats),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn executor(&self) -> &Executor {
+        match &self.link {
+            Link::Inline(exec) => exec,
+            Link::Queued { local, .. } => local.as_ref().expect("an executor on this thread"),
         }
     }
 }
@@ -850,6 +699,7 @@ fn display_color_format(nv_format: u64) -> Result<ColorFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::exec::ExecCtx;
     use crate::gpu::vmm::SMALL_PAGE_SIZE;
 
     #[test]
@@ -857,8 +707,8 @@ mod tests {
         let mut gpu = Gpu::new();
         let a = gpu.create_channel(1).unwrap();
         let b = gpu.create_channel(1).unwrap();
-        let syncpt_a = gpu.channel_mut(a).unwrap().syncpt;
-        let syncpt_b = gpu.channel_mut(b).unwrap().syncpt;
+        let syncpt_a = gpu.channel(a).unwrap().syncpt;
+        let syncpt_b = gpu.channel(b).unwrap().syncpt;
         assert_ne!(syncpt_a, syncpt_b);
     }
 
@@ -914,12 +764,12 @@ mod tests {
             gpu.create_channel(1).unwrap();
         }
         assert!(
-            gpu.renderer.has_screen(),
+            gpu.device_has_screen(),
             "three more channels do not displace the backend"
         );
-        gpu.channels.remove(&first);
+        gpu.close_channel(first);
         assert!(
-            gpu.renderer.has_screen(),
+            gpu.device_has_screen(),
             "closing the channel it was installed on does not take it away"
         );
     }
@@ -975,7 +825,7 @@ mod tests {
         gpu.set_renderer(Box::new(ScreenStub));
         let as_id = gpu.create_address_space();
         let channel = gpu.create_channel(1).unwrap();
-        gpu.channel_mut(channel).unwrap().as_id = Some(as_id);
+        gpu.bind_channel(channel, as_id).unwrap();
         let handle = gpu.nvmap.create(0x1000);
         gpu.nvmap
             .alloc(handle, 0, 0, 0x1000, 0, 0x4000_0000)
@@ -992,13 +842,13 @@ mod tests {
             transform: 0,
             crop: Crop::ALL,
         };
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.write_u32(0x4000_0000, 0).unwrap();
 
         assert!(gpu.present_on_device(1, &mem, &buffer).unwrap());
-        assert_eq!((gpu.framebuffer.width, gpu.framebuffer.height), (16, 8));
-        assert!(gpu.framebuffer.pixels.is_empty());
-        assert_eq!(gpu.frames, 1);
+        assert_eq!((gpu.framebuffer().width, gpu.framebuffer().height), (16, 8));
+        assert!(gpu.framebuffer().pixels.is_empty());
+        assert_eq!(gpu.frames(), 1);
 
         assert!(
             gpu.take_device_shown_below(1).is_empty(),
@@ -1103,7 +953,7 @@ mod tests {
 
         let run = |held: std::ops::Range<u64>| {
             let mut gpu = Gpu::new();
-            let mem = Memory::new();
+            let mem = GuestMemory::new();
             mem.map_zero(CPU, 0x8000).unwrap();
             let as_id = gpu.create_address_space();
             let base = gpu
@@ -1117,7 +967,7 @@ mod tests {
                 let mut stats = crate::gpu::exec::GpuStats::default();
                 let mut ctx = ExecCtx {
                     mem: &mem,
-                    vmm: &gpu.address_spaces[&as_id],
+                    vmm: gpu.address_space(as_id).unwrap(),
                     as_id,
                     host1x: &mut host1x,
                     stats: &mut stats,
@@ -1156,7 +1006,7 @@ mod tests {
                 synced: synced.clone(),
             }));
             let id = gpu.create_channel(1).unwrap();
-            gpu.channel_mut(id).unwrap().as_id = Some(as_id);
+            gpu.bind_channel(id, as_id).unwrap();
             let entry = base | ((words.len() as u64) << 42);
             let mut fence = gpu.submit(id, &mem, &[entry], 1).unwrap();
             let mut submits = 1;
@@ -1208,7 +1058,7 @@ mod tests {
     #[test]
     fn a_later_channel_reaches_the_backend() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x1000).unwrap();
         let as_id = gpu.create_address_space();
         let gpu_va = gpu
@@ -1235,7 +1085,7 @@ mod tests {
         }));
         let _first = gpu.create_channel(1).unwrap();
         let second = gpu.create_channel(1).unwrap();
-        gpu.channel_mut(second).unwrap().as_id = Some(as_id);
+        gpu.bind_channel(second, as_id).unwrap();
 
         let entry = gpu_va | ((words.len() as u64) << 42);
         gpu.submit(second, &mem, &[entry], 1).unwrap();
@@ -1306,7 +1156,7 @@ mod tests {
         use crate::gpu::engine::CLASS_COPY;
         const SYNCPOINT: u32 = 0x1D;
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x3000).unwrap();
         let as_id = gpu.create_address_space();
         let base = gpu
@@ -1348,7 +1198,7 @@ mod tests {
             gpu.create_channel(1).unwrap(),
         );
         for id in [first, second] {
-            gpu.channel_mut(id).unwrap().as_id = Some(as_id);
+            gpu.bind_channel(id, as_id).unwrap();
         }
         let entry = base | ((words.len() as u64) << 42);
 
@@ -1380,7 +1230,7 @@ mod tests {
     #[test]
     fn submit_needs_an_address_space() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let id = gpu.create_channel(1).unwrap();
         assert!(gpu.submit(id, &mem, &[], 1).is_err());
     }
@@ -1388,7 +1238,7 @@ mod tests {
     #[test]
     fn submit_advances_the_channel_fence() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x3000_0000, 0x1000).unwrap();
         let as_id = gpu.create_address_space();
         gpu.address_space_mut(as_id)
@@ -1396,7 +1246,7 @@ mod tests {
             .map(0x3000_0000, 0x1000, 1, 0, SMALL_PAGE_SIZE, 0, 0)
             .unwrap();
         let id = gpu.create_channel(1).unwrap();
-        gpu.channel_mut(id).unwrap().as_id = Some(as_id);
+        gpu.bind_channel(id, as_id).unwrap();
 
         let fence = gpu.submit(id, &mem, &[], 1).unwrap().expect("a fence");
         assert_eq!(fence.value, 1);
@@ -1406,9 +1256,100 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_submission_passes_its_fence_once_the_driver_catches_up() {
+        let mut gpu = Gpu::new();
+        gpu.queue_work();
+        let mem = GuestMemory::new();
+        mem.map_zero(0x3000_0000, 0x1000).unwrap();
+        let as_id = gpu.create_address_space();
+        gpu.address_space_mut(as_id)
+            .unwrap()
+            .map(0x3000_0000, 0x1000, 1, 0, SMALL_PAGE_SIZE, 0, 0)
+            .unwrap();
+        let id = gpu.create_channel(1).unwrap();
+        gpu.bind_channel(id, as_id).unwrap();
+
+        let fence = gpu.submit(id, &mem, &[], 1).unwrap().expect("a fence");
+        assert!(!gpu.host1x.is_expired(fence.id, fence.value).unwrap());
+        assert!(gpu.host1x.is_outstanding(fence.id, fence.value).unwrap());
+        assert_eq!(gpu.stats().submissions, 0, "ran before it was drained");
+
+        gpu.catch_up();
+        assert!(gpu.host1x.is_expired(fence.id, fence.value).unwrap());
+        assert_eq!(gpu.stats().submissions, 1);
+    }
+
+    #[test]
+    fn work_handed_off_runs_on_the_executor_serving_the_queue() {
+        let mut gpu = Gpu::new();
+        let queue = gpu.hand_off();
+        assert!(gpu.is_handed_off());
+        let mut exec = Executor::serving(&queue);
+        let mem = GuestMemory::new();
+        mem.map_zero(0x3000_0000, 0x1000).unwrap();
+        let as_id = gpu.create_address_space();
+        gpu.address_space_mut(as_id)
+            .unwrap()
+            .map(0x3000_0000, 0x1000, 1, 0, SMALL_PAGE_SIZE, 0, 0)
+            .unwrap();
+        let id = gpu.create_channel(1).unwrap();
+        gpu.bind_channel(id, as_id).unwrap();
+
+        let fence = gpu.submit(id, &mem, &[], 1).unwrap().expect("a fence");
+        gpu.catch_up();
+        assert!(
+            !gpu.host1x.is_expired(fence.id, fence.value).unwrap(),
+            "the driver ran work it handed off"
+        );
+
+        assert!(!exec.drain(&queue), "nothing waits on the device");
+        assert!(gpu.host1x.is_expired(fence.id, fence.value).unwrap());
+        assert_eq!(gpu.stats().submissions, 1);
+
+        drop(gpu);
+        assert!(queue.is_closed());
+    }
+
+    #[test]
+    fn a_queued_present_shows_its_frame_once_the_driver_catches_up() {
+        let mut gpu = Gpu::new();
+        gpu.queue_work();
+        let mem = GuestMemory::new();
+        mem.map_zero(0x4000_0000, 0x1000).unwrap();
+        let handle = gpu.nvmap.create(0x1000);
+        gpu.nvmap
+            .alloc(handle, 0, 1, 0x1000, 0, 0x4000_0000)
+            .unwrap();
+        let id = gpu.nvmap.get(handle).unwrap().id;
+        mem.write_u32(0x4000_0000, 0xFF12_3456).unwrap();
+        let buffer = DisplayBuffer {
+            nvmap_id: id,
+            offset: 0,
+            width: 16,
+            height: 8,
+            pitch: 64,
+            layout: NV_LAYOUT_PITCH,
+            block_height_log2: 0,
+            color_format: 0x0100_5321_20,
+            transform: 0,
+            crop: Crop::ALL,
+        };
+
+        gpu.present_when_landed(0, &mem, &buffer).unwrap();
+        assert_eq!(gpu.frames(), 0, "counted before it was drained");
+        assert!(gpu.framebuffer().is_empty());
+
+        gpu.catch_up();
+        assert_eq!(gpu.frames(), 1);
+        let shown = gpu.framebuffer();
+        assert_eq!((shown.width, shown.height), (16, 8));
+        assert_eq!(shown.pixels[0], 0xFF12_3456);
+    }
+
+    #[test]
     fn present_deswizzles_a_block_linear_buffer() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x4000_0000, 0x1000).unwrap();
         let handle = gpu.nvmap.create(0x1000);
         gpu.nvmap
@@ -1439,52 +1380,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(gpu.framebuffer.width, 16);
-        assert_eq!(gpu.framebuffer.height, 8);
-        assert_eq!(gpu.framebuffer.pixels[1], 0xFF00_0000);
-        assert_eq!(gpu.framebuffer.pixels[16], 0x0000_00FF);
-        assert_eq!(gpu.frames, 1);
-    }
-
-    /// A frame the backend showed itself leaves a layer with dimensions and no pixels, and a
-    /// second layer has to blend over something.
-    #[test]
-    fn a_layer_over_a_frame_shown_from_the_device_blends_over_black() {
-        const RED: u32 = 0xFF00_00FF;
-        let mut gpu = Gpu::new();
-        gpu.layers.insert(1, Framebuffer::default());
-        gpu.framebuffer = Framebuffer {
-            width: 16,
-            height: 8,
-            pixels: Vec::new(),
-        };
-        let mem = Memory::new();
-        let handle = gpu.nvmap.create(0x1000);
-        gpu.nvmap
-            .alloc(handle, 0, 0, 0x1000, 0, 0x4000_0000)
-            .unwrap();
-        let id = gpu.nvmap.get(handle).unwrap().id;
-        for y in 0..8 {
-            for x in 0..16 {
-                let at = 0x4000_0000 + surface::gob_offset(x * 4, y);
-                mem.write_u32(u64::from(at), RED).unwrap();
-            }
-        }
-        let buffer = DisplayBuffer {
-            nvmap_id: id,
-            offset: 0,
-            width: 16,
-            height: 8,
-            pitch: 64,
-            layout: NV_LAYOUT_BLOCK_LINEAR,
-            block_height_log2: 0,
-            color_format: 0x0100_5321_20,
-            transform: 0,
-            crop: Crop::ALL,
-        };
-        gpu.present(2, &mem, &buffer).unwrap();
-        assert_eq!(gpu.framebuffer.pixels.len(), 16 * 8);
-        assert!(gpu.framebuffer.pixels.iter().all(|&p| p == RED));
+        assert_eq!(gpu.framebuffer().width, 16);
+        assert_eq!(gpu.framebuffer().height, 8);
+        assert_eq!(gpu.framebuffer().pixels[1], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[16], 0x0000_00FF);
+        assert_eq!(gpu.frames(), 1);
     }
 
     /// Each process's frame is a layer; the screen is them blended in layer order.
@@ -1525,26 +1425,38 @@ mod tests {
         above.write_u32(at(2, 0), 0x80FF_0000).unwrap();
 
         gpu.present(1, &below, &buffer).unwrap();
-        assert_eq!(gpu.framebuffer.pixels[1], RED, "a lone layer is the screen");
+        assert_eq!(
+            gpu.framebuffer().pixels[1],
+            RED,
+            "a lone layer is the screen"
+        );
         gpu.present(2, &above, &buffer).unwrap();
         assert_eq!(
-            gpu.framebuffer.pixels[0], RED,
+            gpu.framebuffer().pixels[0],
+            RED,
             "a transparent pixel shows the layer below"
         );
-        assert_eq!(gpu.framebuffer.pixels[1], BLUE, "an opaque pixel covers it");
         assert_eq!(
-            gpu.framebuffer.pixels[2], 0xFF80_007F,
+            gpu.framebuffer().pixels[1],
+            BLUE,
+            "an opaque pixel covers it"
+        );
+        assert_eq!(
+            gpu.framebuffer().pixels[2],
+            0xFF80_007F,
             "half alpha blends the two"
         );
         gpu.present(1, &below, &buffer).unwrap();
         assert_eq!(
-            gpu.framebuffer.pixels[1], BLUE,
+            gpu.framebuffer().pixels[1],
+            BLUE,
             "the lower layer presenting stays under"
         );
 
         gpu.remove_layer(2);
         assert_eq!(
-            gpu.framebuffer.pixels[1], RED,
+            gpu.framebuffer().pixels[1],
+            RED,
             "removing the top layer uncovers the rest"
         );
     }
@@ -1553,7 +1465,7 @@ mod tests {
     #[test]
     fn a_flipped_queue_transform_turns_the_frame_over() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x4000_0000, 0x1000).unwrap();
         let handle = gpu.nvmap.create(0x1000);
         gpu.nvmap
@@ -1578,21 +1490,22 @@ mod tests {
         };
 
         gpu.present(0, &mem, &buffer(0)).unwrap();
-        assert_eq!(gpu.framebuffer.pixels[0], 0xFF00_0000);
-        assert_eq!(gpu.framebuffer.pixels[7 * 16], 0x0000_00FF);
+        assert_eq!(gpu.framebuffer().pixels[0], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[7 * 16], 0x0000_00FF);
 
         gpu.present(0, &mem, &buffer(TRANSFORM_FLIP_V)).unwrap();
         assert_eq!(
-            gpu.framebuffer.pixels[0], 0x0000_00FF,
+            gpu.framebuffer().pixels[0],
+            0x0000_00FF,
             "the last row is shown first"
         );
-        assert_eq!(gpu.framebuffer.pixels[7 * 16], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[7 * 16], 0xFF00_0000);
 
         // Left to right, about the same image.
         mem.write_u32(at(15, 0), 0x00FF_0000).unwrap();
         gpu.present(0, &mem, &buffer(TRANSFORM_FLIP_H)).unwrap();
-        assert_eq!(gpu.framebuffer.pixels[15], 0xFF00_0000);
-        assert_eq!(gpu.framebuffer.pixels[0], 0x00FF_0000);
+        assert_eq!(gpu.framebuffer().pixels[15], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[0], 0x00FF_0000);
 
         // A rotation is refused rather than shown the wrong shape.
         assert!(gpu.present(0, &mem, &buffer(TRANSFORM_ROT_90)).is_err());
@@ -1602,7 +1515,7 @@ mod tests {
     #[test]
     fn a_queued_crop_is_the_frame() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         mem.map_zero(0x4000_0000, 0x1000).unwrap();
         let handle = gpu.nvmap.create(0x1000);
         gpu.nvmap
@@ -1634,19 +1547,19 @@ mod tests {
         };
 
         gpu.present(0, &mem, &buffer(window, 0)).unwrap();
-        assert_eq!((gpu.framebuffer.width, gpu.framebuffer.height), (8, 4));
-        assert_eq!(gpu.framebuffer.pixels[0], 0xFF00_0000);
-        assert_eq!(gpu.framebuffer.pixels[3 * 8 + 7], 0x0000_00FF);
+        assert_eq!((gpu.framebuffer().width, gpu.framebuffer().height), (8, 4));
+        assert_eq!(gpu.framebuffer().pixels[0], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[3 * 8 + 7], 0x0000_00FF);
         assert!(
-            !gpu.framebuffer.pixels.contains(&0x00FF_0000),
+            !gpu.framebuffer().pixels.contains(&0x00FF_0000),
             "a pixel outside the crop is not in the frame"
         );
 
         // The flip is about the window, not the surface.
         gpu.present(0, &mem, &buffer(window, TRANSFORM_FLIP_V))
             .unwrap();
-        assert_eq!(gpu.framebuffer.pixels[3 * 8], 0xFF00_0000);
-        assert_eq!(gpu.framebuffer.pixels[7], 0x0000_00FF);
+        assert_eq!(gpu.framebuffer().pixels[3 * 8], 0xFF00_0000);
+        assert_eq!(gpu.framebuffer().pixels[7], 0x0000_00FF);
 
         // Empty and off-surface rectangles both mean the whole surface.
         for crop in [
@@ -1665,14 +1578,14 @@ mod tests {
             },
         ] {
             gpu.present(0, &mem, &buffer(crop, 0)).unwrap();
-            assert_eq!((gpu.framebuffer.width, gpu.framebuffer.height), (16, 8));
+            assert_eq!((gpu.framebuffer().width, gpu.framebuffer().height), (16, 8));
         }
     }
 
     #[test]
     fn present_of_an_unknown_buffer_is_reported() {
         let mut gpu = Gpu::new();
-        let mem = Memory::new();
+        let mem = GuestMemory::new();
         let err = gpu.present(
             0,
             &mem,

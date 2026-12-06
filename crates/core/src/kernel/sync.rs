@@ -100,7 +100,15 @@ impl Cpu {
             self.publish_clock();
             self.service_cores();
         }
+        self.signal_gpu_events();
         self.expire_timed_waits();
+    }
+
+    /// Signal the kernel events of `/dev/nvhost-ctrl` slots whose fences the GPU has passed.
+    pub(crate) fn signal_gpu_events(&mut self) {
+        for handle in self.machine.nv.take_reached_events() {
+            self.signal_event(handle);
+        }
     }
 
     /// Wake every timed wait whose deadline has passed; `nn::os` rechecks its predicate.

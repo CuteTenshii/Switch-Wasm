@@ -3,11 +3,11 @@
 import type { Housekeeping, SliceReport } from '../shared/protocol';
 import { reportActivity } from './activity';
 import { CMD } from './commands';
-import { tryGpu } from './gpu';
 import { reportStartedGame } from './games';
+import { paint, tryGpuHere } from './gpuworker';
 import { flushLog } from './log';
 import {
-  switch_fb_size, switch_frame_count, switch_halted, switch_pace, switch_present, switch_run,
+  switch_fb_size, switch_frame_count, switch_halted, switch_pace, switch_run,
 } from '@core/switch_wasm.js';
 import { postToPage } from './post';
 import { explainFailure } from './wasm';
@@ -54,7 +54,7 @@ export function startLoop(trace: boolean): void {
   tick = 0;
   lastPace = performance.now();
   // Every title draws: open the device as it starts rather than once it asks.
-  tryGpu();
+  tryGpuHere();
   wake.port2.postMessage(generation);
 }
 
@@ -94,7 +94,7 @@ function slice(scheduledBy: number): void {
   // A slice also ends short when the clock idles past real time.
   const done = steps < 0 || switch_halted();
   const stopped = done || pauseRequested;
-  tryGpu();
+  tryGpuHere();
   reportActivity(done);
   // Before the report, so a halt's last lines are on the page when it handles the halt.
   flushLog();
@@ -125,12 +125,6 @@ function slice(scheduledBy: number): void {
     return;
   }
   wake.port2.postMessage(scheduledBy);
-}
-
-// Paint a new frame on the page's canvas; how long it took, or null if there was none.
-export function paint(): number | null {
-  const at = performance.now();
-  return switch_present() ? performance.now() - at : null;
 }
 
 function housekeeping(): Housekeeping {

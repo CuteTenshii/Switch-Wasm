@@ -199,9 +199,9 @@ fn main() {
 
     let frames = cli.frames;
     uses::record();
-    let target = cpu.nv.gpu.frames + frames;
+    let target = cpu.nv.gpu.frames() + frames;
     let frame = common::run_to(&mut cpu, FRAME_BUDGET * frames, |cpu| {
-        cpu.nv.gpu.frames >= target
+        cpu.nv.gpu.frames() >= target
     });
     let bound = uses::take();
 

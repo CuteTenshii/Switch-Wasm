@@ -21,6 +21,7 @@ impl<T> SyncCell<T> {
 #[cfg(target_arch = "wasm32")]
 mod blob;
 mod gpu;
+mod gpuworker;
 #[cfg(target_arch = "wasm32")]
 mod heap;
 mod hostfiles;
@@ -338,8 +339,14 @@ fn nsp_file_source(s: &Session, index: u32) -> Result<Window<HostSource>, String
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-/// Install a GPU backend on the session's `Gpu` (not a channel).
+/// Install a GPU backend on the executor on this thread (not a channel).
 fn install_gpu(gpu: switch_gpu::Gpu) {
-    session().cpu.nv.gpu.set_renderer(Box::new(gpu));
+    if gpuworker::with_executor(|exec| exec.set_renderer(Box::new(gpu))).is_none() {
+        switch_core::trace::emit_at(
+            switch_core::trace::Level::Error,
+            "[gpu] a device opened where no executor runs is dropped",
+        );
+        return;
+    }
     stats::GPU_LOSS_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
 }

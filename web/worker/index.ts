@@ -3,25 +3,24 @@
 
 import type { CallRequest, CommandHandlers, WorkerMessage } from '../shared/protocol';
 import { CMD } from './commands';
-import { flushLog, workerLog } from './log';
-import init, { switch_attach_screen, switch_init, switch_set_reader } from '@core/switch_wasm.js';
+import { flushLog } from './log';
+import init, { switch_init, switch_set_reader } from '@core/switch_wasm.js';
 import wasmUrl from '@core/switch_wasm_bg.wasm?url';
 import { core, explainFailure, setCore, type WasmExports } from './wasm';
 import { startCores } from './coreworkers';
+import { attachScreen, linkGpuWorker, onGpuWorker, startGpuWorker } from './gpuworker';
 import { onPageMessage, postToPage } from './post';
 import { spawnWorker } from '../shared/spawn';
 import readerUrl from './reader.ts?worker&url';
 
 onPageMessage((message) => {
-  if ('type' in message) {
-    try {
-      switch_attach_screen(message.canvas);
-    } catch (err) {
-      workerLog('[display] the screen could not be attached: ' + String(err), 'error');
-    }
-    return;
+  if (!('type' in message)) {
+    void answer(message);
+  } else if (message.type === 'screen') {
+    attachScreen(message.canvas);
+  } else {
+    linkGpuWorker('port' in message ? message.port : message.error);
   }
-  void answer(message);
 });
 
 // Sync and async handlers alike: IndexedDB work answers when it is done.
@@ -54,8 +53,10 @@ void (async () => {
     });
     switch_set_reader(reader);
     startCores(module, core.memory);
+    // Before the page can boot anything: the session's GPU work is handed over unstarted.
+    await startGpuWorker(module, core.memory);
     await readerRunning;
-    postToPage({ type: 'ready' });
+    postToPage({ type: 'ready', gpuWorker: onGpuWorker() });
   } catch (err) {
     postToPage({ type: 'ready', error: String(err) });
   }

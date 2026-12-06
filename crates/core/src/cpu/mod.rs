@@ -403,9 +403,6 @@ pub struct Machine {
     pub nv: crate::gpu::nvdrv::NvDrv,
     /// The window buffer queue frames are presented through.
     pub display: crate::display::BufferQueue,
-    /// Presented frames awaiting the GPU backend, with the process presenting each and the
-    /// readback generation it waits on; see [`Cpu::complete_pending_present`].
-    pub(crate) pending_present: std::collections::VecDeque<(u64, crate::gpu::DisplayBuffer, u64)>,
     /// Thread lifecycle events since the host last asked; see [`ThreadReport`].
     pub(crate) thread_log: Vec<String>,
     pub(crate) thread_log_dropped: u64,
@@ -667,7 +664,6 @@ impl Cpu {
                 fs: switch_formats::vfs::Vfs::new(),
                 nv: crate::gpu::nvdrv::NvDrv::new(),
                 display: crate::display::BufferQueue::new(),
-                pending_present: std::collections::VecDeque::new(),
                 thread_log: Vec::new(),
                 thread_log_dropped: 0,
 

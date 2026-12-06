@@ -42,7 +42,7 @@ struct Snapshot {
 impl Snapshot {
     fn of(cpu: &Cpu, steps: u64) -> Snapshot {
         let jit = cpu.jit_stats();
-        let fb = &cpu.nv.gpu.framebuffer;
+        let fb = cpu.nv.gpu.framebuffer();
         Snapshot {
             steps,
             entered: jit.executed,
@@ -50,7 +50,7 @@ impl Snapshot {
             translated: jit.translated,
             invalidated: jit.invalidated,
             interpreted: jit.interpreted,
-            gpu: cpu.nv.gpu.stats,
+            gpu: cpu.nv.gpu.stats(),
             pixels: u64::from(fb.width) * u64::from(fb.height),
         }
     }
@@ -149,10 +149,10 @@ impl Delta {
 
 fn frame(cpu: &mut Cpu, total_steps: &mut u64) -> Option<Delta> {
     let before = Snapshot::of(cpu, *total_steps);
-    let target = cpu.nv.gpu.frames + 1;
-    let run = common::run_to(cpu, FRAME_BUDGET, |cpu| cpu.nv.gpu.frames >= target);
+    let target = cpu.nv.gpu.frames() + 1;
+    let run = common::run_to(cpu, FRAME_BUDGET, |cpu| cpu.nv.gpu.frames() >= target);
     *total_steps += run.steps;
-    if cpu.nv.gpu.frames < target {
+    if cpu.nv.gpu.frames() < target {
         return None;
     }
     Some(Delta::between(&before, &Snapshot::of(cpu, *total_steps)))
