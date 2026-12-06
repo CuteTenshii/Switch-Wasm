@@ -1,7 +1,7 @@
 //! Horizon IPC: parsing CMIF/HIPC/TIPC requests from the TLS message buffer
 //! and writing replies, plus `sm:` and a few trivial services.
 
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, ROOT_PID};
 use crate::trace::Level;
 use crate::Result;
 
@@ -49,6 +49,8 @@ pub(crate) const DEFAULT_PROGRAM_ID: u64 = 0x0100_0000_0000_1000;
 
 /// A request's buffers, as `(address, length)` pairs in descriptor order.
 pub(crate) type Buffers = Vec<(u64, u32)>;
+/// `pm` module 15, description 1.
+const PM_PROCESS_NOT_FOUND: u32 = 15 | (1 << 9);
 
 /// `sm` module 21, description 4.
 const SM_ALREADY_REGISTERED: u32 = 21 | (4 << 9);
@@ -1247,6 +1249,20 @@ impl Cpu {
         }
     }
 
+    /// The application's process id, or ProcessNotFound when homebrew booted in its place:
+    /// hbmenu runs as an applet, so no application is running alongside it.
+    fn reply_application_process_id(&mut self, tls: u64) -> Result<()> {
+        let homebrew = self.processes.get(&ROOT_PID).is_some_and(|root| {
+            root.module_names
+                .iter()
+                .any(|(_, _, name)| name == "homebrew")
+        });
+        if homebrew {
+            return self.write_ipc_response(tls, PM_PROCESS_NOT_FOUND, &[], &[], &[]);
+        }
+        self.write_ipc_response(tls, 0, &[], &PROCESS_ID.to_le_bytes(), &[])
+    }
+
     /// `pm:*`: the process manager, answering for the single application process.
     pub(crate) fn pm_request(&mut self, tls: u64, handle: u64, cmd_id: Option<u32>) -> Result<()> {
         if self.ipc_is_control_request(tls) {
@@ -1258,14 +1274,16 @@ impl Cpu {
             "pm:dmnt" => match cmd_id {
                 // GetJitDebugProcessIdList -> 0.
                 Some(0) => self.write_ipc_response(tls, 0, &[], &0i32.to_le_bytes(), &[]),
-                // GetProcessId / GetApplicationProcessId -> this process.
-                Some(2) | Some(4) => {
-                    self.write_ipc_response(tls, 0, &[], &PROCESS_ID.to_le_bytes(), &[])
-                }
+                // GetProcessId(program_id) -> this process.
+                Some(2) => self.write_ipc_response(tls, 0, &[], &PROCESS_ID.to_le_bytes(), &[]),
+                Some(4) => self.reply_application_process_id(tls),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
             // IInformationInterface::GetProgramId(u64 pid) -> u64 program_id.
             "pm:info" => match cmd_id {
+                Some(0) if self.ipc_arg_u64(tls, 0) != PROCESS_ID => {
+                    self.write_ipc_response(tls, PM_PROCESS_NOT_FOUND, &[], &[], &[])
+                }
                 Some(0) => {
                     let program_id = self.process().program_id;
                     self.write_ipc_response(tls, 0, &[], &program_id.to_le_bytes(), &[])
@@ -1280,7 +1298,7 @@ impl Cpu {
             // IShellInterface: NotifyBootFinished, GetApplicationProcessIdForShell.
             _ => match cmd_id {
                 Some(7) => self.write_ipc_response(tls, 0, &[], &[], &[]),
-                Some(8) => self.write_ipc_response(tls, 0, &[], &PROCESS_ID.to_le_bytes(), &[]),
+                Some(8) => self.reply_application_process_id(tls),
                 _ => self.unimplemented_command(tls, &iface, cmd_id),
             },
         }
@@ -2092,6 +2110,32 @@ pub(crate) mod testing {
         cpu.set_program_id(0x0100_4890_117B_2000);
         cpu.pm_request(TLS, 9, Some(0)).unwrap();
         assert_eq!(cpu.mem.read_u64(TLS + 0x20).unwrap(), 0x0100_4890_117B_2000);
+    }
+
+    #[test]
+    fn no_application_runs_beside_homebrew() {
+        for (iface, cmd) in [("pm:dmnt", 4), ("pm:shell", 8)] {
+            let mut cpu = request(false, cmd, &[]);
+            cpu.record_module_name(0x0800_0000, 0x0900_0000, "homebrew");
+            cpu.register_service_handle(9, iface);
+            cpu.pm_request(TLS, 9, Some(cmd)).unwrap();
+            assert_eq!(
+                cpu.mem.read_u32(TLS + 0x18).unwrap(),
+                super::PM_PROCESS_NOT_FOUND,
+                "{iface}"
+            );
+        }
+    }
+
+    #[test]
+    fn pm_info_knows_no_other_process() {
+        let mut cpu = request(false, 0, &0u64.to_le_bytes());
+        cpu.register_service_handle(9, "pm:info");
+        cpu.pm_request(TLS, 9, Some(0)).unwrap();
+        assert_eq!(
+            cpu.mem.read_u32(TLS + 0x18).unwrap(),
+            super::PM_PROCESS_NOT_FOUND
+        );
     }
 }
 
