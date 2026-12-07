@@ -404,6 +404,7 @@ impl Gpu {
 
         let mut globals = self.global_uploads(&vs_layout, ShaderStage::VertexB, &uploads, ctx)?;
         globals.extend(self.global_uploads(&fs_layout, ShaderStage::Fragment, &uploads, ctx)?);
+        self.rebind_held(&mut globals)?;
         // WebGPU refuses a buffer bound read-only where the same draw writes it, so a fragment
         // read of one binds it writable too, and a vertex read, which cannot, reads a copy.
         let written: Vec<wgpu::Buffer> = globals

@@ -234,7 +234,19 @@ impl Gpu {
                 .find(|c| c.bank == u32::from(bank))
                 .map(|c| c.bytes.as_slice())
         };
-        let globals = self.globals_through(&layout, None, &bank_bytes, ctx)?;
+        let mut globals = self.globals_through(&layout, None, &bank_bytes, ctx)?;
+        // WebGPU refuses a buffer bound read-only where the same launch writes it.
+        let written: Vec<wgpu::Buffer> = globals
+            .iter()
+            .filter(|g| g.writes)
+            .filter_map(|g| g.held.clone())
+            .collect();
+        for global in &mut globals {
+            if !global.writes && global.held.as_ref().is_some_and(|h| written.contains(h)) {
+                global.writes = true;
+                layout.globals[global.slot as usize].written = true;
+            }
+        }
         for global in &globals {
             layout.globals[global.slot as usize].base = global.base;
         }
@@ -721,7 +733,8 @@ impl Gpu {
         let written = self.written_on_device();
         let overlaps =
             |a: &std::ops::Range<u64>, b: &std::ops::Range<u64>| a.start < b.end && b.start < a.end;
-        // Two held buffers over the same bytes leave no telling which wrote them last.
+        // `hold_written` keeps held buffers apart; two over the same bytes would leave no
+        // telling which wrote them last.
         let held = written.len() - self.space.globals.len();
         let current: Vec<_> = written[held..]
             .iter()

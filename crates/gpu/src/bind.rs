@@ -2295,72 +2295,42 @@ impl Gpu {
             let words = len.next_multiple_of(4).min(mapped as usize & !3);
             let len = if global.written { words } else { len };
             let span = address..address + len as u64;
-            // What a device draw wrote is read from where it is, until the flush puts it back.
-            if let Some(held) = self.space.globals.get(&address) {
-                if held.original.len() != words {
-                    return Err(format!(
-                        "a buffer at {address:#x} used at two lengths before a flush"
-                    ));
-                }
+            if global.written {
+                let (buffer, base) = self.hold_written(span.clone(), ctx)?;
                 out.push(GlobalUpload {
                     stage,
                     slot: slot as u32,
                     addr: address,
                     len: len as u64,
                     bytes: Vec::new(),
-                    held: Some(held.buffer.clone()),
-                    writes: global.written,
-                    base: 0,
+                    held: Some(buffer),
+                    writes: true,
+                    base,
                     snapshot: false,
                 });
                 continue;
             }
-            // Written buffers are sub-allocations of one pool, so their spans overlap by
-            // construction. A read inside one, and touching no other, is read from it on the
-            // device; any other read of memory a device draw wrote waits for the flush.
-            if !global.written {
-                let mut touched =
-                    self.space.globals.iter().filter(|(&at, g)| {
-                        spans_overlap(&(at..at + g.original.len() as u64), &span)
+            // A read inside a held buffer is read from it on the device; any other read of
+            // memory a device draw wrote waits for the flush.
+            match self.held_around(&span) {
+                Ok(Some((buffer, base))) => {
+                    out.push(GlobalUpload {
+                        stage,
+                        slot: slot as u32,
+                        addr: address,
+                        len: len as u64,
+                        bytes: Vec::new(),
+                        held: Some(buffer),
+                        writes: false,
+                        base,
+                        snapshot: false,
                     });
-                if let (Some((&at, held)), None) = (touched.next(), touched.next()) {
-                    let inside = at <= address && span.end <= at + held.original.len() as u64;
-                    if inside && (address - at).is_multiple_of(4) {
-                        out.push(GlobalUpload {
-                            stage,
-                            slot: slot as u32,
-                            addr: address,
-                            len: len as u64,
-                            bytes: Vec::new(),
-                            held: Some(held.buffer.clone()),
-                            writes: false,
-                            base: ((address - at) / 4) as u32,
-                            snapshot: false,
-                        });
-                        continue;
-                    }
+                    continue;
                 }
+                Ok(None) => {}
+                Err(()) => return Err(self.reads_written(&span)),
             }
-            let reads_written = !global.written
-                && self
-                    .space
-                    .globals
-                    .iter()
-                    .any(|(&at, g)| spans_overlap(&(at..at + g.original.len() as u64), &span));
-            if reads_written {
-                let held: Vec<String> = self
-                    .space
-                    .globals
-                    .iter()
-                    .map(|(at, g)| format!("{at:#x}+{:#x}", g.original.len()))
-                    .collect();
-                return Err(format!(
-                    "a read of {address:#x}+{len:#x} over memory written on the device and not \
-                     yet put back (held: {})",
-                    held.join(", ")
-                ));
-            }
-            if stage.is_none() && !global.written {
+            if stage.is_none() {
                 out.push(GlobalUpload {
                     stage,
                     slot: slot as u32,
@@ -2378,24 +2348,167 @@ impl Gpu {
             ctx.vmm
                 .read_into(ctx.mem, address, &mut bytes)
                 .map_err(|e| format!("{e:?}"))?;
-            let held = global.written.then(|| {
-                let buffer = self.hold_global(address, &bytes);
-                bytes.clear();
-                buffer
-            });
             out.push(GlobalUpload {
                 stage,
                 slot: slot as u32,
                 addr: address,
                 len: len as u64,
                 bytes,
-                held,
-                writes: global.written,
+                held: None,
+                writes: false,
                 base: 0,
                 snapshot: false,
             });
         }
+        self.rebind_held(&mut out)?;
         Ok(out)
+    }
+
+    /// The held buffer a span lies inside and the words into it where the span starts; `None`
+    /// when it touches nothing held, and `Err` when it touches held memory any other way.
+    fn held_around(
+        &self,
+        span: &std::ops::Range<u64>,
+    ) -> std::result::Result<Option<(wgpu::Buffer, u32)>, ()> {
+        let mut touched = self
+            .space
+            .globals
+            .iter()
+            .filter(|(&at, g)| spans_overlap(&(at..at + g.original.len() as u64), span));
+        match (touched.next(), touched.next()) {
+            (None, _) => Ok(None),
+            (Some((&at, held)), None)
+                if at <= span.start
+                    && span.end <= at + held.original.len() as u64
+                    && (span.start - at).is_multiple_of(4) =>
+            {
+                Ok(Some((held.buffer.clone(), ((span.start - at) / 4) as u32)))
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn reads_written(&self, span: &std::ops::Range<u64>) -> String {
+        let held: Vec<String> = self
+            .space
+            .globals
+            .iter()
+            .map(|(at, g)| format!("{at:#x}+{:#x}", g.original.len()))
+            .collect();
+        format!(
+            "a read of {:#x}+{:#x} over memory written on the device and not yet put back \
+             (held: {})",
+            span.start,
+            span.end - span.start,
+            held.join(", ")
+        )
+    }
+
+    /// The held buffer a written global's words go to, and the words into it where they start.
+    /// Written buffers are sub-allocations of one pool, so their spans overlap: every write to
+    /// held memory goes to the one buffer holding it, or to one merged from all it touches, so
+    /// no two held buffers ever disagree about the same bytes.
+    fn hold_written(
+        &mut self,
+        span: std::ops::Range<u64>,
+        ctx: &ExecCtx,
+    ) -> std::result::Result<(wgpu::Buffer, u32), String> {
+        let touched: Vec<u64> = self
+            .space
+            .globals
+            .iter()
+            .filter(|(&at, g)| spans_overlap(&(at..at + g.original.len() as u64), &span))
+            .map(|(&at, _)| at)
+            .collect();
+        if touched.is_empty() {
+            let mut bytes = vec![0u8; (span.end - span.start) as usize];
+            ctx.vmm
+                .read_into(ctx.mem, span.start, &mut bytes)
+                .map_err(|e| format!("{e:?}"))?;
+            return Ok((self.hold_global(span.start, &bytes), 0));
+        }
+        if let Ok(Some(inside)) = self.held_around(&span) {
+            return Ok(inside);
+        }
+        let start = touched.iter().copied().fold(span.start, u64::min);
+        let end = touched
+            .iter()
+            .map(|at| at + self.space.globals[at].original.len() as u64)
+            .fold(span.end, u64::max);
+        if std::iter::once(span.start)
+            .chain(touched.iter().copied())
+            .any(|at| !(at - start).is_multiple_of(4))
+        {
+            return Err(format!(
+                "writes {:#x}+{:#x} off the word boundary of a buffer held over the same memory",
+                span.start,
+                span.end - span.start
+            ));
+        }
+        let limit = self.device_limits.max_storage_buffer_binding_size;
+        if end - start > limit {
+            return Err(format!(
+                "writes {:#x}+{:#x} beside held buffers, {:#x} bytes together, past the \
+                 device's {limit:#x}",
+                span.start,
+                span.end - span.start,
+                end - start
+            ));
+        }
+        // Each held buffer keeps the guest bytes it started from, so the flush still sends
+        // back only what the device changed.
+        let mut original = vec![0u8; (end - start) as usize];
+        ctx.vmm
+            .read_into(ctx.mem, start, &mut original)
+            .map_err(|e| format!("{e:?}"))?;
+        let merged: Vec<(u64, HeldGlobal)> = touched
+            .iter()
+            .filter_map(|at| self.space.globals.remove(at).map(|held| (*at, held)))
+            .collect();
+        for (at, held) in &merged {
+            let from = (at - start) as usize;
+            original[from..from + held.original.len()].copy_from_slice(&held.original);
+        }
+        let buffer = self.hold_global(start, &original);
+        // After whatever the batch recorded writing them, and after the upload above, which
+        // the queue makes before the batch's commands.
+        let mut encoder = self.take_batch();
+        for (at, held) in &merged {
+            encoder.copy_buffer_to_buffer(
+                &held.buffer,
+                0,
+                &buffer,
+                at - start,
+                held.original.len() as u64,
+            );
+        }
+        self.restore_batch(encoder);
+        for (_, held) in merged {
+            self.scratch.push(Scratch::Buffer(held.buffer));
+        }
+        Ok((buffer, ((span.start - start) / 4) as u32))
+    }
+
+    /// Point globals bound before a later one merged held buffers at the merged buffer.
+    pub(super) fn rebind_held(
+        &self,
+        globals: &mut [GlobalUpload],
+    ) -> std::result::Result<(), String> {
+        for global in globals.iter_mut().filter(|g| g.addr != 0) {
+            let span = global.addr..global.addr + global.len;
+            match self.held_around(&span) {
+                Ok(Some((buffer, base))) => {
+                    if global.held.as_ref() != Some(&buffer) {
+                        global.held = Some(buffer);
+                        global.base = base;
+                        global.bytes = Vec::new();
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return Err(self.reads_written(&span)),
+            }
+        }
+        Ok(())
     }
 
     /// Put guest memory on the device for atomics to work on, owed back at the next flush.

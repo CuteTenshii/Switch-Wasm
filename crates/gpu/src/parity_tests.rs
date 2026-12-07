@@ -925,6 +925,99 @@ fn a_read_inside_a_buffer_written_on_the_device_reads_it_there() {
     assert_eq!(words, [0x11, 0x5566_7788, 0x33, 0x33]);
 }
 
+/// A draw writing through a descriptor that covers a buffer an earlier draw wrote on the device,
+/// and more, works on one buffer holding both: it reads what the earlier draw wrote.
+#[test]
+fn a_write_over_a_held_buffer_and_past_it_reads_what_that_buffer_holds() {
+    use switch_shader::testing::block;
+    let iadd_c0 = |dst: u64, word: u64, cin: u64, cout: u64| {
+        0x4c10u64 << 48 | cout << 47 | cin << 43 | word << 20 | PT | RZ << 8 | dst
+    };
+    let stg = |byte: u64, base: u64, src: u64| {
+        0xeed8u64 << 48 | 4 << 48 | byte << 20 | PT | base << 8 | src
+    };
+    let ldg = |byte: u64, base: u64, dst: u64| {
+        0xeed0u64 << 48 | 4 << 48 | byte << 20 | PT | base << 8 | dst
+    };
+    let program = |body: &[u64]| -> Vec<u8> {
+        let mut words = body.to_vec();
+        words.extend([mov32i(3, 0x3f80_0000), 0xe300_0000_0007_000f]);
+        let split = |w: u64| (w as u32, (w >> 32) as u32);
+        let nop = (0x00070f00, 0x50b00000);
+        words
+            .chunks(3)
+            .flat_map(|slots| {
+                let slot = |i: usize| slots.get(i).map_or(nop, |&w| split(w));
+                block((0xffe1ffef, 0x001f8000), slot(0), slot(1), slot(2))
+            })
+            .collect()
+    };
+    // Through the 8-byte descriptor at `c0[0x120]`, two words into the buffer.
+    let inner = program(&[
+        iadd_c0(12, 0x120 / 4, 0, 1),
+        iadd_c0(13, 0x124 / 4, 1, 0),
+        mov32i(2, 0xaaaa_0001),
+        stg(0, 12, 2),
+    ]);
+    // Through the sizeless one at `c0[0x110]`, running from the buffer's start to the
+    // mapping's end: the third word into the second.
+    let outer = program(&[
+        iadd_c0(10, 0x110 / 4, 0, 1),
+        iadd_c0(11, 0x114 / 4, 1, 0),
+        ldg(8, 10, 4),
+        stg(4, 10, 4),
+    ]);
+    const OUTER_AT: u32 = 0x2800;
+    let build = |renderer: &mut dyn Renderer| {
+        let mut h = Harness::with_fragment_shader(inner.clone());
+        h.triangle([0.0; 4]);
+        bind_global(&mut h, &[0x11, 0x22, 0x33, 0x44]);
+        let (constants, buffer) = (h.base + 0x1500, h.base + 0x1a00);
+        let inside = buffer + 8;
+        let outer_at = h.base + u64::from(OUTER_AT);
+        let mut ctx = h.ctx();
+        for (at, word) in [
+            (0x118, 0),
+            (0x120, inside as u32),
+            (0x124, (inside >> 32) as u32),
+            (0x128, 8),
+        ] {
+            ctx.write_u32(constants + at, word).unwrap();
+        }
+        for (i, word) in outer.as_chunks::<4>().0.iter().enumerate() {
+            ctx.write_u32(outer_at + i as u64 * 4, u32::from_le_bytes(*word))
+                .unwrap();
+        }
+        h.draw_with(renderer).expect("the inner draw");
+        // SetProgram[Fragment]'s offset, at the outer program.
+        h.engine.regs.set(0x800 + 5 * 0x10 + 1, OUTER_AT);
+        h.draw_with(renderer).expect("the outer draw");
+        h.flush_with(renderer);
+        (0..4u64)
+            .map(|word| h.vmm.read_u32(&h.mem, buffer + word * 4).unwrap())
+            .collect::<Vec<u32>>()
+    };
+    let want = build(&mut Software);
+    assert_eq!(
+        want,
+        [0x11, 0xaaaa_0001, 0xaaaa_0001, 0x44],
+        "the rasterizer's words"
+    );
+    let Some((_serial, mut gpu)) = device() else {
+        return;
+    };
+    let before = gpu.fallbacks;
+    let got = build(&mut gpu);
+    assert_eq!(
+        gpu.fallbacks, before,
+        "a draw did not run on the device: {:?}",
+        gpu.last_fallback
+    );
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+    assert_eq!(gpu.device_error(), None, "the device rejected the pass");
+    assert_eq!(got, want);
+}
+
 /// Global stores of every size, and narrow loads read back through them, land the words the
 /// rasterizer leaves, including a 16-bit store straddling two words.
 #[test]
