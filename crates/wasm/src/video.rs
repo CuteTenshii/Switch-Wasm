@@ -154,6 +154,7 @@ impl WebDecoder {
             if !key {
                 return Err("a picture before any key frame".into());
             }
+            self.close();
             self.decoder = Some(self.open()?);
         }
         let kind = if key {
@@ -171,6 +172,23 @@ impl WebDecoder {
             decoder.decode(&chunk)?;
         }
         Ok(())
+    }
+
+    /// Stop the browser's decoder before its callbacks go: a frame still decoding would
+    /// otherwise land on a dropped closure.
+    fn close(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            if decoder.state() != CodecState::Closed {
+                let _ = decoder.close();
+            }
+        }
+        self.callbacks = None;
+    }
+}
+
+impl Drop for WebDecoder {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
