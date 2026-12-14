@@ -84,7 +84,7 @@ pub fn vp9_decoder() -> Option<Box<dyn HostDecoder>> {
 }
 
 type Landed = Rc<RefCell<Vec<(u64, Option<Frame>)>>>;
-/// The surface each chunk in flight decodes to, by its timestamp.
+/// The ticket each chunk in flight went in under, by its timestamp.
 type InFlight = Rc<RefCell<HashMap<i32, u64>>>;
 
 /// A WebCodecs decoder, opened at the first key frame and again after it fails.
@@ -125,7 +125,7 @@ impl WebDecoder {
         });
         let (in_flight, landed) = (self.in_flight.clone(), self.landed.clone());
         let output = Closure::<dyn FnMut(VideoFrame)>::new(move |frame: VideoFrame| {
-            let Some(surface) = in_flight.borrow_mut().remove(&(frame.timestamp() as i32)) else {
+            let Some(ticket) = in_flight.borrow_mut().remove(&(frame.timestamp() as i32)) else {
                 frame.close();
                 return;
             };
@@ -133,7 +133,7 @@ impl WebDecoder {
             wasm_bindgen_futures::spawn_local(async move {
                 let decoded = planes(&frame).await;
                 frame.close();
-                landed.borrow_mut().push((surface, decoded));
+                landed.borrow_mut().push((ticket, decoded));
             });
         });
         let decoder = VideoDecoder::new(&VideoDecoderInit::new(
@@ -145,7 +145,7 @@ impl WebDecoder {
         Ok(decoder)
     }
 
-    fn send(&mut self, surface: u64, chunk: &[u8], key: bool) -> Result<(), JsValue> {
+    fn send(&mut self, ticket: u64, chunk: &[u8], key: bool) -> Result<(), JsValue> {
         let open = self
             .decoder
             .as_ref()
@@ -166,7 +166,7 @@ impl WebDecoder {
         let chunk = EncodedVideoChunk::new(&EncodedVideoChunkInit::new_with_u8_array(
             &data, self.next, kind,
         ))?;
-        self.in_flight.borrow_mut().insert(self.next, surface);
+        self.in_flight.borrow_mut().insert(self.next, ticket);
         self.next = self.next.wrapping_add(1);
         if let Some(decoder) = &self.decoder {
             decoder.decode(&chunk)?;
@@ -193,16 +193,16 @@ impl Drop for WebDecoder {
 }
 
 impl HostDecoder for WebDecoder {
-    fn decode(&mut self, surface: u64, chunk: &[u8], key: bool) {
-        if let Err(why) = self.send(surface, chunk, key) {
+    fn decode(&mut self, ticket: u64, chunk: &[u8], key: bool) {
+        if let Err(why) = self.send(ticket, chunk, key) {
             emit_at(
                 Level::Warn,
                 &format!(
-                    "[video] {} picture for {surface:#x} not decoded: {why:?}",
+                    "[video] {} picture {ticket} not decoded: {why:?}",
                     self.codec.name
                 ),
             );
-            self.landed.borrow_mut().push((surface, None));
+            self.landed.borrow_mut().push((ticket, None));
         }
     }
 

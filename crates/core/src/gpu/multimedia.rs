@@ -7,7 +7,7 @@ use crate::gpu::syncpt::Host1x;
 use crate::mem::Memory;
 use crate::trace::{enabled, Level, Trace};
 use crate::Result;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// host1x's own class, for syncpoint waits and loads.
@@ -137,19 +137,52 @@ enum Vp9Route {
 struct Vp9Host {
     decoder: Box<dyn HostDecoder>,
     rebuilder: switch_vp9::rebuild::Rebuilder,
-    /// Surfaces given to the decoder and not handed back yet.
-    in_flight: HashSet<u64>,
+    in_flight: Tickets,
 }
 
 /// Decoded frames by the CPU address of their luma plane: what nvdec "writes" and VIC reads. A
 /// device address can name another buffer on the next submit once the window is remapped.
 type Surfaces = HashMap<u64, Arc<switch_vp9::Frame>>;
 
-/// A host's video decoder for one codec. Pictures go in by the surface nvdec writes and come
-/// back in any order, `None` for one it could not decode.
+/// A host's video decoder for one codec. Each picture goes in under a ticket and comes back
+/// under it, in any order, `None` for one it could not decode.
 pub trait HostDecoder: std::fmt::Debug {
-    fn decode(&mut self, surface: u64, chunk: &[u8], key: bool);
+    fn decode(&mut self, ticket: u64, chunk: &[u8], key: bool);
     fn take(&mut self) -> Vec<(u64, Option<switch_vp9::Frame>)>;
+}
+
+/// The surface each picture given to a host decoder is for, by its ticket. A title can decode
+/// into a surface again before the host hands its last picture back: only the newest counts.
+#[derive(Debug, Default)]
+struct Tickets {
+    next: u64,
+    surfaces: HashMap<u64, u64>,
+    newest: HashMap<u64, u64>,
+}
+
+impl Tickets {
+    fn issue(&mut self, surface: u64) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        self.surfaces.insert(ticket, surface);
+        self.newest.insert(surface, ticket);
+        ticket
+    }
+
+    /// The surface a returned picture is for, `None` once a newer picture for it is on its way.
+    fn redeem(&mut self, ticket: u64) -> Option<u64> {
+        let surface = self.surfaces.remove(&ticket)?;
+        if self.newest.get(&surface) != Some(&ticket) {
+            return None;
+        }
+        self.newest.remove(&surface);
+        Some(surface)
+    }
+
+    /// Surfaces whose newest picture the host has yet to hand back.
+    fn surfaces(&self) -> impl Iterator<Item = u64> + '_ {
+        self.newest.keys().copied()
+    }
 }
 
 /// Makes a host decoder for one VP9 stream, `None` where the host cannot decode VP9.
@@ -182,6 +215,7 @@ const WAIT_LIMIT: u32 = 1000;
 struct Frames {
     surfaces: Surfaces,
     h264: Option<Box<dyn HostDecoder>>,
+    h264_tickets: Tickets,
     vp9_host: HostVp9,
     /// Surfaces a host decoder has yet to hand back, and how often VIC has waited for each.
     pending: HashMap<u64, u32>,
@@ -194,7 +228,10 @@ impl Frames {
         let Some(decoder) = self.h264.as_mut() else {
             return;
         };
-        for (surface, frame) in decoder.take() {
+        for (ticket, frame) in decoder.take() {
+            let Some(surface) = self.h264_tickets.redeem(ticket) else {
+                continue;
+            };
             self.pending.remove(&surface);
             match frame {
                 Some(frame) => self.surfaces.insert(surface, Arc::new(frame)),
@@ -728,7 +765,7 @@ impl MmChannel {
                     self.vp9_host = Some(Vp9Host {
                         decoder,
                         rebuilder: Default::default(),
-                        in_flight: HashSet::new(),
+                        in_flight: Tickets::default(),
                     });
                     self.vp9_route = Vp9Route::Host;
                     crate::trace::emit_at(
@@ -750,7 +787,7 @@ impl MmChannel {
             },
             Vp9Route::SoftwareFromKey => {
                 if let Some(host) = self.vp9_host.take() {
-                    for surface in host.in_flight {
+                    for surface in host.in_flight.surfaces() {
                         frames.pending.remove(&surface);
                     }
                 }
@@ -780,8 +817,8 @@ impl MmChannel {
         match host.rebuilder.frame(&picture, &fc, tiles, slots) {
             Ok(chunk) => {
                 frames.pending.insert(slots[3], 0);
-                host.in_flight.insert(slots[3]);
-                host.decoder.decode(slots[3], &chunk.data, chunk.key);
+                let ticket = host.in_flight.issue(slots[3]);
+                host.decoder.decode(ticket, &chunk.data, chunk.key);
                 true
             }
             Err(why) => {
@@ -807,21 +844,28 @@ impl MmChannel {
         let Some(host) = &mut self.vp9_host else {
             return;
         };
-        for (surface, frame) in host.decoder.take() {
-            host.in_flight.remove(&surface);
-            frames.pending.remove(&surface);
+        for (ticket, frame) in host.decoder.take() {
+            let surface = host.in_flight.redeem(ticket);
+            if let Some(surface) = surface {
+                frames.pending.remove(&surface);
+            }
             match frame {
                 Some(frame) => {
-                    frames.surfaces.insert(surface, Arc::new(frame));
+                    if let Some(surface) = surface {
+                        frames.surfaces.insert(surface, Arc::new(frame));
+                    }
                 }
+                // Lost even when outdated: later pictures predicted from it are wrong too.
                 None => {
-                    frames.surfaces.remove(&surface);
+                    if let Some(surface) = surface {
+                        frames.surfaces.remove(&surface);
+                    }
                     if self.vp9_route == Vp9Route::Host {
                         crate::trace::emit_at(
                             Level::Warn,
                             &format!(
-                                "[video] the host decoder lost the VP9 picture for surface \
-                                 {surface:#x}; the software decoder takes the next key frame"
+                                "[video] the host decoder lost VP9 picture {ticket}; the \
+                                 software decoder takes the next key frame"
                             ),
                         );
                         self.vp9_route = Vp9Route::SoftwareFromKey;
@@ -838,6 +882,7 @@ impl MmChannel {
         const MAX_STREAM: u32 = 16 << 20;
         let Frames {
             h264: Some(decoder),
+            h264_tickets,
             pending,
             surfaces,
             parameter_sets,
@@ -886,7 +931,7 @@ impl MmChannel {
         bytes.extend_from_slice(&unit.bytes);
         surfaces.remove(&surface);
         pending.insert(surface, 0);
-        decoder.decode(surface, &bytes, unit.key);
+        decoder.decode(h264_tickets.issue(surface), &bytes, unit.key);
     }
 
     /// VIC reduced to what the game asks of it: the decoded frame in slot 0 written to the output
@@ -1273,7 +1318,8 @@ mod tests {
     }
 
     /// An H.264 picture reaches the host's decoder behind its parameter sets, and VIC waits for
-    /// it, without spending an increment, until the decoder hands it back.
+    /// it, without spending an increment, until the decoder hands it back. A picture decoded into
+    /// the surface again meanwhile is the one VIC waits for: the older one is dropped.
     #[test]
     fn vic_waits_for_the_h264_picture_it_composes() {
         const BASE: u32 = 0x1000_0000;
@@ -1329,15 +1375,22 @@ mod tests {
             submit_stream(&mut video, nvdec, &decode, memory, &mut host1x).0,
             Submitted::Done
         );
-        {
+        let older = {
             let given = given.borrow();
-            let [(surface, unit, key)] = given.as_slice() else {
+            let [(ticket, unit, key)] = given.as_slice() else {
                 panic!("{} pictures reached the decoder", given.len());
             };
-            assert_eq!((*surface, *key), (u64::from(SURFACE), true));
+            assert!(*key);
             assert_eq!(&unit[..5], &[0, 0, 0, 1, 0x67], "the SPS first");
             assert!(unit.ends_with(&slice), "then the slice, without the tail");
-        }
+            *ticket
+        };
+        assert_eq!(
+            submit_stream(&mut video, nvdec, &decode, memory, &mut host1x).0,
+            Submitted::Done
+        );
+        let newer = given.borrow()[1].0;
+        assert_ne!(newer, older, "two pictures under one ticket");
 
         mem.write_u32(
             u64::from(CONFIG + VIC_CONFIG_OUTPUT_SURFACE),
@@ -1364,9 +1417,18 @@ mod tests {
             submit_stream(&mut video, vic, &compose, memory, &mut host1x).0,
             Submitted::Waiting
         );
-        let mut frame = switch_vp9::Frame::new(16, 32);
-        frame.planes[0].data[0] = 0x5a;
-        ready.borrow_mut().push((u64::from(SURFACE), Some(frame)));
+        let picture = |luma: u8| {
+            let mut frame = switch_vp9::Frame::new(16, 32);
+            frame.planes[0].data[0] = luma;
+            Some(frame)
+        };
+        ready.borrow_mut().push((older, picture(0x11)));
+        assert_eq!(
+            submit_stream(&mut video, vic, &compose, memory, &mut host1x).0,
+            Submitted::Waiting,
+            "composed the older picture"
+        );
+        ready.borrow_mut().push((newer, picture(0x5a)));
         let (submitted, fence) = submit_stream(&mut video, vic, &compose, memory, &mut host1x);
         assert_eq!(submitted, Submitted::Done);
         assert_eq!(fence, 1, "the wait reserved no increment");
@@ -1444,14 +1506,15 @@ mod tests {
             decode(&mut video, &mut host1x, KEY, 0, surface(0)),
             Submitted::Done
         );
-        {
+        let first = {
             let given = given.borrow();
-            let [(at, chunk, key)] = given.as_slice() else {
+            let [(ticket, chunk, key)] = given.as_slice() else {
                 panic!("{} frames reached the host", given.len());
             };
-            assert_eq!((*at, *key), (memory_of(0), true));
+            assert!(*key);
             assert!(chunk.ends_with(&tiles), "the tiles behind rebuilt headers");
-        }
+            *ticket
+        };
 
         mem.write_u32(
             u64::from(CONFIG + VIC_CONFIG_OUTPUT_SURFACE),
@@ -1480,7 +1543,7 @@ mod tests {
         );
         let mut frame = switch_vp9::Frame::new(64, 64);
         frame.planes[0].data[0] = 0x5a;
-        ready.borrow_mut().push((memory_of(0), Some(frame)));
+        ready.borrow_mut().push((first, Some(frame)));
         assert_eq!(
             submit_stream(&mut video, vic, &compose, memory, &mut host1x).0,
             Submitted::Done
@@ -1490,7 +1553,8 @@ mod tests {
         decode(&mut video, &mut host1x, LAST_SHOWN, surface(0), surface(1));
         assert_eq!(given.borrow().len(), 2);
         assert!(!given.borrow()[1].2, "an inter frame");
-        ready.borrow_mut().push((memory_of(1), None));
+        let lost = given.borrow()[1].0;
+        ready.borrow_mut().push((lost, None));
 
         decode(&mut video, &mut host1x, LAST_SHOWN, surface(1), surface(2));
         assert_eq!(given.borrow().len(), 2, "nothing more goes to the host");
